@@ -1,6 +1,6 @@
 """A completed refresh follows new messages after the verified conversation reloads.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -157,6 +157,30 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
             page.wait_for_function("""() => {
                 const port = document.querySelector('[data-chat-scrollport]');
                 return port.scrollTop > 0 && port.scrollHeight - port.clientHeight - port.scrollTop < 2;
+            }""")
+        if follows_latest and added and requested_page == "1":
+            # Deliver a font metric change after the first successful tail scroll.
+            # A completed page can reflow again while the reader is using it.
+            port = page.locator("[data-chat-scrollport]")
+            last_text = messages.last.locator(".wechat-message-text").last
+            height = port.evaluate("element => element.scrollHeight")
+            last_text.evaluate("element => { element.style.lineHeight = '180px'; }")
+            assert port.evaluate("element => element.scrollHeight") > height + 50
+            page.wait_for_function("""() => {
+                const port = document.querySelector('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop < 2;
+            }""")
+            port.press("PageUp")
+            page.wait_for_function("""() => {
+                const port = document.querySelector('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop > 100;
+            }""")
+            assert last_text.evaluate("""async element => {
+                element.style.lineHeight = '280px';
+                await new Promise(requestAnimationFrame);
+                await new Promise(requestAnimationFrame);
+                const port = element.closest('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop > 100;
             }""")
         assert page.evaluate("history.state") == {"unrelated": "preserved"}
         if requested_page == "1" and not follows_latest:

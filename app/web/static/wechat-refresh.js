@@ -1,4 +1,4 @@
-/* Code version: v1.15.0-codex.0 */
+/* Code version: v1.15.1-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -177,6 +177,48 @@
         }
     }
 
+    function followLatestMessage(url) {
+        const port = document.querySelector("[data-wechat-resources] [data-chat-scrollport]");
+        if (!port) return;
+        const listeners = new AbortController();
+        const { signal } = listeners;
+        let frame = 0;
+        const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
+
+        function stop() {
+            listeners.abort();
+            observer?.disconnect();
+            window.cancelAnimationFrame(frame);
+        }
+
+        function schedule() {
+            if (signal.aborted || frame) return;
+            frame = window.requestAnimationFrame(() => {
+                frame = 0;
+                if (!port.isConnected || window.location.href !== url) return stop();
+                if (port.scrollHeight - port.clientHeight - port.scrollTop > 1) {
+                    port.scrollTop = port.scrollHeight;
+                }
+            });
+        }
+
+        // Fonts and the timestamp rail can reflow individual rows after load.
+        // The scrollport's own height can stay constant throughout that reflow.
+        observer?.observe(port);
+        for (const row of port.children) observer?.observe(row);
+        for (const event of ["wheel", "touchstart", "pointerdown"]) {
+            port.addEventListener(event, stop, { passive: true, signal });
+        }
+        document.addEventListener("keydown", (event) => {
+            if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Tab"].includes(event.key)) stop();
+        }, { signal });
+        window.addEventListener("pagehide", stop, { once: true, signal });
+        window.addEventListener("pageshow", schedule, { once: true, signal });
+        window.addEventListener("resize", schedule, { passive: true, signal });
+        document.fonts?.ready.then(schedule);
+        schedule();
+    }
+
     function restoreResult() {
         if (!(banner instanceof HTMLElement)) return;
         let result = historyObject()?.[resultKey];
@@ -189,16 +231,7 @@
             clearSavedResult();
         }
         showRefreshResult(result);
-        if (result.followLatest === true) {
-            const scrollport = document.querySelector("[data-wechat-resources] [data-chat-scrollport]");
-            const scrollToLatest = () => window.requestAnimationFrame(() => {
-                if (scrollport && window.location.href === result.url) {
-                    scrollport.scrollTop = scrollport.scrollHeight;
-                }
-            });
-            if (document.readyState === "complete") scrollToLatest();
-            else window.addEventListener("load", scrollToLatest, { once: true });
-        }
+        if (result.followLatest === true) followLatestMessage(result.url);
     }
 
     function showRefreshResult(result) {
