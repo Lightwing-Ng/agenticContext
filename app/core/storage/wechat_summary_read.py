@@ -1,11 +1,12 @@
 """Publish and read authenticated, account-scoped WeChat conversation summaries.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from contextlib import closing
 import hashlib
 import hmac
+import json
 import math
 import os
 import sqlite3
@@ -17,7 +18,8 @@ from ..wechat_archive import (
     WechatArchiveRepository, _HTML_COMPLETION_SUFFIX, _file_identity, _html_group_supplements,
 )
 from ..wechat_contacts import canonical_contact_id, classify_wechat_identifier
-from ..wechat_display_names import WechatDisplayNames
+from ..wechat_browser_read import _state
+from ..wechat_display_names import WechatDisplayNames, display_names_path
 from ..wechat_mac_resources import WechatMacResourceResolver
 from ..wechat_secondary_completions import FILENAME as COMPLETIONS_FILENAME
 
@@ -238,6 +240,11 @@ def account_summary_pin(root):
     """Pin the exact archive publication without opening any message database."""
     repository = WechatArchiveRepository(root)
     return snapshot._pin(repository, _file_identity(repository.path))
+
+
+def account_summary_page_pin(root):
+    """Include current display names in the identity of a rendered account page."""
+    return json.dumps((account_summary_pin(root), _state(display_names_path(root))), sort_keys=True)
 
 
 def _primary_account_summary_pin(root):

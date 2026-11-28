@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.9.0-codex.0
+# Code version: v1.9.1-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -43,7 +43,7 @@ from ..shadow_backup import (
 )
 
 _LAZY_EXPORTS = {
-    "wechat_browser_read": frozenset({"WechatBrowserReadService"}),
+    "wechat_browser_read": frozenset({"WechatBrowserReadService", "WechatReadSourceChanged"}),
     "wechat_contact_analysis": frozenset({
         "ContactAnalysisSourceChanged", "ContactAnalysisUnavailable", "query_contact_analysis",
         "contact_analysis_export_context", "export_contact_analysis_items",
@@ -62,7 +62,7 @@ _LAZY_EXPORTS = {
     "wechat_mac_refresh_source": frozenset({"RefreshNotice"}),
     "wechat_session_export": frozenset({"WechatSessionExport", "WechatSessionSourceChanged"}),
     "storage.wechat_summary_read": frozenset({
-        "ACCOUNT_SUMMARY_KINDS", "account_summary_pin", "read_account_summary",
+        "ACCOUNT_SUMMARY_KINDS", "account_summary_page_pin", "account_summary_pin", "read_account_summary",
         "read_primary_account_summary",
     }),
     "storage.wechat_summary_worker": frozenset({"WechatSummaryWorker"}),

@@ -5,13 +5,12 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.26.3-codex.0
+# Code version: v1.26.4-codex.0
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-import json
 import re
 import time
 from typing import Any
@@ -229,11 +228,9 @@ def serialize_prompt_item(item) -> dict[str, Any]:
 
 def register_local_resource_routes(app: Flask, context: LocalResourceRouteContext) -> None:
     """Register the Local resources pages, media transport, and prompt API."""
-    from app.core.wechat_browser_read import WechatReadSourceChanged, _state
-    from app.core.wechat_display_names import display_names_path
     from app.core.storage import (
-        ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService,
-        account_summary_pin, read_account_summary, read_primary_account_summary,
+        ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService, WechatReadSourceChanged,
+        account_summary_page_pin, account_summary_pin, read_account_summary, read_primary_account_summary,
     )
     from app.web.wechat_read_routes import (
         WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
@@ -295,9 +292,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
 
     app.extensions[WECHAT_DIRECT_READ_EXTENSION] = WechatBrowserReadService(
         root, loader=await_scoped_page, validator=lambda _: None,
-        pin=lambda: json.dumps(
-            (account_summary_pin(root), _state(display_names_path(root))), sort_keys=True,
-        ),
+        pin=partial(account_summary_page_pin, root),
         source_change_verified=lambda p: scoped_page(p) is not None or scoped_page(p, previous=True) is not None,
     )
     register_wechat_read_routes(blueprint)
