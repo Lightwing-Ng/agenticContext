@@ -1,4 +1,4 @@
-{# Code version: v1.46.0-codex.0 #}
+{# Code version: v1.46.1-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -203,8 +203,9 @@
 <p class="wechat-system-notice" id="{{ 'wechat_notice_' ~ key ~ '_' ~ loop.index if display_text or not loop.first else 'wechat_message_' ~ key }}"{% if not embedded %} data-wechat-source-message-id="{{ message.stable_id }}"{% endif %} data-wechat-source-start="{{ notice.source_start }}" data-wechat-source-end="{{ notice.source_end }}" role="note" aria-label="System message" lang="zh-CN">{{ notice.text }}</p>
 {% endfor %}
 {% endmacro %}
-<section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if text_page.messaging is defined and text_page.messaging and text_page.messaging.event_projection is defined and text_page.messaging.event_projection.count_delta|default(0) %} data-wechat-event-projection="true"{% endif %}>
-    {% if text_page.messaging.primary_archive_only|default(false) %}
+{% set page_messaging = text_page.messaging|default({}, true) %}
+<section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if page_messaging.event_projection is defined and page_messaging.event_projection.count_delta|default(0) %} data-wechat-event-projection="true"{% endif %}>
+    {% if page_messaging.primary_archive_only|default(false) %}
     <p class="wechat-source-note" id="wechat_primary_archive_notice" role="status" data-wechat-primary-archive-only>
         {% if text_page.session_detail %}
         Showing the primary archive. The full timeline and refresh require supplemental source verification.
@@ -216,7 +217,7 @@
         {% endif %}
     </p>
     {% endif %}
-    {% if text_page.messaging and text_page.messaging.resource_index_status in ['stale', 'invalid'] %}
+    {% if page_messaging.resource_index_status|default('') in ['stale', 'invalid'] %}
     <p class="wechat-source-note" role="status">Media and file references need refreshing after the archive changed.</p>
     {% endif %}
     {% if text_page.session_detail %}
@@ -225,7 +226,7 @@
         <div class="wechat-conversation-labels">
             {{ conversation_kind_badge(origin) }}
         </div>
-        {% if text_page.messaging and text_page.messaging.resource_index_accounts is defined and text_page.messaging.resource_index_accounts is not none and origin.account_id and origin.account_id not in text_page.messaging.resource_index_accounts %}
+        {% if page_messaging.resource_index_accounts is defined and page_messaging.resource_index_accounts is not none and origin.account_id and origin.account_id not in page_messaging.resource_index_accounts %}
         <p class="wechat-source-note" role="status">Media and file references are unavailable in this source archive.</p>
         {% endif %}
     </header>
@@ -384,7 +385,7 @@
         {% endfor %}
     {% endcall %}
     {% elif text_page.sessions %}
-    {% if wechat_read_preview and not text_page.messaging.primary_archive_only|default(false) %}
+    {% if wechat_read_preview and not page_messaging.primary_archive_only|default(false) %}
     <p class="wechat-source-note">Message counts are from the last verified snapshot and may include duplicate records.</p>
     {% else %}
     {{ conversation_list_note() }}
