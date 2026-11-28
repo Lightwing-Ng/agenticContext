@@ -1,4 +1,4 @@
-/* Code version: v1.15.1-codex.0 */
+/* Code version: v1.16.0-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -96,18 +96,17 @@
         lines.push(...comparisonReasons(snapshot.scope_issue_reasons, scopeIssueCopy, "skipped"));
         lines.push(...comparisonReasons(snapshot.scope_recheck_reasons, scopeRecheckCopy, "scheduled for comparison"));
         const repairs = count(snapshot.repair_dependent_scopes);
-        if (repairs) lines.push(`${formatCount(repairs)} conversation${repairs === 1 ? "" : "s"} scheduled for a fresh comparison after a repair or conflict.`);
+        if (repairs) lines.push(`${formatCount(repairs)} conversation${repairs === 1 ? "" : "s"} had a repair or conflict during this refresh.`);
         return lines;
     }
 
     function reusedDetails(snapshot) {
         const conversations = count(snapshot.reused_scopes);
-        if (!conversations) return [];
         const rows = count(snapshot.reused_rows);
-        return [
-            `${formatCount(conversations)} conversation${conversations === 1 ? "" : "s"} reused verified comparisons.`,
-            `${formatCount(rows)} previously verified source record${rows === 1 ? "" : "s"} reused.`,
-        ];
+        const lines = [];
+        if (conversations) lines.push(`${formatCount(conversations)} conversation${conversations === 1 ? "" : "s"} reused verified comparisons.`);
+        if (rows) lines.push(`Reused prior comparisons for ${formatCount(rows)} source record${rows === 1 ? "" : "s"}.`);
+        return lines;
     }
 
     function showResult(snapshot) {
@@ -397,7 +396,7 @@
         return { label: "WeChat refresh source processing progress", unit: "sources", total, processed };
     }
 
-    function refreshProgress(snapshot, sources) {
+    function refreshProgress(snapshot, sources, account) {
         if (!sources) return null;
         const current = count(snapshot.part_current);
         const records = count(snapshot.part_rows_total);
@@ -405,7 +404,7 @@
         if (snapshot.phase === "comparing" && processed < records && current > 0 && current <= sources.total) {
             return {
                 label: `Source ${formatCount(current)} of ${formatCount(sources.total)} record processing progress`,
-                unit: "stored records",
+                unit: account ? "scheduled records" : "stored records",
                 total: records,
                 processed,
             };
@@ -529,7 +528,7 @@
         });
         const showProgress = (snapshot) => {
             const sources = sourceScanProgress(snapshot);
-            const progress = refreshProgress(snapshot, sources);
+            const progress = refreshProgress(snapshot, sources, account);
             notice?.update({
                 ...progressCopy(snapshot, account, { showSourceCounts: progress?.unit !== "sources", listSource: true }),
                 progress,

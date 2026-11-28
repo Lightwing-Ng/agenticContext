@@ -1,6 +1,6 @@
 """Project authenticated Mac message receipts without changing original archives.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from __future__ import annotations
@@ -220,6 +220,24 @@ def _validate_quote(native):
     native_text_metadata(native, {})
 
 
+def has_authenticated_content_pages(source):
+    """Recognize full content coverage, including SQLite's fixed lock-byte exception."""
+    total = source.get("page_count")
+    authenticated = source.get("authenticated_page_count")
+    if type(total) is not int or total < 1 or type(authenticated) is not int:
+        return False
+    if _LOCK_BYTE_SOURCE_FIELDS.isdisjoint(source):
+        return source.get("authenticated_pages") is True and authenticated == total
+    lock_pages = source.get("lock_byte_page_count")
+    return (
+        source.get("authenticated_pages") is False
+        and source.get("authenticated_content_pages") is True
+        and type(lock_pages) is int and lock_pages == 1
+        and total >= _LOCK_BYTE_PAGE_NUMBER
+        and authenticated == total - 1
+    )
+
+
 def _validate_source(source):
     """Validate a closed authenticated source receipt independently of scope mode."""
     if not isinstance(source, dict) or set(source) not in (
@@ -227,7 +245,6 @@ def _validate_source(source):
         _SOURCE_FIELDS | _LOCK_BYTE_SOURCE_FIELDS,
     ):
         raise ValueError("Mac recovery requires a complete source proof.")
-    lock_byte_page = "lock_byte_page_count" in source
     if re.fullmatch(r"macos-[A-Za-z0-9_-]{1,120}", source.get("source_id", "")) is None:
         raise ValueError("A recovered Mac source cannot impersonate an iOS source.")
     _string(source["snapshot_id"])
@@ -242,19 +259,7 @@ def _validate_source(source):
         or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", source.get("table", ""))
         is None
         or source["integrity_check"] != "ok"
-        or source["authenticated_pages"] is not (not lock_byte_page)
-        or type(source["page_count"]) is not int
-        or source["page_count"] < 1
-        or type(source["authenticated_page_count"]) is not int
-        or source["authenticated_page_count"]
-        != source["page_count"] - int(lock_byte_page)
-        or lock_byte_page
-        and (
-            type(source["lock_byte_page_count"]) is not int
-            or source["lock_byte_page_count"] != 1
-            or source["authenticated_content_pages"] is not True
-            or source["page_count"] < _LOCK_BYTE_PAGE_NUMBER
-        )
+        or not has_authenticated_content_pages(source)
     ):
         raise ValueError("Mac recovery requires complete authenticated content pages.")
 

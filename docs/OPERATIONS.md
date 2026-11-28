@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.67.1-codex.0`
+Documentation version: `v1.68.1-codex.0`
 
 ## Bounded native resource details
 
@@ -199,6 +199,25 @@ native rows in batches. The owning process keeps the authenticated snapshot,
 checks and stages packets in the original order, and reuses one pinned archive
 comparison across that conversation's packet windows. The worker budget uses the
 available CPU and memory budgets and reserves capacity for interactive work.
+
+An account refresh records which rows matched the archive. A repeat opens a fresh
+snapshot of each registered source. If the source, comparison rules, and published
+archive still match the signed checkpoint, it can skip those matches and retry
+the recorded candidate and excluded row IDs. It verifies the retained coordinates
+and local account anchors before staging. A changed source or archive, lost
+coordinates, or a replaced message can require another full comparison.
+If only the archived file's change time differs between runs, the reader can
+reuse its checkpoint after matching the signed archive digest against a fresh
+full-file digest. A publication that changes the shared archive's contents
+invalidates earlier checkpoints for either account.
+The per-source progress denominator counts rows scheduled for the current run.
+The separate reuse count includes matches from partially retried conversations.
+
+SQLite's reserved lock page can appear in a large, authenticated snapshot. Only
+content pages participate in the content authentication count. A verified reset
+WAL index can identify a previously observed view for comparison. This leaves
+the source coverage warning in place. The first refresh after upgrading can need
+a full comparison to establish a checkpoint for the new rules.
 
 On Python 3.14 or newer, a cold full read of a large secondary completion
 catalog can also validate independent row ranges in up to eight read-only

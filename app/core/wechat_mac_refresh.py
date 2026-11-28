@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.13.1-codex.0
+Code version: v1.13.2-codex.0
 """
 
 from __future__ import annotations
@@ -697,7 +697,7 @@ class WechatMacRefreshService:
         if inventory.account_ids != (owner,):
             raise RefreshError("The configured account sources are no longer available.")
 
-        checkpoints = AccountCheckpoints.open(inventory, owner)
+        checkpoints = AccountCheckpoints.open(inventory, owner, frozen_inputs=baseline)
         run_id = self._account_receipt_id or WechatRefreshReceipts._key(token)
         exclusions = AccountExclusionCoordinates(checkpoints, inventory, run_id) if checkpoints else None
         coverage = {}
@@ -801,7 +801,9 @@ class WechatMacRefreshService:
             published_identity = bank.verify_published_account_refresh(self.root, owner, receipt)
         if checkpoints is not None:
             checkpoints.require_current(published_identity)
-            checkpoints.commit(published_identity, self._check_running)
+            checkpoints.commit(
+                published_identity, self._check_running, published_sha256=receipt.get("candidate_sha256"),
+            )
             exclusions.commit(published_identity, coverage, self._check_running)
         partial = bool(
             self.status(token)["partial"] or receipt.get("conflicts")

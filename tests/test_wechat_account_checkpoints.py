@@ -1,6 +1,6 @@
 """An account repeat skips only completed, input-identical native chat comparisons.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from contextlib import closing
@@ -213,6 +213,7 @@ def test_missing_content_proof_never_reuses_a_chat(refresh_archive, tmp_path):
 @pytest.mark.parametrize("case", (
     "stale_salt", "zero_preallocation", "torn_header", "newer_commit", "salt",
     "frame_checksum", "unverified_page", "truncated_frame", "changing_index", "other_wal",
+    "lock_byte_in_small_image", "incomplete_coverage_claim",
 ))
 def test_partial_source_reuse_requires_sqlite_to_confirm_the_authenticated_last_commit(tmp_path, monkeypatch, case):
     from tests.test_wechat_mac_refresh_cipher import checksum_reference
@@ -275,6 +276,13 @@ def test_partial_source_reuse_requires_sqlite_to_confirm_the_authenticated_last_
             "authenticated_pages": case != "unverified_page", "database_relative_path": "source.db",
         },
     )
+    if case == "lock_byte_in_small_image":
+        db.source.update(
+            authenticated_pages=False, authenticated_content_pages=True,
+            lock_byte_page_count=1, authenticated_page_count=page_count - 1,
+        )
+    elif case == "incomplete_coverage_claim":
+        db.source["authenticated_content_pages"] = True
     checkpoint = checkpoints.AccountCheckpoints.__new__(checkpoints.AccountCheckpoints)
     checkpoint.owner = OWNER
     key = checkpoint.source_key(reference, db)
@@ -283,3 +291,52 @@ def test_partial_source_reuse_requires_sqlite_to_confirm_the_authenticated_last_
         assert db.partial
     else:
         assert key is None
+
+
+def test_signed_repeat_accepts_a_proven_lock_byte_page_and_rechecks_a_changed_index(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    from tests.test_wechat_mac_refresh_cipher import checksum_reference, make_wal
+
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    registry = fixtures.Registry(tmp_path)
+    path = registry.values[0].database_path
+    page_size = checkpoints.cipher.PAGE_SIZE
+    pages = checkpoints.cipher.LOCK_BYTE_PAGE_NUMBER + 1
+    # Model a preauthenticated large image with a one-frame commit and preallocated tail.
+    wal = make_wal([(2, pages, bytes(page_size))]) + bytes(24)
+    Path(str(path) + "-wal").write_bytes(wal)
+    header = struct.pack("=IIIBBHII", 3007000, 0, 1, 1, 0, page_size, 1, pages)
+    header += struct.pack("=II", *struct.unpack_from(">II", wal, 48)) + wal[16:24]
+    header += struct.pack("=II", *checksum_reference(header, sys.byteorder))
+    shm = Path(str(path) + "-shm")
+    shm.write_bytes(header * 2)
+
+    def read(reference, **_options):
+        db = fixtures.refresh_fixtures._database(scope, records)
+        db.partial = True
+        db.wal_tail_status = "zero_preallocation"
+        db.source.update(
+            database_relative_path=reference.relative_path,
+            main_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            wal_sha256=hashlib.sha256(wal).hexdigest(),
+            authenticated_pages=False, authenticated_content_pages=True, lock_byte_page_count=1,
+            page_count=pages, authenticated_page_count=pages - 1,
+        )
+        return db
+
+    monkeypatch.setattr(preparation, "read_database", read)
+    first = _launch(root, registry)
+    assert (first["state"], first["checked"], first["added"]) == ("succeeded", len(records), 2)
+    repeat = _launch(root, registry)
+    assert (repeat["state"], repeat["checked"], repeat["reused_rows"], repeat["added"]) == (
+        "succeeded", 0, len(records), 0,
+    )
+    assert repeat["partial"]
+    shm.write_bytes(header + bytes(len(header)))
+    changed = _launch(root, registry)
+    assert (changed["state"], changed["checked"], changed["reused_rows"]) == (
+        "succeeded", len(records), 0,
+    )
+    assert changed["scope_recheck_reasons"] == {"source_not_fully_verified": 1}

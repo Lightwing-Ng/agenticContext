@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.12.4-codex.0
+Code version: v1.13.0-codex.0
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from copy import deepcopy
 from datetime import datetime
@@ -64,6 +64,8 @@ MAX_ARCHIVE_ANCHOR_ROWS = 1_000_000
 _ARCHIVE_CANCEL_ROWS = 32
 MAX_NATIVE_TABLES = 10_000
 MAX_LEARNED_WITNESSES = 32
+MAX_SPARSE_RETRY_IDS = 65_536
+_SPARSE_QUERY_ROWS = 512
 _MAX_STORED_WITNESS_PROOF_BYTES = 1024**2
 _PROJECTION_BATCH_ROWS = 512
 MIN_PARALLEL_PROJECTION_ROWS = 8 * _PROJECTION_BATCH_ROWS
@@ -71,6 +73,10 @@ _SCAN_PROGRESS_ROWS = 1024
 _PROJECTION_BATCH_BYTES = 16 * 1024**2
 _PROJECTION_IN_FLIGHT = 4
 _MAX_NATIVE_PROJECTION_WORKERS = 16
+
+
+class SparseComparisonUnavailable(RefreshError):
+    """The saved coordinates cannot start a verified selective comparison."""
 
 
 class _PacketBudgetExceeded(RefreshError):
@@ -82,6 +88,7 @@ class _NativeWindow:
     after_local_id: int | None = None
     last_local_id: int | None = None
     byte_limited: bool = False
+    selected_ids: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -400,19 +407,30 @@ def _native_rows(connection, table, *, local_id=None, window=None):
             "THEN packed_info_data END"
         )
         parameters.insert(0, MAX_PACKED_MEDIA_BYTES)
-    return connection.execute(
+    select_row = (
         'SELECT local_id,server_id,local_type,create_time,real_sender_id,message_content,'
-        + marker_sql
-        + ' AS compression_marker,'
-        + packed_sql
-        + ' AS packed_info_data FROM "'
-        + table
-        + '"'
-        + condition
-        + " ORDER BY local_id"
-        + limit,
-        parameters,
+        + marker_sql + ' AS compression_marker,' + packed_sql
+        + ' AS packed_info_data FROM "' + table + '"'
     )
+    if window is not None and window.selected_ids is not None:
+        fixed_parameters = (MAX_PACKED_MEDIA_BYTES,) if packed_sql != "NULL" else ()
+        return _indexed_local_rows(connection, select_row, window.selected_ids, fixed_parameters)
+    return connection.execute(select_row + condition + " ORDER BY local_id" + limit, parameters)
+
+
+def _indexed_local_rows(connection, select_row, ids, fixed_parameters=()):
+    """Read sorted coordinates in SQLite bind-parameter-sized batches."""
+    bind_limit = connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - len(fixed_parameters)
+    batch_size = min(_SPARSE_QUERY_ROWS, bind_limit)
+    if batch_size < 1:
+        raise SparseComparisonUnavailable("Indexed comparison exceeds the SQLite parameter budget.")
+    for start in range(0, len(ids), batch_size):
+        batch = ids[start:start + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        yield from connection.execute(
+            select_row + " WHERE local_id IN (" + placeholders + ") ORDER BY local_id",
+            (*fixed_parameters, *batch),
+        )
 
 
 def _server(value):
@@ -1184,6 +1202,69 @@ def count_native_scope_rows(scope, database):
     return native.execute('SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
 
 
+def _verify_sparse_coordinates(
+    local_store_root, scope, database, context, comparison, history_path,
+    total, retry_ids, anchor_ids, check_cancel,
+):
+    """Validate the entire selection and its original anchors before reporting any work."""
+    if (not isinstance(retry_ids, tuple) or not 0 < len(retry_ids) <= min(total, MAX_SPARSE_RETRY_IDS)
+            or not isinstance(anchor_ids, tuple) or len(anchor_ids) > 2
+            or any(type(value) is not int or not 0 < value < 2**63 for value in chain(retry_ids, anchor_ids))
+            or any(a >= b for a, b in zip(retry_ids, retry_ids[1:]))
+            or len(set(anchor_ids)) != len(anchor_ids)):
+        raise SparseComparisonUnavailable("Invalid indexed comparison coordinates.")
+    connection = database.connection
+    table = _table(scope.peer_id)
+    primary = [(row[1], row[2].upper()) for row in connection.execute(
+        'PRAGMA table_info("' + table + '")'
+    ) if row[5]]
+    if primary != [("local_id", "INTEGER")]:
+        raise SparseComparisonUnavailable("The native table has no unique indexed local ID.")
+    comparison.require_current(history_path, scope)
+    selected = _indexed_local_rows(connection, 'SELECT local_id FROM "' + table + '"', retry_ids)
+    seen = 0
+    for index, row in enumerate(selected):
+        if index >= len(retry_ids) or row[0] != retry_ids[index]:
+            raise SparseComparisonUnavailable("A stored local coordinate is unavailable.")
+        if index % _SPARSE_QUERY_ROWS == 0:
+            check_cancel()
+        seen = index + 1
+    if seen != len(retry_ids):
+        raise SparseComparisonUnavailable("A stored local coordinate is unavailable.")
+    anchors = {}
+    if anchor_ids:
+        try:
+            peer_row = bank._checked_name_row(context.peer_rows.get(scope.peer_id), expected_user=scope.peer_id)
+        except ValueError:
+            raise SparseComparisonUnavailable("A stored native anchor lost its peer mapping.") from None
+        archive_uri = history_path.resolve().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(archive_uri, uri=True)) as archive_db:
+            archive_db.row_factory = sqlite3.Row
+            _, archive = comparison.indexes(local_store_root, history_path, archive_db, scope, check_cancel)
+        for local_id in anchor_ids:
+            check_cancel()
+            row = _native_rows(connection, table, local_id=local_id).fetchone()
+            if row is None or row["local_type"] != 1:
+                raise SparseComparisonUnavailable("A stored native anchor is unavailable.")
+            message, reason = _project_native_row(row, context.names, scope)
+            if reason is not None:
+                raise SparseComparisonUnavailable("A stored native anchor is unreadable.")
+            for index, original in enumerate(archive.get(message["server_id"], ())):
+                if index % _ARCHIVE_CANCEL_ROWS == 0:
+                    check_cancel()
+                anchor = _archive_anchor(original, row, message, scope.peer_id, peer_row)
+                if anchor and anchor["server_id"] not in anchors:
+                    anchors[anchor["server_id"]] = anchor
+                    break
+            else:
+                raise SparseComparisonUnavailable("A stored native anchor does not match the original archive.")
+    context.require_current(database, scope.account_id)
+    comparison.require_current(history_path, scope)
+    for anchor in anchors.values():
+        context.remember_witness(anchor)
+    return anchors
+
+
 def iter_prepare_packets(
     local_store_root,
     scope,
@@ -1199,6 +1280,9 @@ def iter_prepare_packets(
     projection_executor=None,
     projection_in_flight=_PROJECTION_IN_FLIGHT,
     _native_count=None,
+    _selected_local_ids=None,
+    _anchor_local_ids=(),
+    on_scope_anchors=None,
 ):
     """Split one pinned scope into bounded packets without weakening any proof.
 
@@ -1212,6 +1296,8 @@ def iter_prepare_packets(
     context = context or prepare_source_context(scope.account_id, database)
     context.require_current(database, scope.account_id)
     if _table(scope.peer_id) not in context.tables:
+        if _selected_local_ids is not None:
+            raise SparseComparisonUnavailable("The stored comparison table is unavailable.")
         return
     # Global refresh already counted the table on this read-only snapshot.
     total = _native_count
@@ -1222,9 +1308,18 @@ def iter_prepare_packets(
     history = wechat_archive_path(local_store_root)
     if comparison is None:
         comparison = ConversationComparison(history, scope, bank._inputs(history))
+    anchors = {}
+    if _selected_local_ids is not None:
+        anchors = _verify_sparse_coordinates(
+            local_store_root, scope, database, context, comparison, history,
+            total, _selected_local_ids, _anchor_local_ids, check_cancel,
+        )
+        total = len(_selected_local_ids)
+    elif _anchor_local_ids:
+        raise SparseComparisonUnavailable("Stored anchors require an indexed comparison.")
     if total < MIN_PARALLEL_PROJECTION_ROWS:
         projection_executor = None
-    scanned, after_local_id, anchors = 0, None, {}
+    scanned, after_local_id = 0, None
 
     def report_window_rows(rows):
         on_rows_scanned(scanned + rows)
@@ -1233,6 +1328,8 @@ def iter_prepare_packets(
         check_cancel()
         context.require_current(database, scope.account_id)
         window = _NativeWindow(after_local_id=after_local_id)
+        if _selected_local_ids is not None:
+            window.selected_ids = _selected_local_ids[scanned:scanned + bank.MAX_PACKET_MESSAGES]
         packet, counts = prepare_packet(
             local_store_root,
             scope,
@@ -1262,3 +1359,8 @@ def iter_prepare_packets(
             raise RefreshError("The native scope changed between packet windows.")
         if packet is not None:
             yield packet
+    if on_scope_anchors is not None:
+        check_cancel()
+        context.require_current(database, scope.account_id)
+        comparison.require_current(history, scope)
+        on_scope_anchors(tuple(anchor["local_id"] for anchor in anchors.values()))

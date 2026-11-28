@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.9.2-codex.0
+Code version: v1.9.3-codex.0
 """
 
 from __future__ import annotations
@@ -403,6 +403,8 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         "checked": 1_217_045,
         "part_rows_processed": 1_217_045,
         "part_rows_total": 2_000_000,
+        "reused_rows": 400_000,
+        "repair_dependent_scopes": 30,
         "candidates": 38_484,
         "unavailable_parts": 13,
         "excluded": 2_537,
@@ -424,7 +426,7 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         page.clock.run_for(1_000)
         meter = modal.get_by_role("progressbar", name="Source 1 of 7 record processing progress")
         expect(meter).to_have_attribute("aria-valuenow", "60")
-        expect(meter).to_have_attribute("aria-valuetext", "1,217,045 / 2,000,000 stored records processed (60%)")
+        expect(meter).to_have_attribute("aria-valuetext", "1,217,045 / 2,000,000 scheduled records processed (60%)")
         expect(modal.locator("#cache_wait_modal_copy")).to_have_text("Comparing stored records. New messages are counted after saving.")
         details = modal.get_by_role("list")
         items = details.get_by_role("listitem")
@@ -432,9 +434,11 @@ def test_account_refresh_shows_measured_progress_within_a_source(
             "Source 1 of 7.",
             "1,217,045 source records checked in total.",
             "38,484 candidate records selected for verification.",
+            "Reused prior comparisons for 400,000 source records.",
+            "30 conversations had a repair or conflict during this refresh.",
             "13 additional sources need verified keys.",
             "2,537 records could not be processed.",
-            "1,217,045 / 2,000,000 stored records processed (60%)",
+            "1,217,045 / 2,000,000 scheduled records processed (60%)",
         ])
         expect(details).to_have_css("list-style-type", "disc")
         expect(details).to_have_css("list-style-position", "outside")
@@ -463,7 +467,7 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         trigger.click()
         page.locator("[data-cache-activity-panel]").get_by_role("button", name="Refreshing WeChat account").click()
         expect(meter).to_have_attribute("aria-valuenow", "75")
-        expect(items.last).to_have_text("1,500,000 / 2,000,000 stored records processed (75%)")
+        expect(items.last).to_have_text("1,500,000 / 2,000,000 scheduled records processed (75%)")
 
         page.evaluate("window.otherWait = CacheWaitModal.show({ title: 'Another local task' })")
         another = page.get_by_role("dialog", name="Another local task")
