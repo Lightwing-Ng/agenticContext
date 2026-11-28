@@ -1,6 +1,6 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.2.2-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from threading import Event, current_thread
@@ -213,6 +213,26 @@ def test_strict_validator_failure_does_not_call_query_and_retry_is_explicit(tmp_
         service.shutdown()
 
 
+def test_an_unverified_replacement_pin_does_not_authorize_an_automatic_retry(tmp_path):
+    pin, entered, release = ["old"], Event(), Event()
+    def load(_):
+        entered.set()
+        assert release.wait(2)
+        return _page()
+    service = WechatBrowserReadService(tmp_path, loader=load, pin=lambda: pin[0],
+                                       validator=lambda _: None, source_change_verified=lambda _: False)
+    try:
+        _, receipt = service.acquire({"account": "verified"}, wait=False)
+        assert entered.wait(2)
+        pin[0] = "unverified-new-input"
+        release.set()
+        failed = _done(service, receipt["task_id"])
+        assert failed["state"] == "failed" and "reason" not in failed
+    finally:
+        release.set()
+        service.shutdown()
+
+
 def test_shutdown_stops_queued_work_without_waiting_for_blocked_validation(tmp_path):
     entered, release = Event(), Event()
     calls = []
@@ -331,6 +351,58 @@ def test_selected_native_resource_failure_retains_refresh_guidance(session_app):
         document = client.get(address)
         assert b'Media and file references need refreshing' in document.data
         assert b'data-chat-message-id' not in document.data
+    finally:
+        app.extensions["runtime_shutdown"]()
+
+
+def test_stale_media_projection_opens_only_the_selected_primary_transcript(session_app):
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.core.wechat_archive import wechat_archive_path
+    from tests.test_wechat_resource_timeline import _session
+
+    app, root = session_app
+    session = _session(root, kind="group")
+    history = wechat_archive_path(root)
+    before = history.read_bytes()
+    index = history.with_name("media_events.sqlite3")
+    index.write_bytes(b"Stale supplemental media fixture")
+    index.with_name(index.name + "-wal").touch()
+    service = app.extensions["wechat_browser_read"]
+    params = {
+        "view": "text", "source": "wechat", "account": session["account_key"],
+        "session": session["id"], "chat_kind": "all",
+    }
+    client = app.test_client()
+    try:
+        assert client.get("/browser", query_string=params).status_code == 200
+        assert _done(service, next(iter(service._tasks)))["state"] == "succeeded"
+        ready = client.get("/browser", query_string=params)
+        assert ready.status_code == 200
+        html = BeautifulSoup(ready.data, "html.parser")
+        assert html.select_one("[data-wechat-primary-archive-only]")
+        assert html.select("[data-chat-message-id]")
+        assert html.select_one("[data-wechat-read-pending], [data-exchange-export-trigger]") is None
+        refresh = html.select_one("button[data-wechat-refresh-unavailable]")
+        assert refresh.has_attr("disabled")
+        assert refresh["aria-describedby"] == "wechat_primary_archive_notice"
+        assert html.select_one("[data-wechat-conversation-refresh]") is None
+
+        latest = html.select_one("[data-wechat-last-archive-page]")["href"]
+        query = parse_qs(urlsplit(latest).query)
+        assert query["session"] == [session["id"]]
+        assert query["account"] == [session["account_key"]]
+        assert int(query["page"][0]) > 1
+        assert client.get(latest).status_code == 200
+        assert _done(service, next(reversed(service._tasks)))["state"] == "succeeded"
+        tail = BeautifulSoup(client.get(latest).data, "html.parser")
+        assert tail.select("[data-chat-message-id]")
+        assert tail.select_one("[data-wechat-last-archive-page]") is None
+
+        assert client.get("/browser", query_string={**params, "account": "account:wxid_account_b"}).status_code == 200
+        other = next(reversed(service._tasks))
+        assert _done(service, other)["state"] == "failed"
+        assert history.read_bytes() == before
     finally:
         app.extensions["runtime_shutdown"]()
 
@@ -740,5 +812,29 @@ def test_source_change_during_ready_proof_inventory_cannot_transfer_old_page(tmp
         assert result is None
         assert replacement["task_id"] != job["task_id"]
         assert service.status(job["task_id"])["state"] == "failed"
+    finally:
+        service.shutdown()
+
+
+def test_selected_chat_survives_unrelated_event_publication(tmp_path, monkeypatch):
+    session = "wechat:" + "a" * 64
+    directory = tmp_path / "messaging" / "wechat" / "conversation_events"
+    directory.mkdir(parents=True)
+    selected = directory / ("a" * 64 + ".json")
+    selected.write_text("first proof")
+    expected = _page(marker="selected")
+    service = WechatBrowserReadService(tmp_path, loader=lambda _: expected, validator=lambda _: None)
+    monkeypatch.setattr(service, "_pin", lambda: "same archive")
+    try:
+        parameters = {"session": session}
+        _, task = service.acquire(parameters, wait=False)
+        assert _done(service, task["task_id"])["state"] == "succeeded"
+        assert service.acquire(parameters)[0] is expected
+        other = directory / ("b" * 64 + ".json")
+        other.write_text("unrelated valid proof")
+        assert service.acquire(parameters)[0] is expected
+        selected.write_text("updated proof for selected chat")
+        _, fresh = service.acquire(parameters, wait=False)
+        assert fresh["task_id"] != task["task_id"]
     finally:
         service.shutdown()

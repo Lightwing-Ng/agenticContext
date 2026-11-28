@@ -1,6 +1,6 @@
 """Stream one complete source-scoped WeChat timeline from pinned local inputs.
 
-Code version: v1.6.5-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from __future__ import annotations
@@ -186,6 +186,11 @@ class WechatSessionExport:
 
         self.detail_history_path = repository.path
         self.detail_inputs = detail_input_identities(repository.path)
+        from .wechat_ipad_supplement import FILENAME as ipad_filename
+
+        ipad_path = repository.path.with_name(ipad_filename)
+        if ipad_path.exists():
+            self.sources[ipad_path] = _identity(ipad_path)
         detail_path = repository.path.with_name(detail_filename)
         if detail_path.exists():
             self.sources[detail_path] = _identity(detail_path)
@@ -345,6 +350,9 @@ class WechatSessionExport:
             validated_recovery_receipt,
         )
 
+        from .wechat_ipad_supplement import mark_source_context
+
+        mark_source_context(self.connection, items)
         mark_mac_recovery_rows(self.connection, items)
         for item in items:
             receipt = validated_recovery_receipt(item)

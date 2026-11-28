@@ -1,6 +1,6 @@
 """Authenticated raw overviews survive reloads without reusing changed evidence.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.6-codex.0
 """
 
 from collections import OrderedDict
@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import sqlite3
@@ -621,3 +622,98 @@ def test_navigation_relocation_preserves_signed_rows_without_admitting_current_d
     snapshot.write_bytes(encoded)
     os.utime(fixture.registry, None)
     assert _load_previous(fixture) == (None, [])
+
+
+def test_ipad_preview_requires_an_additive_successor_and_unchanged_upstream(snapshot_store):
+    from app.core.wechat_conversation_events import _identity
+    from app.core.wechat_ipad_supplement import FILENAME as IPAD
+
+    repository = snapshot_store.repository
+    history_identity = _file_identity(repository.path)
+    target = repository.path.with_name(IPAD)
+    bank_path = str(repository.path.with_name("macos_recovery.sqlite3"))
+    completion_path = str(repository.path.with_name(FILENAME))
+    original = snapshots._pin(repository, history_identity)
+    def publish(parent):
+        next_generation = target.with_suffix(".candidate")
+        next_generation.touch(mode=0o600)
+        with closing(sqlite3.connect(next_generation)) as db, db:
+            db.execute("CREATE TABLE archive_info(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            db.executemany("INSERT INTO archive_info VALUES(?,?)", (
+                ("format", "1"), ("preview_parent", json.dumps(parent)), ("baseline_sha256", "a" * 64),
+                ("history_partitions_sha256", "b" * 64),
+            ))
+        os.replace(next_generation, target)
+        if os.name == "nt":
+            owner_only_files.ensure_owner_only(target)
+        return snapshots._pin(repository, history_identity)
+
+    first = publish(None)
+    assert snapshots._preview_pin_matches(original, first, completion_path, bank_path)
+    prior_identity = first["inputs"][str(target.resolve())]
+    second = publish(prior_identity)
+    assert snapshots._preview_pin_matches(first, second, completion_path, bank_path)
+    assert not snapshots._preview_pin_matches(original, second, completion_path, bank_path)
+    wrong_upstream = {**first, "inputs": {**first["inputs"], bank_path: _identity(target)}}
+    assert not snapshots._preview_pin_matches(wrong_upstream, second, completion_path, bank_path)
+
+    mac = repository.path.with_name("macos_recovery.sqlite3")
+    def publish_mac(version):
+        candidate = mac.with_suffix(".pending")
+        candidate.touch(mode=0o600)
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("CREATE TABLE revision(value INTEGER)")
+            db.execute("INSERT INTO revision VALUES(?)", (version,))
+        os.replace(candidate, mac)
+        if os.name == "nt":
+            owner_only_files.ensure_owner_only(mac)
+
+    publish_mac(1)
+    before_both = snapshots._pin(repository, history_identity)
+    publish_mac(2)
+    both = publish(before_both["inputs"][str(target.resolve())])
+    assert snapshots._preview_pin_matches(before_both, both, completion_path, bank_path)
+    contacts = str(repository.path.with_name("contacts.sqlite3"))
+    changed_contacts = {**both, "inputs": {**both["inputs"], contacts: _identity(target)}}
+    assert not snapshots._preview_pin_matches(before_both, changed_contacts, completion_path, bank_path)
+    assert not snapshots._preview_pin_matches(second, both, completion_path, bank_path)
+    if os.name != "nt":
+        mac.chmod(0o644)
+        assert not snapshots._preview_pin_matches(
+            before_both, snapshots._pin(repository, history_identity), completion_path, bank_path,
+        )
+        target.chmod(0o644)
+        assert not snapshots._preview_pin_matches(
+            first, snapshots._pin(repository, history_identity), completion_path, bank_path,
+        )
+
+def test_long_overview_stops_on_input_change_and_the_next_build_recovers(snapshot_store, monkeypatch):
+    repository = snapshot_store.repository
+    original = repository._timeline_tables
+    path = repository.path.with_name("ipad_supplement.sqlite3")
+    seen = []
+    monkeypatch.setattr(snapshots, "_BUILD_PIN_CHECK_OPCODES", 10)
+    monkeypatch.setattr(snapshots, "_BUILD_PIN_CHECK_SECONDS", 0.0)
+
+    def busy_timeline(connection, *_args, **_kwargs):
+        def touch_input(value):
+            seen.append(value)
+            if value == 6:
+                path.touch()
+            return value
+
+        connection.create_function("observe_overview_row", 1, touch_input)
+        connection.execute(
+            "WITH RECURSIVE numbers(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM numbers WHERE x<1000) "
+            "SELECT SUM(observe_overview_row(x)) FROM numbers"
+        ).fetchone()
+        pytest.fail("An obsolete overview query reached its last row")
+
+    monkeypatch.setattr(repository, "_timeline_tables", busy_timeline)
+    assert _load(snapshot_store) == (None, [])
+    assert 6 <= seen[-1] < 30
+    assert not snapshots._PENDING
+    assert not (repository.path.parent / "browser_cache/conversations.snapshot").exists()
+    path.unlink()
+    monkeypatch.setattr(repository, "_timeline_tables", original)
+    assert _load(snapshot_store)[0] is not None

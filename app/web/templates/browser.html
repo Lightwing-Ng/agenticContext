@@ -1,4 +1,4 @@
-<!-- Code version: v1.118.15-codex.0 -->
+<!-- Code version: v1.118.29-codex.0 -->
 {% from "_wechat_display_name.html" import display_name as wechat_display_name %}
 <!doctype html>
 <html lang="en-US">
@@ -17,15 +17,15 @@
     <script defer src="{{ url_for('static', filename='scrollable-data-table.js', v='scrollable-data-table-v1.0.3-codex.0') }}"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='browser-search.css', v='browser-search-v1.4.6-codex.0') }}">
     {# Clear local navigation state before the contact-return pagehide checkpoint runs. #}
-    <script defer src="{{ url_for('static', filename='waiting-modal.js', v='waiting-modal-v1.5.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='waiting-modal.js', v='waiting-modal-v1.6.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-sidebar-filters.js', v='browser-sidebar-filters-v1.1.0-codex.0') }}"></script>
     {% if filters.view == 'text' and filters.source == 'wechat' %}
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-kind-badge.css', v='wechat-kind-badge-v1.0.1-codex.0') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='browser-messaging.css', v='browser-messaging-v1.27.0-codex.0') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='browser-messaging.css', v='browser-messaging-v1.27.2-codex.0') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-exchange.css', v='wechat-exchange-v1.4.1-codex.0') }}">
     <script defer src="{{ url_for('static', filename='wechat-exchange.js', v='wechat-exchange-v1.2.2-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='wechat-refresh.js', v='wechat-refresh-v1.9.0-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.3.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-refresh.js', v='wechat-refresh-v1.15.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.4.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='wechat-contact-navigation.js', v='wechat-contact-navigation-v1.1.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='disclosure-motion.js', v='disclosure-motion-v1.3.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-messaging.js', v='browser-messaging-v1.20.0-codex.0') }}"></script>
@@ -49,7 +49,9 @@
 {% from "_notice_banner.html" import render_notice_banner %}
 {% set is_zhihu_text = filters.view == "text" and filters.source == "zhihu" %}
 {% set is_wechat_text = filters.view == "text" and filters.source == "wechat" %}
-{% set wechat_read_loading = is_wechat_text and wechat_read_job and wechat_read_job.state != "failed" and wechat_read_job.status_url %}
+{% set wechat_primary_only = is_wechat_text and text_page.messaging and text_page.messaging.primary_archive_only|default(false) %}
+{% set reconnecting_account = wechat_read_account_preview and not wechat_primary_only and wechat_read_job and wechat_read_job.reason|default('') == 'source_generation_changed' %}
+{% set wechat_read_loading = is_wechat_text and wechat_read_job and (wechat_read_job.state != "failed" or reconnecting_account) and wechat_read_job.status_url %}
 {% set is_text_session_shell = filters.view == "text" and (text_page.session_detail or (is_wechat_text and wechat_read_job and filters.session)) %}
 {% set wechat_account_refresh_id = wechat_account_refresh_id|default('') %}
 {% set no_project_filter = "__no_project__" %}
@@ -266,7 +268,7 @@
                                 type="button"
                                 class="circular-icon-button global-quick-action-button browser-session-refresh-button wechat-account-refresh"
                                 aria-label="Refresh WeChat account"
-                                title="{{ 'Refresh WeChat account' if wechat_account_refresh_available else 'Refresh requires verified local WeChat keys' }}"
+                                title="{{ 'Refresh WeChat account' if wechat_account_refresh_available else 'Refresh requires a verified account and configured local WeChat sources' }}"
                                 data-wechat-account-refresh
                                 data-wechat-account-id="{{ wechat_account_refresh_id }}"
                                 data-wechat-refresh-url="{{ url_for('local_resources.browser_wechat_account_refresh') }}"
@@ -274,18 +276,25 @@
                             ><span class="icon wechat-refresh-icon" aria-hidden="true"></span></button>
                             {% endif %}
                             {% if is_wechat_text and is_text_session_shell and (not wechat_read_job or wechat_read_loading) %}
-                            {% if not wechat_read_job and wechat_refresh_available|default(false) %}
+                            {% if not wechat_read_job and (wechat_primary_only or wechat_refresh_available|default(false)) %}
                             <button
                                 type="button"
                                 class="circular-icon-button global-quick-action-button browser-session-refresh-button wechat-conversation-refresh"
+                                {% if wechat_primary_only %}
+                                disabled
+                                data-wechat-refresh-unavailable
+                                aria-describedby="wechat_primary_archive_notice"
+                                {% else %}
                                 data-wechat-conversation-refresh
                                 data-wechat-refresh-url="{{ url_for('local_resources.browser_wechat_refresh') }}"
                                 data-wechat-session-id="{{ text_page.current_session.stable_id }}"
                                 {% if not filters.q and ('page' not in request.args or text_page.current_page == text_page.total_pages) %}
                                 data-wechat-refresh-follow-page-size="{{ text_page.page_size }}"
+                                data-wechat-refresh-visible-total="{{ text_page.total_count }}"
+                                {% endif %}
                                 {% endif %}
                                 aria-label="Refresh chat history"
-                                title="Refresh chat history"
+                                title="{{ 'Refresh requires archive source verification' if wechat_primary_only else 'Refresh chat history' }}"
                             ><span class="icon wechat-refresh-icon" aria-hidden="true"></span></button>
                             {% else %}
                             <span class="wechat-conversation-refresh" aria-hidden="true"{% if wechat_read_loading %} data-wechat-read-placeholder{% endif %}></span>
@@ -296,7 +305,7 @@
                             {% endif %}
                             {% if is_wechat_text and is_text_session_shell and wechat_read_loading %}
                             <span class="wechat-exchange-actions" aria-hidden="true" data-wechat-read-placeholder></span>
-                            {% elif is_wechat_text and is_text_session_shell and not wechat_read_job %}
+                            {% elif is_wechat_text and is_text_session_shell and not wechat_read_job and not wechat_primary_only %}
                             {% include "_wechat_exchange_actions.html" %}
                             {% endif %}
                             <div class="field browser-filter-field browser-search-field" data-browser-search>
@@ -429,7 +438,8 @@
                         {% set account_sources = text_page.messaging.accounts|selectattr('key', 'equalto', filters.account)|list if filters.account else text_page.messaging.accounts %}
                         {% set metric_values = (text_page.conversation_count, text_page.messaging.message_count, account_sources|length) %}
                         {% endif %}
-                        {% for label in ("Conversations", "Messages", "Account sources") %}
+                        {% set count_label = "Primary archive messages" if wechat_primary_only else "Messages" %}
+                        {% for label in ("Conversations", count_label, "Account sources") %}
                         <div class="metric-card foundation-metric-card metric-card-accent">
                             <span class="metric-label">{{ label }}</span>
                             {% if wechat_read_loading %}
@@ -1372,7 +1382,7 @@
     message_attrs="data-wechat-refresh-copy",
     role="status",
     is_hidden=true,
-    numbered=false
+    message_container=true
 ) %}{% endcall %}
 {% endif %}
 

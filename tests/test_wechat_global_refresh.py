@@ -1,12 +1,14 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.4.2-codex.0
+Code version: v1.6.1-codex.0
 """
 
-from contextlib import closing
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 import hashlib
 import json
+from multiprocessing import get_context
 import sqlite3
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ from app.core import wechat_mac_refresh as refresh_service
 from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_mac_refresh_worker as refresh_worker
 from app.core import wechat_macos_recovery_bank as bank
+from app.core.wechat_archive import WechatArchiveRepository, WechatTimelineProjectionError
 from app.core.wechat_mac_refresh_source import (
     KeyReference, RefreshError, RefreshIssue, SourceSnapshotChanged,
 )
@@ -70,6 +73,9 @@ class Registry:
 
     def missing_database_count(self, _references):
         return 2
+
+    def unconfigured_directory_database_count(self, _account_ids, _references):
+        return 0
 
 
 def _add_scope(history, session, peer="wxid_synthetic_second"):
@@ -247,6 +253,36 @@ def test_account_refresh_reads_one_owner_once_and_publishes_all_eligible_chats(
         service.shutdown()
 
 
+def test_account_refresh_receipt_preserves_safe_exclusion_reasons(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    rows = [*records[:-1], {**records[-1], "real_sender_id": 999}]
+    registry = Registry(tmp_path)
+    service = refresh_service.WechatMacRefreshService(
+        root, key_registry=registry, platform="darwin", durable_status=True,
+    )
+    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
+    monkeypatch.setattr(global_refresh, "read_database", lambda *_a, **_kw: refresh_fixtures._database(scope, rows))
+    try:
+        token = service.start_account(OWNER)["task_id"]
+        result = refresh_fixtures._wait(service, token)
+        assert result["state"] == "succeeded", result
+        assert result["checked"] == 4 and result["excluded"] == 1
+        assert result["excluded_reasons"] == {"row_missing_authenticated_sender": 1}
+    finally:
+        service.shutdown()
+
+    reopened = refresh_service.WechatMacRefreshService(
+        root, key_registry=registry, platform="darwin", durable_status=True,
+    )
+    try:
+        assert reopened.status(token)["excluded_reasons"] == result["excluded_reasons"]
+    finally:
+        reopened.shutdown()
+
+
 @pytest.mark.parametrize(
     ("error", "attempts", "issue"),
     (
@@ -386,6 +422,29 @@ def test_inventory_reads_metadata_only_and_excludes_ineligible_scopes(
     assert all(reference.key is None for reference in inventory.references)
 
 
+def test_unfiltered_inventory_reports_message_shards_for_accounts_without_keys(
+    refresh_archive, tmp_path, monkeypatch
+):
+    root, history, session, _records = refresh_archive
+    other = _add_other_account(history, session)
+    registry = global_refresh.KeyRegistry(
+        key_root=tmp_path / "absent-keys", native_root=tmp_path / "native"
+    )
+    message_path = registry.native_root / (other.account_id + "_abcd") / "db_storage/message"
+    message_path.mkdir(parents=True)
+    (message_path / "message_0.db").write_bytes(b"Synthetic encrypted source")
+    monkeypatch.setattr(
+        global_refresh,
+        "read_database",
+        lambda *_args, **_kwargs: pytest.fail("Inventory must not decrypt"),
+    )
+
+    inventory = global_refresh.inventory_global_refresh(root, registry)
+    assert inventory.summary["accounts_without_keys"] == 2
+    assert inventory.summary["unavailable_sources"] == 1
+    assert inventory.references == ()
+
+
 def test_each_shard_is_read_once_and_metadata_is_shared_across_scopes(
     refresh_archive, tmp_path, monkeypatch
 ):
@@ -491,6 +550,75 @@ def test_unbound_scope_is_skipped_without_affecting_an_independent_scope(
     assert progress[-1]["reason_codes"] == {"scope_account_binding_unavailable": 1}
 
 
+def test_unverified_archive_timeline_has_a_redacted_scope_reason(
+    refresh_archive, tmp_path, monkeypatch
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    second = _add_scope(history, session)
+    monkeypatch.setattr(
+        global_refresh,
+        "read_database",
+        lambda *_args, **_kwargs: _with_second_database(scope, records, second),
+    )
+    timeline_tables = WechatArchiveRepository._timeline_tables
+    status = "Private synthetic timeline status"
+
+    def unverified_timeline(repository, connection, identity, *, conversation_id, **options):
+        if conversation_id == session:
+            raise WechatTimelineProjectionError(status)
+        return timeline_tables(
+            repository, connection, identity, conversation_id=conversation_id, **options,
+        )
+
+    monkeypatch.setattr(WechatArchiveRepository, "_timeline_tables", unverified_timeline)
+    progress, excluded = [], []
+    packets = list(global_refresh.iter_global_refresh_packets(
+        root, registry=Registry(tmp_path), on_progress=progress.append, on_excluded=excluded.append,
+    ))
+
+    assert [packet["session_id"] for packet in packets] == [second.session_id]
+    assert progress[-1]["skipped_scopes"] == 1
+    assert progress[-1]["reason_codes"] == {"scope_archive_timeline_unverified": 1}
+    assert len(excluded) == 1
+    assert (excluded[0]["session_id"], excluded[0]["reason"]) == (
+        session, "scope_archive_timeline_unverified",
+    )
+    assert status not in json.dumps(excluded + progress)
+
+
+def test_account_refresh_fails_without_staging_when_its_archive_timeline_is_unverified(
+    refresh_archive, tmp_path, monkeypatch
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh_service.WechatMacRefreshService(
+        root, key_registry=Registry(tmp_path), platform="darwin",
+    )
+    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
+    monkeypatch.setattr(
+        global_refresh,
+        "read_database",
+        lambda *_args, **_kwargs: refresh_fixtures._database(scope, records),
+    )
+
+    def unverified_timeline(*_args, **_options):
+        raise WechatTimelineProjectionError("Private synthetic timeline status")
+
+    monkeypatch.setattr(WechatArchiveRepository, "_timeline_tables", unverified_timeline)
+    before = bank._inputs(history)
+    try:
+        token = service.start_account(OWNER)["task_id"]
+        state = refresh_fixtures._wait(service, token)
+        assert (state["state"], state["checked"], state["added"]) == ("failed", 0, 0)
+        assert (state["parts_total"], state["parts_completed"], state["skipped_parts"]) == (1, 1, 0)
+        assert state["message"] == RefreshIssue.ARCHIVE_VERIFICATION_REQUIRED.value
+        assert refresh_worker._safe_result(json.dumps(state))["message"] == state["message"]
+        assert bank._inputs(history) == before
+    finally:
+        service.shutdown()
+
+
 def test_exclusion_receipts_preserve_coordinates_without_body_or_exception_text(
     refresh_archive, tmp_path, monkeypatch
 ):
@@ -522,26 +650,48 @@ def test_exclusion_receipts_preserve_coordinates_without_body_or_exception_text(
     assert max(frame["part_rows_processed"] for frame in progress) == 4
 
 
+@pytest.mark.parametrize("parallel", [False, True])
 def test_cancellation_closes_the_current_snapshot_and_is_not_a_skipped_source(
-    refresh_archive, tmp_path, monkeypatch
+    refresh_archive, tmp_path, monkeypatch, parallel,
 ):
     root, _history, session, records = refresh_archive
     scope = projection.resolve_scope(root, session)
     database = refresh_fixtures._database(scope, records)
     monkeypatch.setattr(global_refresh, "read_database", lambda *_args, **_kwargs: database)
     cancelled = False
+    submitted = []
+
+    if parallel:
+        monkeypatch.setattr(projection, "_PROJECTION_BATCH_ROWS", 2)
+        monkeypatch.setattr(projection, "MIN_PARALLEL_PROJECTION_ROWS", 4)
+        monkeypatch.setattr(global_refresh, "MIN_PARALLEL_PROJECTION_ROWS", 4)
+
+        @contextmanager
+        def execution(**_kwargs):
+            with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as pool:
+                def submit(*args):
+                    future = pool.submit(*args)
+                    submitted.append(future)
+                    return future
+
+                yield SimpleNamespace(submit=submit), 2
+
+        monkeypatch.setattr(global_refresh, "native_projection_executor", execution)
 
     def check_cancel():
-        if cancelled:
+        if cancelled or submitted:
             raise RefreshError("Synthetic cancellation")
 
     iterator = global_refresh.iter_global_refresh_packets(
         root, registry=Registry(tmp_path), check_cancel=check_cancel
     )
-    assert next(iterator)["session_id"] == session
-    cancelled = True
+    if not parallel:
+        assert next(iterator)["session_id"] == session
+        cancelled = True
     with pytest.raises(global_refresh.GlobalRefreshCancelled):
         next(iterator)
+    if parallel:
+        assert submitted and all(future.done() for future in submitted)
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         database.connection.execute("SELECT 1")
 
@@ -707,6 +857,115 @@ def test_chunked_projection_splits_by_serialized_bytes_without_losing_rows(
         assert all(len(bank._json(packet).encode()) <= 12_000 for packet in packets)
     finally:
         database.close()
+
+
+def test_global_small_scope_does_not_start_a_projection_pool(refresh_archive, tmp_path, monkeypatch):
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    registry = Registry(tmp_path)
+    monkeypatch.setattr(
+        global_refresh, "read_database",
+        lambda *_args, **_kwargs: refresh_fixtures._database(scope, records),
+    )
+    monkeypatch.setattr(
+        global_refresh, "native_projection_executor",
+        lambda **_kwargs: pytest.fail("A small scope should use the owning process."),
+    )
+    packets = list(global_refresh.iter_global_refresh_packets(root, registry=registry))
+    assert [message["local_id"] for packet in packets for message in packet["messages"]] == [3, 4]
+
+
+def test_global_parallel_byte_windows_match_serial_and_close_prefetch(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    registry = Registry(tmp_path)
+    inventory = global_refresh.inventory_global_refresh(root, registry)
+    baseline = history.read_bytes()
+    changed = records[:2] + [
+        {
+            **records[2],
+            "local_id": local,
+            "server_id": 500 + local,
+            "message_content": f"Synthetic native event {local}: " + "x" * 3_000,
+            "WCDB_CT_message_content": 9 if local in {5, 9} else 0,
+        }
+        for local in range(3, 16)
+    ]
+    monkeypatch.setattr(bank, "MAX_PACKET_BYTES", 12_000)
+    monkeypatch.setattr(projection, "_PROJECTION_BATCH_ROWS", 2)
+    monkeypatch.setattr(projection, "MIN_PARALLEL_PROJECTION_ROWS", 4)
+    monkeypatch.setattr(global_refresh, "MIN_PARALLEL_PROJECTION_ROWS", 4)
+    monkeypatch.setattr(
+        global_refresh, "read_database",
+        lambda *_args, **_kwargs: refresh_fixtures._database(scope, changed),
+    )
+    original_indexes = projection._archive_comparison_indexes
+    original_rows = projection._native_rows
+    scans, checkpoints, submitted = [], [], []
+
+    def indexed(*args, **kwargs):
+        scans.append(True)
+        return original_indexes(*args, **kwargs)
+
+    def native_rows(*args, **kwargs):
+        if window := kwargs.get("window"):
+            assert all(future.done() for future in submitted)
+            checkpoints.append(window.after_local_id)
+        return original_rows(*args, **kwargs)
+
+    def collect(executor):
+        scans.clear()
+        checkpoints.clear()
+        progress, exclusions = [], []
+
+        def execution(*, reserve_for_archive_reads):
+            assert reserve_for_archive_reads
+            return nullcontext((executor, 3))
+
+        monkeypatch.setattr(
+            global_refresh, "native_projection_executor", execution,
+        )
+        packets = list(global_refresh.iter_global_refresh_packets(
+            root, registry=registry, inventory=inventory,
+            on_progress=progress.append, on_excluded=exclusions.append,
+        ))
+        assert len(scans) == 1
+        return packets, progress, exclusions, checkpoints.copy()
+
+    monkeypatch.setattr(projection, "_archive_comparison_indexes", indexed)
+    monkeypatch.setattr(projection, "_native_rows", native_rows)
+    serial = collect(None)
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as pool:
+        def submit(*args):
+            future = pool.submit(*args)
+            submitted.append(future)
+            return future
+
+        executor = SimpleNamespace(submit=submit)
+        parallel = collect(executor)
+        candidate = tmp_path / "parallel-candidate.sqlite3"
+        receipt = bank.stage_mac_recovery_bank(root, parallel[0], candidate, account_ids=(OWNER,))
+        bank.publish_mac_recovery_bank(root, candidate, receipt)
+        published = bank.mac_recovery_bank_path(root).read_bytes()
+        replay = collect(executor)
+        assert replay[0] == []
+        assert replay[2] == parallel[2]
+        assert bank.mac_recovery_bank_path(root).read_bytes() == published
+    assert submitted and all(future.done() for future in submitted)
+    assert bank._json(parallel[0]) == bank._json(serial[0])
+    assert parallel[1:] == serial[1:]
+    packets, progress, exclusions, windows = parallel
+    assert len(windows) == len(packets) > 1
+    assert windows == [None, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14]
+    assert [value["local_id"] for value in exclusions] == [5, 9]
+    assert [message["local_id"] for packet in packets for message in packet["messages"]] == [
+        local for local in range(3, 16) if local not in {5, 9}
+    ]
+    assert progress[-1]["checked"] == len(changed)
+    assert progress[-1]["excluded"] == len(exclusions)
+    assert history.read_bytes() == baseline
 
 
 def test_exact_100520_native_rows_include_the_final_520_and_replay_idempotently(

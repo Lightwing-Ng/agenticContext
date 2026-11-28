@@ -1,4 +1,4 @@
-/* Code version: v1.5.0-codex.0 */
+/* Code version: v1.6.0-codex.0 */
 
 (function initializeWaitingModal() {
     "use strict";
@@ -15,6 +15,7 @@
     const progressCopy = meter?.querySelector("[data-wait-modal-progress-copy]");
     const number = new Intl.NumberFormat("en-US");
     const activeWaits = new Map();
+    let details;
     let focusReturnTarget = null;
     let navigationWait = null;
     let navigationFrame = 0;
@@ -37,7 +38,7 @@
         };
     }
 
-    function renderProgress(progress) {
+    function renderProgress(progress, listCaption) {
         if (!meter || !track || !fill || !progressCopy) return;
         const { processed, total, label, unit } = progress ?? {};
         if (typeof label !== "string" || typeof unit !== "string"
@@ -54,12 +55,33 @@
         track.setAttribute("aria-valuetext", detail);
         fill.style.width = `${percent}%`;
         if (progressCopy.textContent !== detail) progressCopy.textContent = detail;
+        progressCopy.hidden = listCaption;
         meter.hidden = false;
+        return detail;
+    }
+
+    function renderDetails(lines) {
+        if (!copy || (!details && !lines.length)) return;
+        if (!details) {
+            details = document.createElement("ul");
+            details.className = "workspace-modal-copy cache-wait-details";
+            copy.after(details);
+        }
+        if (lines.length !== details.children.length
+            || lines.some((line, index) => details.children[index].textContent !== line)) {
+            details.replaceChildren(...lines.map((line) => {
+                const item = document.createElement("li");
+                item.textContent = line;
+                return item;
+            }));
+        }
+        details.hidden = !lines.length;
     }
 
     function renderLatestWait() {
         const latestWait = Array.from(activeWaits.values()).at(-1);
-        renderProgress(latestWait?.progress);
+        const listCaption = Boolean(copy && Array.isArray(latestWait?.details));
+        const caption = renderProgress(latestWait?.progress, listCaption);
         if (!latestWait) {
             modal.hidden = true;
             return;
@@ -67,6 +89,8 @@
 
         if (title && title.textContent !== latestWait.title) title.textContent = latestWait.title;
         if (copy && copy.textContent !== latestWait.copy) copy.textContent = latestWait.copy;
+        const lines = listCaption ? latestWait.details : [];
+        renderDetails(listCaption && caption ? [...lines, caption] : lines);
         modal.hidden = false;
     }
 
@@ -76,6 +100,7 @@
         const waitOptions = {
             title: normalizedText(options.title, "Working locally"),
             copy: normalizedText(options.copy, "Please wait while the app completes your request on this computer."),
+            details: options.details,
             progress: options.progress,
         };
         const returnFocus = options.returnFocus;
@@ -110,6 +135,7 @@
                 if (Object.hasOwn(options, "copy")) {
                     waitOptions.copy = normalizedText(options.copy, waitOptions.copy);
                 }
+                if (Object.hasOwn(options, "details")) waitOptions.details = options.details;
                 if (Object.hasOwn(options, "progress")) waitOptions.progress = options.progress;
                 // Closing a notification dismisses its feedback while work continues.
                 // A later progress update must not reopen that dismissed notification.

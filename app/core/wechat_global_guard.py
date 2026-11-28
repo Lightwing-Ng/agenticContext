@@ -1,6 +1,6 @@
 """Coordinate global repair applications and merges with local chat refreshes.
 
-Code version: v1.0.1-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 from typing import Iterator, TextIO
 
-from .platform_lock import lock_file, unlock_file
+from .platform_lock import lock_file, lock_shared_nonblocking, unlock_file
 from .wechat_archive import wechat_archive_path
 
 
@@ -68,12 +68,29 @@ def global_refresh_busy(local_store_root: Path | str) -> bool:
     with handle:
         _verify(handle, path)
         try:
-            lock_file(handle, blocking=False)
+            lock_shared_nonblocking(handle)
         except BlockingIOError:
             return True
         try:
             _verify(handle, path)
             return False
+        finally:
+            unlock_file(handle)
+
+
+@contextmanager
+def global_refresh_read_guard(local_store_root: Path | str) -> Iterator[None]:
+    """Pin the global inputs while operating on a disjoint, independently locked supplement."""
+    path = _path(local_store_root)
+    with _open(path, create=True) as handle:
+        _verify(handle, path)
+        try:
+            lock_shared_nonblocking(handle)
+        except BlockingIOError:
+            raise GlobalRefreshBusy() from None
+        try:
+            _verify(handle, path)
+            yield
         finally:
             unlock_file(handle)
 

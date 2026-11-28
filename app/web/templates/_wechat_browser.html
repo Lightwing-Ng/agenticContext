@@ -1,4 +1,4 @@
-{# Code version: v1.44.0-codex.0 #}
+{# Code version: v1.46.0-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -67,6 +67,10 @@
 {% set context = message.messaging %}
 {% set key = dom_key or message.stable_id %}
 {% set display_text = context.display_text if context.display_text is defined else message.content_text %}
+{% set indexed_card = context.provenance.native_card_witness|default({}) if context.provenance else {} %}
+{% if indexed_card.index_only_reply and indexed_card.indexed_display_text %}
+{% set display_text = indexed_card.indexed_display_text %}
+{% endif %}
 {% if context.is_system_notice %}
 {% set has_system_time = context.timestamp_label and message.last_seen_at %}
 <div class="wechat-system-message-row" id="wechat_message_{{ key }}"{% if not embedded %} data-chat-message-id="{{ message.stable_id }}" data-wechat-source-message-id="{{ message.stable_id }}"{% endif %} role="note" aria-label="System message"{% if has_system_time %} aria-describedby="wechat_time_{{ key }}"{% else %} title="{{ context.time_basis or 'Source timestamp unavailable' }}"{% endif %}>
@@ -76,6 +80,7 @@
 {% elif display_text or context.resource or context.forwarded_record or context.quoted_reply %}
 <div class="wechat-message-row"{% if embedded %} data-wechat-embedded-row{% endif %}>
 <article class="browser-chat-message wechat-message wechat-message--{{ context.direction }}" id="wechat_message_{{ key }}"{% if not embedded %} data-chat-message-id="{{ message.stable_id }}"{% endif %} data-wechat-direction="{{ context.direction }}" data-wechat-show-sender="{{ 'false' if context.show_sender_name is defined and not context.show_sender_name else 'true' }}" aria-labelledby="wechat_sender_{{ key }}"{% if context.timestamp_label %} aria-describedby="wechat_time_{{ key }}"{% endif %}>
+    {% if context.ipad_card_source_alias %}<span hidden id="wechat_message_{{ context.ipad_card_source_alias }}" data-wechat-source-alias aria-hidden="true"></span>{% endif %}
     {% for observation in context.source_observations|default([]) if observation.id != message.stable_id %}
     <span hidden id="wechat_message_{{ observation.id }}" data-wechat-source-alias aria-hidden="true"></span>
     {% endfor %}
@@ -114,6 +119,24 @@
                 <dt>Source account</dt><dd>{{ context.account_id or 'Unconfirmed; this source stays separate' }}</dd>
                 {% if context.viewer_display_name %}<dt>Source display name</dt><dd>{{ message.author_label }}</dd>{% endif %}
                 <dt>Archive</dt><dd>{{ context.source_file }}</dd>
+                {% set card_witness = context.provenance.native_card_witness|default({}) %}
+                {% if card_witness.indexed_display_text %}
+                <dt>iPad search index</dt><dd>{{ card_witness.indexed_display_text }}</dd>
+                {% endif %}
+                {% if card_witness.thumbnail %}
+                <dt>iPad thumbnail</dt><dd>{{ card_witness.thumbnail.width }} × {{ card_witness.thumbnail.height }} pixels</dd>
+                {% endif %}
+                {% if card_witness.mac_observations %}
+                <dt>Mac source observations</dt><dd>{{ card_witness.mac_observations|length }}</dd>
+                {% endif %}
+                {% if card_witness.field_conflicts or card_witness.mac_field_conflicts %}
+                <dt>Source differences</dt><dd>Some fields have differing source values.</dd>
+                {% endif %}
+                {% for field, alternatives in (card_witness.display_alternatives or {})|items %}
+                <dt>{{ field|replace('_', ' ') }}</dt>
+                {% for value in alternatives %}<dd>{{ value.text }}</dd>{% endfor %}
+                {% endfor %}
+                {% if context.ipad_mac_card_union %}<dt>Additional source</dt><dd>WeChat for Mac local database</dd>{% if context.ipad_mac_card_union.mac_sender_label %}<dt>Mac sender label</dt><dd>{{ context.ipad_mac_card_union.mac_sender_label }}</dd>{% endif %}{% endif %}
                 {% if context.source_observations %}
                 <dt>Source observations</dt><dd>
                     <span>{{ context.source_observations|length }} preserved observations</span>
@@ -164,9 +187,15 @@
     {{ payment_card(context.payment, display_text) }}
     {% elif context.resource %}
     {{ resource_card(context.resource, message.stable_id, embedded) }}
+    {% if indexed_card.indexed_display_text and context.provenance.resource_reference.app_subtype|default('') == '4' and indexed_card.indexed_display_text != context.resource.label %}
+    <small class="wechat-source-note">iPad search index</small>
+    <div class="wechat-message-text" lang="zh-CN">{{ indexed_card.indexed_display_text }}</div>
+    {% endif %}
     {% else %}
+    {% if indexed_card.index_only_reply %}<small class="wechat-source-note">iPad search index</small>{% endif %}
     <div class="wechat-message-text" lang="zh-CN">{{ display_text }}</div>
     {% endif %}
+    {% if context.ipad_complementary_resource %}{{ resource_card(context.ipad_complementary_resource, message.stable_id, embedded) }}{% endif %}
 </article>
 </div>
 {% endif %}
@@ -175,6 +204,18 @@
 {% endfor %}
 {% endmacro %}
 <section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if text_page.messaging is defined and text_page.messaging and text_page.messaging.event_projection is defined and text_page.messaging.event_projection.count_delta|default(0) %} data-wechat-event-projection="true"{% endif %}>
+    {% if text_page.messaging.primary_archive_only|default(false) %}
+    <p class="wechat-source-note" id="wechat_primary_archive_notice" role="status" data-wechat-primary-archive-only>
+        {% if text_page.session_detail %}
+        Showing the primary archive. The full timeline and refresh require supplemental source verification.
+        {% if not filters.q and text_page.current_page < text_page.total_pages %}
+        <a data-wechat-last-archive-page href="{{ url_for('local_resources.browser', view='text', source='wechat', account=filters.account, chat_kind=filters.chat_kind, session=text_page.current_session.stable_id, session_page=filters.session_page, sort=filters.sort, page=text_page.total_pages) }}">Last archive page</a>
+        {% endif %}
+        {% else %}
+        Showing the primary archive. Supplemental sources are unavailable until their verification is complete.
+        {% endif %}
+    </p>
+    {% endif %}
     {% if text_page.messaging and text_page.messaging.resource_index_status in ['stale', 'invalid'] %}
     <p class="wechat-source-note" role="status">Media and file references need refreshing after the archive changed.</p>
     {% endif %}
@@ -343,7 +384,7 @@
         {% endfor %}
     {% endcall %}
     {% elif text_page.sessions %}
-    {% if wechat_read_preview %}
+    {% if wechat_read_preview and not text_page.messaging.primary_archive_only|default(false) %}
     <p class="wechat-source-note">Message counts are from the last verified snapshot and may include duplicate records.</p>
     {% else %}
     {{ conversation_list_note() }}

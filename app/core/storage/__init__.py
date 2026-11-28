@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.8.1-codex.0
+# Code version: v1.9.0-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -63,6 +63,7 @@ _LAZY_EXPORTS = {
     "wechat_session_export": frozenset({"WechatSessionExport", "WechatSessionSourceChanged"}),
     "storage.wechat_summary_read": frozenset({
         "ACCOUNT_SUMMARY_KINDS", "account_summary_pin", "read_account_summary",
+        "read_primary_account_summary",
     }),
     "storage.wechat_summary_worker": frozenset({"WechatSummaryWorker"}),
     "youtube_cache": frozenset({

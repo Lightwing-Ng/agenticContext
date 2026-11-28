@@ -1,4 +1,4 @@
-/* Code version: v1.3.0-codex.0 */
+/* Code version: v1.4.0-codex.0 */
 
 (() => {
     "use strict";
@@ -165,16 +165,19 @@
             item.row.dataset.taskState = queued ? "queued" : "running";
             setText(item.title, label);
             setText(item.meta, String(task.message || (queued ? "Queued. Waiting to start." : "Cache task in progress.")));
-            item.meter.hidden = queued;
-            item.progress.hidden = queued;
+            const showMeter = !queued && !(localTasks.has(task.id) && task.showMeter === false);
+            item.meter.hidden = !showMeter;
+            item.progress.hidden = !showMeter;
+            if (!showMeter) continue;
             const processed = nonnegativeCount(task.processed);
             const total = nonnegativeCount(task.total);
             const units = { sessions: "sessions", conversations: "sessions", images: "images", answers: "answers", resources: "resources", items: "items", sources: "sources" };
             const unit = units[task.unit] || "items";
             const measured = total > 0;
             const percent = measured ? Math.min(100, processed / total * 100) : 0;
+            const displayPercent = unit === "sources" ? Math.floor(percent) : Math.round(percent);
             const progressText = measured
-                ? `${formatter.format(processed)} / ${formatter.format(total)} ${unit} processed (${Math.round(percent)}%)`
+                ? `${formatter.format(processed)} / ${formatter.format(total)} ${unit} processed (${displayPercent}%)`
                 : processed > 0 ? `${formatter.format(processed)} ${unit} processed` : "Waiting for a work-item total.";
             setText(item.progress, progressText);
             const progressLabel = unit === "sources" ? "source processing progress" : "cache progress";

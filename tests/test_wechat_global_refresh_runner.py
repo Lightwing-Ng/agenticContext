@@ -1,6 +1,6 @@
 """Global repair publication preserves observations and reports its true boundary.
 
-Code version: v1.4.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from contextlib import closing
@@ -524,7 +524,8 @@ def _retry_report(monkeypatch, tmp_path, inventory, failures, **changes):
     return report_path
 
 
-def test_retry_selects_exact_scope_source_pairs_and_ignores_row_failures(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reason", ("scope_projection_failed", "scope_archive_timeline_unverified"))
+def test_retry_selects_exact_scope_source_pairs_and_ignores_row_failures(monkeypatch, tmp_path, reason):
     inventory = _retry_inventory(tmp_path)
     oversized = _scope_failure(inventory)
     unbound = _scope_failure(
@@ -535,7 +536,7 @@ def test_retry_selects_exact_scope_source_pairs_and_ignores_row_failures(monkeyp
         inventory, scope_index=2, reference_index=2,
         reason="row_missing_authenticated_sender",
     )
-    unsupported_scope = {**row_failure, "reason": "scope_projection_failed"}
+    unsupported_scope = {**row_failure, "reason": reason}
     report_path = _retry_report(
         monkeypatch, tmp_path, inventory,
         [oversized, unbound, oversized, row_failure, unsupported_scope],

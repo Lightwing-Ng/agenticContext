@@ -1,6 +1,6 @@
 """Bounded activity probes preserve full-row and typed notice precedence.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
 import json
@@ -255,3 +255,22 @@ def test_operation_batches_limit_notice_scans_and_merge_the_original_id_order(ti
     assert [row["id"] for row in rows] == list(expected)
     assert {row["id"]: row["is_active"] for row in rows} == expected
     assert calls == [1, 1, 1]
+
+
+@pytest.mark.parametrize("scope", [None, "group-a"])
+def test_browser_batch_insert_preserves_exact_activity_for_both_operations(timeline, monkeypatch, scope):
+    monkeypatch.setattr(selection, "ENTRY_BATCH_SIZE", 1)
+    original = _row()
+    _insert(timeline, "primary_rows", original)
+    _entry(timeline, original, encoded=True)
+    _entry(timeline, _row("suppressed"), operation="append", server_id="900", encoded=True)
+    _entry(timeline, _row("active"), operation="append", server_id=900, encoded=True)
+    _entry(timeline, _row("other", conversation_id="group-b"), operation="append", server_id="900")
+    _entry(timeline, _row("no-original"))
+    timeline.execute("ATTACH DATABASE ':memory:' AS secondary_completions")
+    timeline.execute("CREATE TABLE secondary_completions.entries AS SELECT * FROM main.entries")
+    timeline.execute("CREATE TEMP TABLE secondary_completion_active(id TEXT PRIMARY KEY)")
+    with selection.BoundedActiveSelection(timeline, "temp.upstream") as bounded:
+        bounded.insert_browser_active_ids(conversation_id=scope)
+    actual = [row[0] for row in timeline.execute("SELECT id FROM secondary_completion_active ORDER BY id")]
+    assert actual == (["active", "exact", "other"] if scope is None else ["active", "exact"])

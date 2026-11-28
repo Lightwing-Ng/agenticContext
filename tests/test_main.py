@@ -1,6 +1,6 @@
 """Focused regression tests for the application entrypoint.
 
-Code version: v1.5.5-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from __future__ import annotations
@@ -53,6 +53,20 @@ class MainEntrypointTests(unittest.TestCase):
 
         cancel.assert_called_once_with()
         runtime_shutdown.assert_called_once_with()
+
+    def test_entrypoint_cancels_completion_workers_before_browser_cleanup(self) -> None:
+        events = []
+        app = types.SimpleNamespace(
+            extensions={"runtime_shutdown": lambda: events.append("browser")},
+        )
+        with patch.object(main, "__name__", "__main__"), patch.dict(sys.modules, {
+            "app.core.wechat_contact_analysis": types.SimpleNamespace(),
+            "app.core.wechat_secondary_completions": types.SimpleNamespace(
+                cancel_completion_validation_jobs=lambda: events.append("completion"),
+            ),
+        }):
+            main._stop_runtime_services(app)
+        self.assertEqual(events, ["completion", "browser"])
 
     def test_serving_child_keeps_reload_without_exposing_a_debugger(self) -> None:
         """The reloader's serving child builds the app once and enables hot reload."""

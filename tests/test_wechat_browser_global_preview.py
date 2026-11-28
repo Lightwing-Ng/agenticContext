@@ -1,11 +1,13 @@
 """Keep conversation navigation browsable while saved views are verified.
 
-Code version: v1.0.4-codex.0
+Code version: v1.0.6-codex.0
 """
 
 from contextlib import closing
 import sqlite3
 from threading import Event
+import time
+from types import SimpleNamespace
 
 import pytest
 from bs4 import BeautifulSoup
@@ -18,6 +20,79 @@ from tests import test_wechat_session_csv
 
 
 session_app = test_wechat_session_csv.session_app
+
+
+def test_scoped_list_reads_primary_rows_after_summary_verification_fails(
+    session_app, monkeypatch,
+):
+    app, root = session_app
+    repository = WechatArchiveRepository(root)
+    contacts = repository.path.with_name("contacts.sqlite3")
+    with closing(sqlite3.connect(contacts)) as connection, connection:
+        initialize_contact_registry(connection)
+    account = "account:wxid_account_a"
+    with closing(sqlite3.connect(repository.path)) as connection:
+        expected = {
+            row[0] for row in connection.execute(
+                "SELECT id FROM conversations WHERE account_key=?", (account,),
+            )
+        }
+    assert expected
+    monkeypatch.setitem(app.extensions, "wechat_summary_worker", SimpleNamespace(
+        active=True, repository=repository, wake=lambda **_: None,
+        wait_for_publication=lambda: "failed",
+    ))
+    client = app.test_client()
+    filters = {"view": "text", "source": "wechat", "session_view": 1, "account": account}
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            response = client.get("/browser", query_string=filters)
+            assert response.status_code == 200
+            document = BeautifulSoup(response.data, "html.parser")
+            if document.select_one("[data-wechat-primary-archive-only]") or time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+        assert document.select_one("[data-wechat-primary-archive-only]")
+        assert "Primary archive messages" in document.get_text(" ", strip=True)
+        rows = document.select("[data-chat-session-id]")
+        assert {row["data-chat-session-id"] for row in rows} == expected
+        assert {row["data-wechat-account"] for row in rows} == {account}
+        assert document.select_one("[data-wechat-read-pending]") is None
+    finally:
+        app.extensions["runtime_shutdown"]()
+
+
+def test_unfiltered_overview_reads_primary_rows_after_media_verification_fails(session_app):
+    app, root = session_app
+    repository = WechatArchiveRepository(root)
+    before = repository.path.read_bytes()
+    media = repository.path.with_name("media_events.sqlite3")
+    media.write_bytes(b"Stale supplemental index fixture")
+    media.with_name(media.name + "-wal").touch()
+    with closing(sqlite3.connect(repository.path)) as connection:
+        expected = dict(connection.execute("SELECT id,account_key FROM main.conversations"))
+    assert len(set(expected.values())) > 1
+    client = app.test_client()
+    filters = {"view": "text", "source": "wechat", "session_view": 1, "chat_kind": "all"}
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            response = client.get("/browser", query_string=filters)
+            assert response.status_code == 200
+            document = BeautifulSoup(response.data, "html.parser")
+            if document.select_one("[data-wechat-primary-archive-only]") or time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+        assert document.select_one("[data-wechat-primary-archive-only]")
+        assert {
+            row["data-chat-session-id"]: row["data-wechat-account"]
+            for row in document.select("[data-chat-session-id]")
+        } == expected
+        assert document.select_one("[data-chat-message-id], [data-wechat-read-pending]") is None
+        assert repository.path.read_bytes() == before
+    finally:
+        app.extensions["runtime_shutdown"]()
 
 
 @pytest.mark.parametrize("change", ("completion", "reader"))

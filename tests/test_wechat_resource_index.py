@@ -1,6 +1,6 @@
 """Native resource catalogs preserve accounts, source bytes, and undecoded records.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -780,3 +780,28 @@ def test_channels_labels_require_the_exact_subtype_and_unambiguous_literal_field
     metadata = _app_metadata(f"<appmsg>{envelope}</appmsg>", False, False)
     assert "channels_description" not in metadata
     assert "channels_nickname" not in metadata
+
+
+@pytest.mark.parametrize("indexed_video", [True, False])
+def test_index_distinguishes_verified_video_shares_and_local_video_evidence(resources, indexed_video):
+    peer = "peer-group"
+    payload = ("<msg><appmsg><type>4</type><title>Video title</title>"
+               "<url>https://b23.tv/AbCdEf?private-tag=secret</url></appmsg>"
+               "<appinfo><appname>哔哩哔哩</appname></appinfo></msg>")
+    with closing(sqlite3.connect(resources.source)) as db, db:
+        db.execute(f'INSERT INTO "{_table(peer)}" VALUES (?,?,?,?,?,?,?)',
+                   (NOW+3, 1, 13, payload, SERVER-3, 49, 0))
+    if indexed_video:
+        with closing(sqlite3.connect(resources.owner_root / "FileIndex/fileIndexInfo.db")) as db, db:
+            db.execute("INSERT INTO FileIndexInfoTable VALUES(?,?,?,?,?,?,?,?)",
+                       ("a"*32, "13.video", 144, 20, 13, NOW+3, 49, peer))
+    build_resource_index(resources.store, resources.snapshot)
+    ref = next(json.loads(row["provenance"])["resource_reference"] for row in _rows(resources)
+               if row["ordinal"] == 13 and json.loads(row["provenance"])["resource_reference"]["peer_id"] == peer)
+    if indexed_video:
+        assert ref["kind"] == "video" and ref["checksum_md5"] == "a"*32 and not ref.get("availability")
+        assert "public_video_share" not in ref
+    else:
+        assert (ref["kind"], ref["app_name"], ref["safe_title"]) == ("app", "哔哩哔哩", "Video title")
+        assert ref["public_video_share"] == "bilibili" and ref["availability"] == "metadata_only"
+    assert "b23.tv" not in str(ref) and "private-tag" not in str(ref)

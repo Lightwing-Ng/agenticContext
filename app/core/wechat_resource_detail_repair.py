@@ -1,6 +1,6 @@
 """Review and atomically publish bounded native resource-detail batches.
 
-Code version: v1.4.3-codex.0
+Code version: v1.4.4-codex.0
 """
 
 from collections import Counter, defaultdict
@@ -259,7 +259,7 @@ def stage_resource_detail_repair(
             try:
                 conversations, messages, status = repository._timeline_tables(
                     connection, _file_identity(repository.path), conversation_id=session,
-                    strict=True, include_resource_details=False,
+                    strict=True, include_resource_details=False, include_ipad=False,
                 )
             except WechatTimelineProjectionError as error:
                 prior = by_retained_session.get(session, ())

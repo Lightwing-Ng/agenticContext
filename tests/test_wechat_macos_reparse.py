@@ -1,6 +1,6 @@
 """Same native bytes may gain bounded semantics without rewriting prior observations.
 
-Code version: v1.3.2-codex.0
+Code version: v1.3.3-codex.0
 """
 
 from contextlib import closing
@@ -166,6 +166,48 @@ def test_quote_label_completion_cannot_change_existing_source_evidence(bank_arch
     else:
         assert receipt["reparsed"] == 0 and receipt["conflicts"] > 0
     assert fixture.bank_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("failed_history", [False, True], ids=["ineligible", "unproved-revision"])
+def test_same_source_projection_conflict_preserves_incumbent_and_accepts_other_rows(
+    bank_archive, monkeypatch, failed_history,
+):
+    fixture = bank_archive
+    if failed_history:
+        original, update = _packets(fixture, "quote")
+        historical = repair.historical_occurrence
+
+        def reject_proposed_revision(connection, occurrence, **options):
+            if repair._has_table(connection):
+                return False
+            return historical(connection, occurrence, **options)
+
+        monkeypatch.setattr(repair, "historical_occurrence", reject_proposed_revision)
+    else:
+        original = deepcopy(fixture.group)
+        original["messages"] = [fixtures._message(90, 1, raw="Saved message body")]
+        update = deepcopy(original)
+        message = update["messages"][0]
+        message["text"] = message["native_text"]["text"] = "A conflicting projection"
+    update["messages"].append(fixtures._message(91, 1, raw="Independent new message"))
+    fixtures._publish(fixture, packets=[original], name="preserved-projection")
+    prior_messages = _rows(fixture.bank_path, "messages")
+    prior_occurrences = _rows(fixture.bank_path, "occurrences")
+    prior_events = _rows(fixture.bank_path, "event_keys")
+    primary = fixture.history.read_bytes()
+
+    for attempt in range(2):
+        result = fixtures._publish(fixture, packets=[update], name=f"isolated-conflict-{attempt}")
+        assert result["added"] == result["occurrences_added"] == int(attempt == 0)
+        assert result["conflicts"] == 1 and result["reparsed"] == 0
+    assert set(prior_messages) < set(_rows(fixture.bank_path, "messages"))
+    assert set(prior_occurrences) < set(_rows(fixture.bank_path, "occurrences"))
+    assert set(prior_events) < set(_rows(fixture.bank_path, "event_keys"))
+    assert len(_rows(fixture.bank_path, "gaps")) == 1
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
+        assert not repair._has_table(connection)
+        bank._validate_bank(connection, fixture.history)
+    assert fixture.history.read_bytes() == primary
 
 
 def _app_card_packets(fixture, *, prior_title=False):
@@ -408,8 +450,9 @@ def test_card_reparse_cannot_replace_a_known_source_label(bank_archive, field):
     fixtures._publish(fixture, packets=[new], name="known-card-labels")
     changed = deepcopy(new)
     changed["messages"][0]["resource"][field] = "Conflicting source label"
-    with pytest.raises(ValueError, match="revision history"):
-        fixtures._stage(fixture, packets=[changed], name="conflicting-card-label")
+    candidate, receipt = fixtures._stage(fixture, packets=[changed], name="conflicting-card-label")
+    assert receipt["conflicts"] == 1 and receipt["reparsed"] == 0
+    assert _rows(candidate, "messages") == _rows(fixture.bank_path, "messages")
 
 
 def test_card_metadata_reparse_requires_the_same_native_body_pin(bank_archive):
@@ -419,6 +462,22 @@ def test_card_metadata_reparse_requires_the_same_native_body_pin(bank_archive):
     new["messages"][0]["content_sha256"] = "9" * 64
     with pytest.raises(ValueError, match="changed after"):
         fixtures._stage(fixture, packets=[new], name="changed-card-body")
+
+
+@pytest.mark.parametrize("field,value", [("server_id", "791"), ("create_time", 1700000999)])
+def test_rescanning_a_preserved_locator_rejects_changed_native_coordinates(
+    bank_archive, field, value,
+):
+    fixture = bank_archive
+    original = deepcopy(fixture.group)
+    original["messages"] = [fixtures._message(90, 1, raw="Same raw bytes")]
+    fixtures._publish(fixture, packets=[original], name="pinned-coordinates")
+    update = deepcopy(original)
+    update["messages"][0][field] = value
+    before = fixture.bank_path.read_bytes()
+    with pytest.raises(ValueError, match="preserved Mac source row changed"):
+        fixtures._stage(fixture, packets=[update], name="changed-coordinates")
+    assert fixture.bank_path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -530,8 +589,9 @@ def test_forward_completion_cannot_change_a_retained_leaf(bank_archive):
     native["text_components"][-1]["text"] = "Changed existing source statement"
     native["text"] = native_components_text(native["text_components"])
     new["messages"][0]["text"] = native["text"]
-    with pytest.raises(ValueError, match="revision history"):
-        fixtures._stage(fixture, packets=[new], name="wrong-leaf")
+    candidate, result = fixtures._stage(fixture, packets=[new], name="wrong-leaf")
+    assert result["conflicts"] == 1 and result["reparsed"] == 0
+    assert _rows(candidate, "messages") == _rows(fixture.bank_path, "messages")
 
 
 @pytest.mark.parametrize(
@@ -812,5 +872,6 @@ def test_forward_repair_cannot_reverse_preserved_source_order(bank_archive):
     native["text"] = native_components_text(native["text_components"])
     new["messages"][0]["text"] = native["text"]
     fixtures._publish(fixture, packets=[old], name="ordered-old")
-    with pytest.raises(ValueError, match="revision history"):
-        fixtures._stage(fixture, packets=[new], name="reversed-new")
+    candidate, receipt = fixtures._stage(fixture, packets=[new], name="reversed-new")
+    assert receipt["conflicts"] == 1 and receipt["reparsed"] == 0
+    assert _rows(candidate, "messages") == _rows(fixture.bank_path, "messages")

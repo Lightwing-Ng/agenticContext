@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.5.1-codex.0
+Code version: v1.7.2-codex.0
 """
 
 from __future__ import annotations
@@ -389,7 +389,7 @@ def test_refresh_reloads_the_same_scope_and_preserves_contact_history_for_one_no
         assert page.url == original_url
         banner = page.locator("[data-wechat-refresh-banner]")
         expect(banner).to_be_visible()
-        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history partly refreshed")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history refresh finished with exceptions")
         expect(banner.locator("[data-wechat-refresh-copy]")).to_have_text(
             summary + " Some sources could not be refreshed."
         )
@@ -440,44 +440,47 @@ def test_refresh_result_places_each_metric_on_a_separate_responsive_line(
         }""", has_changes)
         page.reload(wait_until="networkidle")
         banner = page.locator("[data-wechat-refresh-banner]")
-        copy = banner.locator("[data-wechat-refresh-copy]")
+        copy = banner.get_by_role("list")
         expect(banner).to_be_visible()
-        assert copy.text_content() == "\n".join(lines)
-        assert copy.inner_text().splitlines() == lines
+        expect(copy.get_by_role("listitem")).to_have_text(lines)
+        expect(copy).to_have_css("list-style-type", "disc")
+        expect(copy).to_have_css("list-style-position", "outside")
+        assert copy.evaluate("node => node.tagName") == "UL"
         geometry = copy.evaluate(r"""async node => {
             await document.fonts.ready;
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const owner = node.getBoundingClientRect();
             const banner = node.closest('[data-wechat-refresh-banner]').getBoundingClientRect();
-            let offset = 0;
-            const lines = node.textContent.split('\n').map(text => {
+            const lines = Array.from(node.children, item => {
                 const range = document.createRange();
-                range.setStart(node.firstChild, offset);
-                range.setEnd(node.firstChild, offset + text.length);
-                offset += text.length + 1;
+                range.selectNodeContents(item);
                 const rects = Array.from(range.getClientRects()).filter(rect => rect.width > 0);
                 return {
                     top: rects[0].top,
                     bottom: rects.at(-1).bottom,
                     left: Math.min(...rects.map(rect => rect.left)),
                     right: Math.max(...rects.map(rect => rect.right)),
+                    leftSpread: Math.max(...rects.map(rect => rect.left)) - Math.min(...rects.map(rect => rect.left)),
+                    wrapped: rects.length > 1,
                 };
             });
             return {
-                lines, whiteSpace: getComputedStyle(node).whiteSpace,
+                lines,
                 owner: {left: owner.left, right: owner.right, top: owner.top, bottom: owner.bottom},
                 banner: {left: banner.left, right: banner.right, top: banner.top, bottom: banner.bottom},
                 overflow: document.documentElement.scrollWidth - innerWidth,
             };
         }""")
-        assert geometry["whiteSpace"] == "pre-line"
         for previous, current in zip(geometry["lines"], geometry["lines"][1:]):
             assert current["top"] >= previous["bottom"] - 1, geometry
         for line in geometry["lines"]:
+            assert line["leftSpread"] <= 1, geometry
             assert line["left"] >= geometry["owner"]["left"] - 1, geometry
             assert line["right"] <= geometry["owner"]["right"] + 1, geometry
             assert line["top"] >= geometry["banner"]["top"] - 1, geometry
             assert line["bottom"] <= geometry["banner"]["bottom"] + 1, geometry
+        if width == 320:
+            assert any(line["wrapped"] for line in geometry["lines"])
         assert geometry["overflow"] <= 1, geometry
         assert not writes
     finally:
@@ -508,6 +511,7 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         page.route("**/api/cache/activity", lambda route: route.fulfill(json={"tasks": []}))
         modal = page.locator("#cache_wait_modal")
         copy = page.locator("#cache_wait_modal_copy")
+        items = modal.get_by_role("listitem")
         close = modal.get_by_role("button", name="Close waiting notification")
         trigger = page.locator("[data-cache-activity-trigger]")
         panel = page.locator("[data-cache-activity-panel]")
@@ -515,8 +519,13 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         expect(modal).to_be_visible()
         expect(close).to_be_focused()
         expect(close).to_have_css("opacity", "1")
-        reading = "Reading source 2 of 7. 1,234 messages checked. 56 possible updates identified."
-        expect(copy).to_have_text(reading)
+        expect(copy).to_have_text("Reading chat sources.")
+        expect(items).to_have_text([
+            "Source 2 of 7.",
+            "1,234 source records checked in total.",
+            "56 candidate records selected for verification.",
+            "1 / 7 sources processed (14%)",
+        ])
         assert "synthetic-source" not in modal.inner_text()
         assert "Added" not in modal.inner_text()
         source_meter = modal.get_by_role("progressbar", name="WeChat refresh source processing progress")
@@ -525,10 +534,16 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         geometry = modal.locator(".workspace-modal-dialog").bounding_box()
         assert geometry["width"] == pytest.approx(min(420, width - 32), abs=1)
 
-        snapshot.update(phase="comparing", part_rows_processed=1_234, part_rows_total=2_000)
+        snapshot.update(phase="archive", checked=0, candidates=0, parts_completed=0)
+        expect(copy).to_have_text("Preparing the saved conversation for comparison.")
+        expect(items).to_have_text(["0 of 7 sources processed."])
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+
+        snapshot.update(phase="comparing", parts_completed=1, part_rows_processed=1_234, part_rows_total=2_000)
         record_meter = modal.get_by_role("progressbar", name="Source 2 of 7 record processing progress")
         expect(record_meter).to_have_attribute("aria-valuenow", "61")
-        expect(record_meter).to_have_attribute("aria-valuetext", "1,234 / 2,000 records processed (61%)")
+        expect(record_meter).to_have_attribute("aria-valuetext", "1,234 / 2,000 stored records processed (61%)")
+        expect(items.nth(1)).to_have_text("1,234 source records checked in total.")
 
         close.click()
         expect(modal).to_be_hidden()
@@ -541,18 +556,24 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         expect(task).to_be_visible()
         expect(meter).to_be_visible()
         expect(row).to_contain_text("1 / 7 sources processed")
-        expect(row).to_contain_text("Comparing messages in source 2 of 7.")
+        expect(row).to_contain_text("Comparing stored records in source 2 of 7. New messages are counted after saving.")
+
+        snapshot.update(parts_completed=7, part_current=7, part_rows_processed=2_000)
+        expect(meter).to_be_hidden()
+        expect(row).to_contain_text("Source scan complete (7 of 7).")
+        expect(row).to_have_attribute("data-task-state", "running")
 
         snapshot.update(
             phase="checking", parts_completed=7, part_current=0,
             checked=12_345, candidates=64, skipped_parts=1, unavailable_parts=2,
         )
         details = (
-            "12,345 messages checked. 64 possible updates identified. "
+            "12,345 source records checked in total. 64 candidate records selected for verification. "
             "1 source could not be verified. 2 additional sources need verified keys."
         )
         expect(row).to_contain_text("Validating possible changes.")
         expect(row).to_contain_text(details)
+        expect(meter).to_be_hidden()
         snapshot.update(phase="saving")
         expect(row).to_contain_text("Saving verified changes.")
         expect(modal).to_be_hidden()
@@ -566,9 +587,15 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         expect(panel).to_be_hidden()
         expect(modal).to_be_visible()
         expect(close).to_be_focused()
-        expect(copy).to_have_text(f"Saving verified changes. {details}")
-        expect(source_meter).to_have_attribute("aria-valuenow", "100")
-        expect(source_meter).to_have_attribute("aria-valuetext", "7 / 7 sources processed (100%)")
+        expect(copy).to_have_text("Saving verified changes.")
+        expect(items).to_have_text([
+            "Source scan complete (7 of 7).",
+            "12,345 source records checked in total.",
+            "64 candidate records selected for verification.",
+            "1 source could not be verified.",
+            "2 additional sources need verified keys.",
+        ])
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
         expect(refresh).to_be_disabled()
         page.keyboard.press("Escape")
         expect(modal).to_be_hidden()

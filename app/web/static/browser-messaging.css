@@ -1,7 +1,17 @@
-/* Code version: v1.27.0-codex.0 */
+/* Code version: v1.27.2-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
-[data-wechat-refresh-copy] {
+[data-wechat-refresh-copy] > p {
     white-space: pre-line;
+}
+
+[data-wechat-refresh-copy] > ul {
+    list-style: disc outside;
+}
+
+.cache-wait-details {
+    grid-row: auto;
+    padding-inline-start: 1.25em;
+    list-style: disc outside;
 }
 
 .cache-wait-progress:not([hidden]) {

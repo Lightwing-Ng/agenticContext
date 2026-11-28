@@ -1,6 +1,6 @@
 """Configured keys and memory-only snapshots remain scoped and fail closed.
 
-Code version: v1.1.2-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from dataclasses import replace
@@ -100,12 +100,78 @@ def test_registry_rejects_invalid_database_bindings(registry, change):
             keys.references(OWNER)
 
 
-def test_conflicting_keys_cannot_be_selected_silently(registry):
+@pytest.mark.parametrize("load_keys", [False, True])
+def test_conflicting_keys_cannot_be_selected_silently(registry, load_keys):
     keys, vault, _database, row = registry
     another = dict(row, enc_key=bytes(reversed(KEY)).hex())
     vault.write_text(json.dumps(row) + "\n" + json.dumps(another) + "\n")
-    with pytest.raises(source.RefreshError, match="conflict"):
-        keys.references(OWNER, load_keys=True)
+    with pytest.raises(source.RefreshError, match="conflict") as failure:
+        keys.references(OWNER, load_keys=load_keys)
+    assert KEY.hex() not in str(failure.value)
+    assert another["enc_key"] not in str(failure.value)
+
+
+def test_identical_keys_with_different_hex_case_are_equivalent(registry):
+    keys, vault, _database, row = registry
+    another = dict(row, enc_key=row["enc_key"].upper())
+    vault.write_text(json.dumps(row) + "\n" + json.dumps(another) + "\n")
+    assert len(keys.references(OWNER)) == 1
+    assert keys.references(OWNER, load_keys=True)[0].key == KEY
+
+
+def test_explicit_archive_owner_prevents_duplicate_directory_ownership(registry):
+    keys, vault, database, row = registry
+    row["archive_account_id"] = OWNER
+    vault.write_text(json.dumps(row) + "\n")
+    assert keys.references(OWNER)[0].database_path == database
+    assert keys.references("wxid_synthetic") == []
+    assert keys.references(row["account_directory"]) == []
+    with pytest.raises(source.RefreshError, match="belongs to another archive account"):
+        keys.references(row["account_directory"], account_directory=row["account_directory"])
+
+
+def test_explicit_archive_owner_requires_a_canonical_directory_binding(registry):
+    keys, vault, _database, row = registry
+    row["archive_account_id"] = "wxid_synthetic"
+    vault.write_text(json.dumps(row) + "\n")
+    assert keys.references(OWNER) == []
+    with pytest.raises(source.RefreshError, match="lost its explicit account binding") as failure:
+        keys.references("wxid_synthetic")
+    assert row["enc_key"] not in str(failure.value)
+
+
+def test_registry_can_limit_a_legacy_lookup_to_the_exact_requested_directory(registry):
+    keys, vault, database, row = registry
+    stale_directory = OWNER + "_5678"
+    stale = dict(
+        row,
+        account_directory=stale_directory,
+        database_path=str(keys.native_root / stale_directory / row["relative_path"]),
+    )
+    vault.write_text(json.dumps(stale) + "\n" + json.dumps(row) + "\n")
+    with pytest.raises(FileNotFoundError):
+        keys.references(OWNER)
+    filtered = keys.references(OWNER, account_directory=row["account_directory"])
+    assert [reference.database_path for reference in filtered] == [database]
+
+
+def test_unconfigured_directory_inventory_counts_only_unambiguous_resident_shards(registry):
+    keys, _vault, _database, _row = registry
+    other = "wxid_synthetic_config_missing"
+    ambiguous = other + "_abcd"
+    for directory in (OWNER + "_abcd", other, other + "_ef01", ambiguous, "wxid_unrelated_abcd"):
+        message_path = keys.native_root / directory / "db_storage/message"
+        message_path.mkdir(parents=True, exist_ok=True)
+        for name in ("message_1.db", "message_fts.db", "message_2.db-wal"):
+            (message_path / name).write_bytes(b"Synthetic inventory metadata")
+    references = keys.references(OWNER)
+    assert keys.missing_database_count(references) == 1
+    assert keys.message_databases(other) == (
+        keys.native_root / other / "db_storage/message/message_1.db",
+    )
+    assert keys.unconfigured_directory_database_count((OWNER, other, ambiguous), references) == 2
+    with pytest.raises(source.RefreshError):
+        keys.message_databases("..")
 
 
 def test_source_stays_readonly_and_plaintext_is_not_written(registry):

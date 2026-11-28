@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.4.4-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from datetime import datetime
@@ -583,6 +583,54 @@ def test_service_is_explicit_scoped_and_reports_full_canonical_total(
     service.shutdown()
 
 
+def test_conversation_exclusion_totals_survive_status_and_receipt(refresh_archive, monkeypatch):
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(), platform="darwin", durable_status=True,
+    )
+    decode = projection.decode_wcdb_text
+
+    def reject_new_rows(value, marker, **options):
+        if value == "New literal message":
+            raise projection.MissingDictionaryError(7)
+        if value == "Owner reply":
+            raise projection.WCDBDecodeError("Synthetic private interruption")
+        return decode(value, marker, **options)
+
+    monkeypatch.setattr(projection, "decode_wcdb_text", reject_new_rows)
+    monkeypatch.setattr(
+        refresh, "read_database", lambda *_args, **_kwargs: _database(scope, records),
+    )
+
+    try:
+        token = service.start(session)["task_id"]
+        state = _wait(service, token)
+        expected = {"row_missing_zstd_dictionary": 1, "row_wcdb_decode_failure": 1}
+        assert state["state"] == "succeeded"
+        assert state["checked"] == 4 and state["excluded"] == 2
+        assert state["excluded_reasons"] == expected
+        state["excluded_reasons"].clear()
+        assert service.status(token)["excluded_reasons"] == expected
+    finally:
+        service.shutdown()
+
+    app = Flask(__name__)
+    app.extensions[WECHAT_REFRESH_EXTENSION] = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(), platform="darwin", durable_status=True,
+    )
+    blueprint = Blueprint("local_resources", __name__)
+    register_wechat_refresh_routes(blueprint)
+    app.register_blueprint(blueprint)
+    with app.test_client() as client:
+        response = client.get(f"/api/browser/wechat/refresh/{token}")
+    assert response.status_code == 200
+    assert response.json["excluded_reasons"] == expected
+    assert b"Synthetic private interruption" not in response.data
+    assert b"New literal message" not in response.data
+    assert OWNER.encode() not in response.data
+
+
 @pytest.mark.parametrize(("roster_outcome", "message_keys"), [
     ("saved", True),
     ("unavailable", True),
@@ -874,6 +922,31 @@ def test_archive_drift_rejects_publication_without_overwriting_new_state(
     assert state["message"] == RefreshIssue.ARCHIVE_CHANGED.value
 
 
+def test_unverified_existing_timeline_stops_refresh_before_publication(
+    refresh_archive, monkeypatch,
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    media = history.with_name("media_events.sqlite3")
+    media.write_bytes(b"synthetic retained metadata")
+    media.with_name(media.name + "-wal").touch()
+    baseline = bank._inputs(history)
+    service = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(), platform="darwin",
+    )
+    monkeypatch.setattr(
+        refresh, "read_database", lambda *_args, **_kwargs: _database(scope, records),
+    )
+
+    state = _wait(service, service.start(session)["task_id"])
+
+    assert state["state"] == "failed"
+    assert state["message"] == RefreshIssue.ARCHIVE_VERIFICATION_REQUIRED.value
+    assert state["added"] == 0
+    assert bank._inputs(history) == baseline
+    assert not bank.mac_recovery_bank_path(root).exists()
+
+
 def test_cancellation_is_checked_inside_canonical_publish_and_owned_candidate_is_cleaned(
     refresh_archive, monkeypatch
 ):
@@ -940,8 +1013,26 @@ def test_progress_reports_real_counts_without_claiming_uncommitted_additions(
     service = refresh.WechatMacRefreshService(
         root, key_registry=Registry(missing=3), platform="darwin"
     )
+    archive_started, release_archive = Event(), Event()
+    scanning, release_scan = Event(), Event()
     before_publish, release = Event(), Event()
+    comparison = projection._archive_comparison_indexes
+    prepare = projection.prepare_packet
     publish = bank.publish_mac_recovery_bank
+
+    def wait_before_comparison(*args, **kwargs):
+        archive_started.set()
+        assert release_archive.wait(5)
+        return comparison(*args, **kwargs)
+
+    def wait_during_scan(*args, on_rows_scanned, **kwargs):
+        def scanned(rows):
+            on_rows_scanned(rows)
+            if rows == 1:
+                scanning.set()
+                assert release_scan.wait(5)
+
+        return prepare(*args, on_rows_scanned=scanned, **kwargs)
 
     def wait_before_publish(*args, **kwargs):
         before_publish.set()
@@ -951,9 +1042,22 @@ def test_progress_reports_real_counts_without_claiming_uncommitted_additions(
     monkeypatch.setattr(
         refresh, "read_database", lambda *_args, **_kwargs: _database(scope, records)
     )
+    monkeypatch.setattr(projection, "_SCAN_PROGRESS_ROWS", 1)
+    monkeypatch.setattr(projection, "_archive_comparison_indexes", wait_before_comparison)
+    monkeypatch.setattr(refresh, "prepare_packet", wait_during_scan)
     monkeypatch.setattr(bank, "publish_mac_recovery_bank", wait_before_publish)
     token = service.start(session)["task_id"]
     try:
+        assert archive_started.wait(3)
+        state = service.status(token)
+        assert state["phase"] == "archive"
+        assert (state["part_rows_total"], state["part_rows_processed"], state["checked"]) == (4, 0, 0)
+        release_archive.set()
+        assert scanning.wait(3)
+        state = service.status(token)
+        assert state["phase"] == "comparing"
+        assert (state["part_rows_total"], state["part_rows_processed"], state["checked"]) == (4, 1, 0)
+        release_scan.set()
         assert before_publish.wait(3)
         state = service.status(token)
         assert state["state"] == "running" and state["phase"] == "saving"
@@ -970,10 +1074,47 @@ def test_progress_reports_real_counts_without_claiming_uncommitted_additions(
         assert state["added"] == state["upgraded"] == 0
         assert not bank.mac_recovery_bank_path(root).exists()
     finally:
+        release_archive.set()
+        release_scan.set()
         release.set()
     state = _wait(service, token)
     assert state["phase"] == "complete" and state["state"] == "succeeded"
     assert (state["added"], state["total"], state["upgraded"]) == (2, 4, 0)
+
+
+@pytest.mark.parametrize("last_window_verified", [True, False])
+def test_large_conversation_source_publishes_only_after_every_window_is_prepared(
+    refresh_archive, monkeypatch, last_window_verified,
+):
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh.WechatMacRefreshService(root, key_registry=Registry(), platform="darwin")
+    packets = []
+
+    def prepare_windows(*args, **kwargs):
+        for packet in projection.iter_prepare_packets(*args, **kwargs):
+            packets.append(packet)
+            yield packet
+            if not last_window_verified:
+                raise SourceAccountBindingUnavailable("Synthetic later window could not be bound.")
+
+    monkeypatch.setattr(bank, "MAX_PACKET_MESSAGES", 3)
+    monkeypatch.setattr(refresh, "read_database", lambda *_args, **_kwargs: _database(scope, records))
+    monkeypatch.setattr(refresh, "iter_prepare_packets", prepare_windows)
+    try:
+        state = _wait(service, service.start(session)["task_id"])
+        assert state["state"] == "succeeded" and state["parts_completed"] == 1
+        if last_window_verified:
+            assert len(packets) == 2
+            assert (state["checked"], state["candidates"], state["added"], state["total"]) == (4, 2, 2, 4)
+            assert bank.mac_recovery_bank_path(root).exists()
+        else:
+            assert len(packets) == 1 and state["partial"]
+            assert (state["checked"], state["candidates"], state["added"], state["total"]) == (0, 0, 0, 2)
+            assert state["skipped_parts"] == 1
+            assert not bank.mac_recovery_bank_path(root).exists()
+    finally:
+        service.shutdown()
 
 
 def test_completed_progress_reports_actual_placeholder_restorations(
@@ -1266,3 +1407,18 @@ def test_global_binding_revalidates_only_known_coordinate_witnesses(
     finally:
         native.close()
         history.close()
+
+
+def test_account_read_failure_logs_bounded_diagnostics_without_source_values(tmp_path, monkeypatch, caplog):
+    service = refresh.WechatMacRefreshService(tmp_path, key_registry=Registry(), platform="darwin")
+    monkeypatch.setattr(service, "account_available", lambda _owner: True)
+
+    def fail_in_source(token, _owner):
+        service._update(token, phase="reading")
+        raise RefreshError("private synthetic source value")
+
+    monkeypatch.setattr(service, "_run_account", fail_in_source)
+    state = _wait(service, service.start_account("wxid_synthetic")["task_id"])
+    assert state["state"] == "failed" and state["message"] == refresh.FAILED_MESSAGE
+    assert "reading (projection, code=None, step=app.core.wechat_mac_refresh:" in caplog.text
+    assert "private synthetic source value" not in caplog.text

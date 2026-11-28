@@ -1,10 +1,11 @@
 """Account boundaries, source integrity, and human-chat rendering stay explicit.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from __future__ import annotations
 
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -20,7 +21,10 @@ import pytest
 from app.core.chat_history_browser import query_chat_history
 from app.core.config import CrawlConfig
 from app.core.local_media_browser import normalize_browser_filters
-from app.core.wechat_archive import import_wechat_archive, wechat_archive_path
+from app.core import wechat_history_browser
+from app.core.wechat_archive import WechatArchiveRepository, import_wechat_archive, wechat_archive_path
+from app.core.wechat_contacts import canonical_contact_id
+from app.core.wechat_display_names import display_names_path
 from app.web.app import create_app
 from app.web.cache_sources import CACHE_SOURCE_BY_KEY
 from app.web.config_store import SavedConfigStore
@@ -161,6 +165,54 @@ def test_account_filter_cannot_open_another_accounts_session(imported):
         ).conversation_count
         == 2
     )
+
+
+def test_primary_conversation_preserves_paging_and_exact_scope_without_overlays(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    import_wechat_archive(make_archive(tmp_path / "archive", repeated=3), store)
+    account = "account:wxid_account_a"
+    owner = account.removeprefix("account:")
+    foreign = "account:wxid_account_b"
+    history = wechat_archive_path(store)
+    with closing(sqlite3.connect(history.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        native_sessions = dict(connection.execute(
+            "SELECT account_key,id FROM conversations WHERE kind='direct'"
+        ))
+        session = native_sessions[account]
+        originals = connection.execute(
+            "SELECT id,text FROM messages WHERE conversation_id=? ORDER BY time_sort,ordinal,id", (session,),
+        ).fetchall()
+
+    display_names_path(store).write_text(json.dumps({
+        "schema_version": 1,
+        "contacts": {canonical_contact_id(owner, authority="native_account_owner"): "Current account"},
+    }), encoding="utf-8")
+
+    def optional_read(*_args, **_kwargs):
+        pytest.fail("Primary-only conversation opened an optional source.")
+
+    monkeypatch.setattr(WechatArchiveRepository, "_timeline_tables", optional_read)
+    monkeypatch.setattr(wechat_history_browser, "WechatContactRepository", optional_read)
+    monkeypatch.setattr(wechat_history_browser, "WechatTextObservations", optional_read)
+    query = wechat_history_browser.query_wechat_history
+    view = query(
+        store, primary_archive_only=True, account=account, chat_kind="direct",
+        session=session, page=2, page_size=1, query="你好",
+    )
+    assert view.session_detail and view.messaging["primary_archive_only"]
+    assert view.current_page == 2
+    assert view.total_pages == view.total_count == view.current_session.message_count == 3
+    assert [(item.stable_id, item.content_text) for item in view.items] == originals[1:2]
+    assert not view.items[0].content_html
+    assert view.items[0].messaging["account_key"] == account
+    assert view.items[0].messaging["account_id"] == owner
+    assert view.items[0].messaging["viewer_account_label"] == f"Current account · {owner[-6:]}"
+    assert view.items[0].messaging["account_label"] == f"{owner} · {owner[-6:]}"
+    assert not (history.parent / "browser_cache").exists()
+    assert query(store, primary_archive_only=True, session=session).current_session.messaging["account_key"] == account
+    assert query(store, primary_archive_only=True, session=native_sessions[foreign], account=account) is None
+    assert query(store, primary_archive_only=True, session=session, chat_kind="group") is None
+    assert query(store, primary_archive_only=True, account=account) is None
 
 
 def test_source_clocks_stay_naive_and_ids_keep_integer_precision(imported):

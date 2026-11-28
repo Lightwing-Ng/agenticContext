@@ -1,6 +1,6 @@
 """Retry only eligible failures linked through a verified, immutable global merge.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -18,7 +18,7 @@ from scripts import refresh_wechat_globally as runner
 from tests import test_wechat_global_refresh_runner as fixtures
 
 
-def _chain(monkeypatch, tmp_path):
+def _chain(monkeypatch, tmp_path, *, projection_reason="scope_projection_failed"):
     inventory = fixtures._retry_inventory(tmp_path)
     workstations = tmp_path / "workstations"
     workstations.mkdir(mode=0o700)
@@ -52,7 +52,7 @@ def _chain(monkeypatch, tmp_path):
         ),
         fixtures._scope_failure(
             inventory, scope_index=2, reference_index=2,
-            reason="scope_projection_failed",
+            reason=projection_reason,
         ),
     ]
     origin = {
@@ -88,10 +88,11 @@ def _chain(monkeypatch, tmp_path):
     )
 
 
+@pytest.mark.parametrize("reason", ("scope_projection_failed", "scope_archive_timeline_unverified"))
 def test_verified_merge_chain_selects_projection_failures_with_exact_scopes(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, reason
 ):
-    operation = _chain(monkeypatch, tmp_path)
+    operation = _chain(monkeypatch, tmp_path, projection_reason=reason)
     # An unrelated row rejection remains outside the retry set; repeated coordinates
     # do not cause a selected source or scope to be processed twice.
     with operation.exclusions.open("a") as stream:

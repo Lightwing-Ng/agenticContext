@@ -1,6 +1,6 @@
 """Stage and read evidence-checked message completions in one derived SQL catalog.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.2-codex.0
 
 Original history, resource catalogs, account boundaries, and recovery-bank pins
 remain unchanged. Strategies produce either exact resource-row replacements or
@@ -10,20 +10,26 @@ independently anchored system-notice additions through the same SQL timeline.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import dataclass
 import gzip
 import hashlib
+from itertools import islice
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
 import time
-from threading import RLock
+from threading import Event, Lock, RLock
 
 from . import wechat_macos_recovery_bank as bank
+from .compute_resources import discover_compute_resources, resolve_cpu_process_workers
 from .wechat_archive import wechat_archive_path
 from .wechat_completion_json_codec import (
     decode_json_cell,
@@ -48,7 +54,7 @@ from .wechat_resource_sender_evidence import (
 from .wechat_text import native_components_text
 
 
-CODE_VERSION = "v1.1.1-codex.0"
+CODE_VERSION = "v1.3.2-codex.0"
 PROOF_VERSION = "v1.0.0-codex.0"
 VERSION = PROOF_VERSION
 FILENAME = "secondary_message_completions.sqlite3"
@@ -73,7 +79,13 @@ COLUMNS = (
 CONVERSATION_COLUMNS = tuple(bank.legacy._CONVERSATION_COLUMNS)
 _SQL = re.compile(r"(?:(?:main|temp)\.)?[A-Za-z_][A-Za-z0-9_]*")
 _CACHE = {}
+_VALIDATING = {}
 _LOCK = RLock()
+_FULL_VALIDATION_POOL = Lock()
+_VALIDATION_SHUTDOWN = Event()
+_MIN_COMPLETION_ROWS_PER_WORKER = 20_000
+# Planning estimate for three SQLite caches, decoded rows, and process overhead.
+_COMPLETION_WORKER_MEMORY = 512 * 1024**2
 _SCHEMA = """
 CREATE TABLE messages (
  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -200,6 +212,22 @@ def _matches_read_pins(connection, history_path, pins):
 
     previous = _metadata(connection)
     return previous == pins or matches(history_path, FILENAME, previous, pins)
+
+
+def _completion_relocation_identity(history_path):
+    """Pin the relocation authorization, including the exact signer when present."""
+    from .wechat_archive_relocation import receipt_identity
+    from .wechat_browser_snapshot import _cache_file_state
+
+    receipt = receipt_identity(history_path)
+    if receipt is None:
+        return None
+    try:
+        signer = _cache_file_state(history_path.with_name("browser_cache") / "signing.key")
+    except (OSError, ValueError):
+        # An unusable signer must not block a catalog with exact database pins.
+        signer = None
+    return receipt, signer
 
 
 def _decoded_message(row):
@@ -1342,6 +1370,18 @@ def stage_secondary_message_completions(
     }
 
 
+def _validate_append_entry_keys(derived, *, conversation_id=None):
+    duplicate = derived.execute(
+        "SELECT 1 FROM entries WHERE operation='append'"
+        + (" AND conversation_id=?" if conversation_id is not None else "")
+        + " GROUP BY conversation_id,json_extract(_wechat_completion_json_v1(plan),'$.event.peer_id'),json_extract(_wechat_completion_json_v1(plan),'$.event.server_id'),"
+        "(json_extract(_wechat_completion_json_v1(plan),'$.event.local_type') & 4294967295) HAVING COUNT(*)>1 LIMIT 1",
+        (conversation_id,) if conversation_id is not None else (),
+    ).fetchone()
+    if duplicate is not None:
+        raise ValueError("A completion catalog contains duplicate append event keys.")
+
+
 def _validate_entries(
     derived,
     history,
@@ -1351,6 +1391,7 @@ def _validate_entries(
     progress=None,
     operation=None,
     validate_append_uniqueness=True,
+    rowid_range=None,
 ):
     register_json_codec(derived)
     snapshots = _snapshot_resolver(history, catalog)
@@ -1363,19 +1404,12 @@ def _validate_entries(
             raise ValueError("Unsupported completion validation operation.")
         filters.append("operation=?")
         parameters.append(operation)
+    if rowid_range is not None:
+        filters.append("rowid BETWEEN ? AND ?")
+        parameters.extend(rowid_range)
     condition = " WHERE " + " AND ".join(filters) if filters else ""
     if validate_append_uniqueness:
-        duplicate = derived.execute(
-            "SELECT 1 FROM entries WHERE operation='append'"
-            + (" AND conversation_id=?" if conversation_id is not None else "")
-            + " GROUP BY conversation_id,json_extract(_wechat_completion_json_v1(plan),'$.event.peer_id'),json_extract(_wechat_completion_json_v1(plan),'$.event.server_id'),"
-            "(json_extract(_wechat_completion_json_v1(plan),'$.event.local_type') & 4294967295) HAVING COUNT(*)>1 LIMIT 1",
-            (conversation_id,) if conversation_id is not None else (),
-        ).fetchone()
-        if duplicate is not None:
-            raise ValueError(
-                "A completion catalog contains duplicate append event keys."
-            )
+        _validate_append_entry_keys(derived, conversation_id=conversation_id)
     sources = {}
     validated_count = 0
     for entry in derived.execute("SELECT * FROM entries" + condition, parameters):
@@ -1472,6 +1506,179 @@ def _validate_entries(
 
     if progress is not None:
         progress(validated_count)
+    return validated_count
+
+
+@dataclass(frozen=True)
+class _CompletionValidationInputs:
+    target: Path
+    history: Path
+    target_identity: dict
+    pins: dict
+    relocation: tuple[dict, tuple | None] | None
+
+    def require_current(self):
+        if (
+            _identity(self.target) != self.target_identity
+            or _pins(self.history) != self.pins
+            or _completion_relocation_identity(self.history) != self.relocation
+        ):
+            raise ValueError("A completion input changed during proof validation.")
+
+
+def _completion_validation_ranges(derived, total, workers):
+    """Partition an immutable table by occupied row positions, including sparse rowids."""
+    positions = [part * total // workers for part in range(workers)]
+    starts, consumed = [], 0
+    with closing(derived.execute("SELECT rowid FROM entries ORDER BY rowid")) as cursor:
+        for position in positions:
+            row = next(islice(cursor, position - consumed, None), None)
+            if row is None or type(row[0]) is not int or starts and row[0] <= starts[-1]:
+                raise ValueError("Completion validation could not partition the entry table.")
+            starts.append(row[0])
+            consumed = position + 1
+    last = derived.execute("SELECT max(rowid) FROM entries").fetchone()[0]
+    if type(last) is not int or last < starts[-1]:
+        raise ValueError("Completion validation lost the last entry identity.")
+    ends = [following - 1 for following in starts[1:]] + [last]
+    counts = [right - left for left, right in zip(positions, positions[1:] + [total], strict=True)]
+    return tuple(zip(starts, ends, counts, strict=True))
+
+
+def _validate_completion_range(inputs, lower, upper):
+    """Verify one immutable slice without sharing connections or returning row data."""
+    try:
+        inputs.require_current()
+        with (
+            closing(_readonly(inputs.target)) as derived,
+            closing(_readonly(inputs.history)) as history,
+            closing(_readonly(inputs.history.with_name("resource_references.sqlite3"))) as catalog,
+        ):
+            inputs.require_current()
+            if not _matches_read_pins(derived, inputs.history, inputs.pins):
+                raise ValueError("The completion slice is no longer pinned to its inputs.")
+            count = _validate_entries(
+                derived, history, catalog, validate_append_uniqueness=False,
+                rowid_range=(lower, upper),
+            )
+        inputs.require_current()
+        return count
+    except Exception:
+        # The process transport carries proof status instead of raw source diagnostics.
+        raise ValueError("A completion slice could not be verified.") from None
+
+
+def cancel_completion_validation_jobs():
+    """Signal active completion process pools during the serving process's exit."""
+    _VALIDATION_SHUTDOWN.set()
+
+
+def _check_validation_shutdown():
+    if _VALIDATION_SHUTDOWN.is_set():
+        raise ValueError("Completion validation stopped during runtime shutdown.")
+
+
+def _validate_parallel_completion_entries(derived, inputs):
+    resources = discover_compute_resources()
+    if resources.memory_bytes is None or not hasattr(ProcessPoolExecutor, "terminate_workers"):
+        return False
+    total = derived.execute("SELECT count(*) FROM entries").fetchone()[0]
+    workload = total // _MIN_COMPLETION_ROWS_PER_WORKER
+    memory_workers = resources.memory_bytes // (8 * _COMPLETION_WORKER_MEMORY)
+    workers = min(workload, resolve_cpu_process_workers(
+        memory_workers, workload_size=workload, resources=resources,
+    ))
+    if workers < 2:
+        return False
+    while not _FULL_VALIDATION_POOL.acquire(timeout=0.25):
+        _check_validation_shutdown()
+        inputs.require_current()
+    try:
+        _check_validation_shutdown()
+        inputs.require_current()
+        ranges = _completion_validation_ranges(derived, total, workers)
+        _validate_append_entry_keys(derived)
+        _check_validation_shutdown()
+        inputs.require_current()
+        try:
+            executor = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+        except OSError:
+            _check_validation_shutdown()
+            return False
+        try:
+            pending = {
+                executor.submit(_validate_completion_range, inputs, lower, upper): count
+                for lower, upper, count in ranges
+            }
+            while pending:
+                _check_validation_shutdown()
+                inputs.require_current()
+                done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in done:
+                    count = future.result()
+                    if type(count) is not int or count != pending.pop(future):
+                        raise ValueError("A completion worker did not verify its complete slice.")
+            _check_validation_shutdown()
+        except (BrokenProcessPool, OSError):
+            executor.terminate_workers()
+            _check_validation_shutdown()
+            return False
+        except BaseException:
+            executor.terminate_workers()
+            raise
+        else:
+            executor.shutdown()
+        inputs.require_current()
+        return True
+    finally:
+        _FULL_VALIDATION_POOL.release()
+
+
+def _validate_completion_catalog(
+    derived, history, catalog, *, target, history_path, target_identity, pins, relocation,
+    conversation_id=None,
+):
+    """Share one full validation per pin while keeping scoped reads independent."""
+    inputs = _CompletionValidationInputs(
+        target.absolute(), history_path.absolute(), target_identity, pins, relocation,
+    )
+    inputs.require_current()
+    key = _validation_cache_key(target, target_identity, pins, conversation_id)
+    full_key = _validation_cache_key(target, target_identity, pins)
+    pending_key = (key, _json(relocation))
+    future = None
+    with _LOCK:
+        if key in _CACHE or full_key in _CACHE:
+            return
+        if conversation_id is None:
+            future = _VALIDATING.get(pending_key)
+            if future is None:
+                _VALIDATING[pending_key] = Future()
+    if future is not None:
+        inputs.require_current()
+        future.result()
+        inputs.require_current()
+        return
+    try:
+        inputs.require_current()
+        parallel = conversation_id is None and _validate_parallel_completion_entries(derived, inputs)
+        if not parallel:
+            inputs.require_current()
+            _validate_entries(derived, history, catalog, conversation_id=conversation_id)
+        inputs.require_current()
+        with _LOCK:
+            if len(_CACHE) > 128:
+                _CACHE.clear()
+            _CACHE[key] = True
+    except BaseException as error:
+        if conversation_id is None:
+            with _LOCK:
+                _VALIDATING.pop(pending_key).set_exception(error)
+        raise
+    else:
+        if conversation_id is None:
+            with _LOCK:
+                _VALIDATING.pop(pending_key).set_result(None)
 
 
 def publish_secondary_message_completions(
@@ -1802,6 +2009,7 @@ def compact_secondary_message_completions(
                 _file_identity(history_path),
                 strict=True,
                 include_secondary=False,
+                include_ipad=False,
             )
             if status not in {"ready", "absent"}:
                 raise ValueError(
@@ -2376,12 +2584,39 @@ def _active_predicate(message_table, *, membership_table=None):
     )
 
 
+def _summary_boundary(connection, conversation_id, previous_clock, *, newest):
+    # The previous layer supplies a hint. Search for any better positive clock
+    # first, then check the exact clock. Both ranges reach the conversation index
+    # even when SQLite cannot merge-sort the full timeline's nested UNION views.
+    direction = " DESC" if newest else ""
+    better = ">" if newest else "<"
+    order = ",".join(column + direction for column in ("time_sort", "ordinal", "id"))
+    fields = "time_sort,timestamp_value" + (",text" if newest else "")
+    scope = " FROM " + MESSAGE_TABLE + " WHERE conversation_id=?"
+    query = "SELECT " + fields + ",ordinal,id" + scope
+    if previous_clock is not None and previous_clock > 0:
+        for clocks in (" AND time_sort>0 AND time_sort" + better + "?", " AND time_sort=?"):
+            rows = connection.execute(
+                query + clocks + " ORDER BY " + order + " LIMIT 2",
+                (conversation_id, previous_clock),
+            ).fetchall()
+            if rows:
+                row = rows[0]
+                if len(rows) == 1 or (row[0], *row[-2:]) != (rows[1][0], *rows[1][-2:]):
+                    return row[:-2]
+                # Equal complete sort keys can occur across retained layers.
+                # Preserve the previous winner using the original unhinted query.
+                break
+    return connection.execute(
+        "SELECT " + fields + scope + " ORDER BY (time_sort>0) DESC," + order + " LIMIT 1",
+        (conversation_id,),
+    ).fetchone()
+
+
 def attach_secondary_message_completions(
     connection, history_path, conversation_table, message_table, *, conversation_id=None
 ):
     """Apply validated rows in SQL before paging, search, export, or event grouping."""
-    from .wechat_archive_relocation import receipt_identity
-
     history_path = Path(history_path)
     target = history_path.with_name(FILENAME)
     if not target.exists() and not target.is_symlink():
@@ -2392,8 +2627,7 @@ def attach_secondary_message_completions(
         register_json_codec(connection)
         target_identity = _identity(target)
         pins = _pins(history_path)
-        relocation = receipt_identity(history_path)
-        key = _validation_cache_key(target, target_identity, pins, conversation_id)
+        relocation = _completion_relocation_identity(history_path)
         with (
             closing(_readonly(target)) as derived,
             closing(_readonly(history_path)) as history,
@@ -2403,19 +2637,11 @@ def attach_secondary_message_completions(
         ):
             if not _matches_read_pins(derived, history_path, pins):
                 return conversation_table, message_table, "stale"
-            with _LOCK:
-                verified = (
-                    key in _CACHE
-                    or _validation_cache_key(target, target_identity, pins) in _CACHE
-                )
-            if not verified:
-                _validate_entries(
-                    derived, history, catalog, conversation_id=conversation_id
-                )
-                with _LOCK:
-                    if len(_CACHE) > 128:
-                        _CACHE.clear()
-                    _CACHE[key] = True
+            _validate_completion_catalog(
+                derived, history, catalog, target=target, history_path=history_path,
+                target_identity=target_identity, pins=pins, relocation=relocation,
+                conversation_id=conversation_id,
+            )
         attached = {
             row[1]: row[2] for row in connection.execute("PRAGMA database_list")
         }
@@ -2436,13 +2662,7 @@ def attach_secondary_message_completions(
         from .wechat_completion_selection import BoundedActiveSelection
 
         with BoundedActiveSelection(connection, message_table) as active_selection:
-            for entry in active_selection.entries(
-                "secondary_completions.entries", conversation_id=conversation_id or None
-            ):
-                if entry["is_active"]:
-                    connection.execute(
-                        "INSERT INTO secondary_completion_active VALUES(?)", (entry["id"],)
-                    )
+            active_selection.insert_browser_active_ids(conversation_id=conversation_id or None)
         connection.execute("DROP VIEW IF EXISTS temp." + MESSAGE_TABLE)
         columns = ",".join('b."' + column + '"' for column in COLUMNS)
         projected = ",".join(
@@ -2451,6 +2671,7 @@ def attach_secondary_message_completions(
             else 'm."' + column + '"'
             for column in COLUMNS
         )
+        retained = "NOT EXISTS(SELECT 1 FROM secondary_completion_active a WHERE a.id=b.id)"
         connection.execute(
             "CREATE TEMP VIEW "
             + MESSAGE_TABLE
@@ -2458,9 +2679,11 @@ def attach_secondary_message_completions(
             + columns
             + " FROM "
             + message_table
-            + " b WHERE NOT EXISTS(SELECT 1 FROM secondary_completion_active a WHERE a.id=b.id) UNION ALL SELECT "
+            + " b WHERE "
+            + retained
+            + " UNION ALL SELECT "
             + projected
-            + " FROM secondary_completion_active a CROSS JOIN secondary_completions.messages m ON m.id=a.id"
+            + " FROM secondary_completion_active a JOIN secondary_completions.messages m ON m.id=a.id"
         )
         connection.execute("DROP VIEW IF EXISTS temp." + CONVERSATION_TABLE)
         connection.execute(
@@ -2471,14 +2694,11 @@ def attach_secondary_message_completions(
             + conversation_table
             + " WHERE 0"
         )
-        affected = [
-            row[0]
-            for row in connection.execute(
-                "SELECT DISTINCT m.conversation_id FROM secondary_completion_active a "
-                "CROSS JOIN secondary_completions.messages m ON m.id=a.id"
-            )
-        ]
-        for identifier in affected:
+        affected = connection.execute(
+            "SELECT m.conversation_id,COUNT(*) FROM secondary_completion_active a "
+            "JOIN secondary_completions.messages m ON m.id=a.id GROUP BY m.conversation_id"
+        ).fetchall()
+        for identifier, projected_count in affected:
             original = connection.execute(
                 "SELECT * FROM " + conversation_table + " WHERE id=?", (identifier,)
             ).fetchone()
@@ -2487,22 +2707,15 @@ def attach_secondary_message_completions(
                     "A completion cannot create an unverified conversation."
                 )
             values = dict(original)
-            values["message_count"] = connection.execute(
-                "SELECT COUNT(*) FROM " + MESSAGE_TABLE + " WHERE conversation_id=?",
+            # Count the two disjoint branches of the visible UNION ALL. A count
+            # does not need to decode the provenance for every projected message.
+            retained_count = connection.execute(
+                "SELECT COUNT(*) FROM " + message_table + " b WHERE b.conversation_id=? AND " + retained,
                 (identifier,),
             ).fetchone()[0]
-            first = connection.execute(
-                "SELECT time_sort,timestamp_value FROM "
-                + MESSAGE_TABLE
-                + " WHERE conversation_id=? ORDER BY (time_sort>0) DESC,time_sort,ordinal,id LIMIT 1",
-                (identifier,),
-            ).fetchone()
-            last = connection.execute(
-                "SELECT time_sort,timestamp_value,text FROM "
-                + MESSAGE_TABLE
-                + " WHERE conversation_id=? ORDER BY (time_sort>0) DESC,time_sort DESC,ordinal DESC,id DESC LIMIT 1",
-                (identifier,),
-            ).fetchone()
+            values["message_count"] = retained_count + projected_count
+            first = _summary_boundary(connection, identifier, values["first_sort"], newest=False)
+            last = _summary_boundary(connection, identifier, values["last_sort"], newest=True)
             values.update(
                 first_sort=first[0],
                 first_time=first[1],
@@ -2525,7 +2738,7 @@ def attach_secondary_message_completions(
         )
         if (
             _identity(target) != target_identity or _pins(history_path) != pins
-            or receipt_identity(history_path) != relocation
+            or _completion_relocation_identity(history_path) != relocation
         ):
             raise ValueError("A completion source changed while building the SQL view.")
         return CONVERSATION_TABLE, MESSAGE_TABLE, "ready"

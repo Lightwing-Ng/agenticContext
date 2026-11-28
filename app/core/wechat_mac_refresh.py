@@ -1,11 +1,13 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.10.1-codex.0
+Code version: v1.13.1-codex.0
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
 import logging
@@ -34,6 +36,9 @@ from .wechat_global_guard import GlobalRefreshBusy, global_refresh_busy
 from .wechat_group_rosters import WechatGroupRosterRepository
 from .wechat_mac_refresh_projection import (
     ConversationComparison,
+    MAX_ARCHIVE_ANCHOR_ROWS,
+    count_native_scope_rows,
+    iter_prepare_packets,
     native_projection_executor,
     prepare_packet,
     resolve_scope,
@@ -42,6 +47,8 @@ from .wechat_mac_refresh_status import (
     ACCOUNT_TIMEOUT_MESSAGE,
     FAILED_MESSAGE,
     MAX_COUNTER,
+    ROW_EXCLUSION_REASONS,
+    SCOPE_ISSUES,
     publication_failure_message,
     safe_progress,
 )
@@ -60,10 +67,16 @@ MAX_TASKS = 32
 MAX_PACKET_BYTES = 128 * 1024**2
 FREE_SPACE_RESERVE = 512 * 1024**2
 RECEIPT_CHECKPOINT_INTERVAL = 10
+_MAX_CONVERSATION_ROW_PROGRESS = 96
 _LOGGER = logging.getLogger(__name__)
-_PUBLICATION_MODULES = {
+_REFRESH_DIAGNOSTIC_MODULES = {
     __name__,
     "app.core.wechat_completion_clone",
+    "app.core.wechat_global_refresh",
+    "app.core.wechat_mac_refresh_projection",
+    "app.core.wechat_mac_refresh_worker",
+    "app.core.wechat_mac_refresh_source",
+    "app.core.wechat_mac_refresh_cipher",
     "app.core.wechat_macos_bank_validation_cache",
     "app.core.wechat_macos_bank_v4_reader",
     "app.core.wechat_macos_recovery_bank",
@@ -71,22 +84,51 @@ _PUBLICATION_MODULES = {
 }
 
 
-def _log_publication_failure(error):
+def _verified_refresh_inputs(history, baseline, phase):
+    if isinstance(baseline, bank.FrozenMacBankInputs):
+        try:
+            return baseline.current(history, phase)
+        except ValueError as error:
+            raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED) from error
+    if bank._inputs(history) != baseline:
+        raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+    return baseline
+
+
+def _conversation_part_packets(root, scope, database, native_count, counts, **options):
+    """Use bounded packet windows when one authenticated source exceeds a packet."""
+    if native_count > bank.MAX_PACKET_MESSAGES:
+        yield from iter_prepare_packets(
+            root, scope, database, _native_count=native_count, on_counts=counts.update, **options,
+        )
+    else:
+        packet, examined = prepare_packet(root, scope, database, **options)
+        counts.update(examined)
+        if packet is not None:
+            yield packet
+
+
+def _log_refresh_failure(error, phase):
     """Record a bounded code location while keeping source exception text private."""
     category, code = "unexpected", None
     if isinstance(error, sqlite3.Error):
         category, code = "sqlite", getattr(error, "sqlite_errorcode", None)
     elif isinstance(error, OSError):
         category, code = "filesystem", error.errno
+    elif isinstance(error, GlobalRefreshBusy):
+        category = "publication_busy"
+    elif isinstance(error, RefreshError):
+        category = "projection"
     elif isinstance(error, ValueError):
         category = "validation"
     location = __name__
     for frame, line in walk_tb(error.__traceback__):
         module = frame.f_globals.get("__name__")
-        if module in _PUBLICATION_MODULES:
+        if module in _REFRESH_DIAGNOSTIC_MODULES:
             location = f"{module}:{line}"
     _LOGGER.warning(
-        "WeChat archive publication failed (%s, code=%s, step=%s).",
+        "WeChat refresh failed during %s (%s, code=%s, step=%s).",
+        phase,
         category,
         code if type(code) is int else None,
         location,
@@ -128,10 +170,12 @@ def _refresh_staging_parent(archive_directory):
 class WechatMacRefreshService:
     """Expose metadata availability and explicit account or conversation refreshes."""
 
-    def __init__(self, local_store_root, *, key_registry=None, platform=None, durable_status=False):
+    def __init__(self, local_store_root, *, key_registry=None, platform=None, durable_status=False,
+                 account_receipt_id=None):
         self.root = Path(local_store_root)
         self.registry = key_registry if key_registry is not None else KeyRegistry()
         self.platform = sys.platform if platform is None else platform
+        self._account_receipt_id = account_receipt_id
         self._guard = RLock()
         self._tasks = {}
         self._active = None
@@ -201,7 +245,7 @@ class WechatMacRefreshService:
             if self._active is not None:
                 active = self._tasks[self._active]
                 if active["scope"] == scope:
-                    return dict(active["public"])
+                    return deepcopy(active["public"])
                 raise RefreshNotice(RefreshIssue.BUSY)
             while len(self._tasks) >= MAX_TASKS:
                 self._tasks.pop(next(iter(self._tasks)))
@@ -265,7 +309,7 @@ class WechatMacRefreshService:
         with self._guard:
             task = self._tasks.get(token)
             if task is not None:
-                return dict(task["public"])
+                return deepcopy(task["public"])
         return self._receipts.read(token) if self._receipts is not None else None
 
     def shutdown(self, *, wait=True, timeout=5.0):
@@ -283,7 +327,7 @@ class WechatMacRefreshService:
             task = self._tasks[token]
             previous = task["public"]
             state = {**previous, **values}
-            safe_progress(state)
+            state.update(safe_progress(state))
             if any(
                 type(state[field]) is not int or not 0 <= state[field] <= MAX_COUNTER
                 for field in ("added", "total")
@@ -344,11 +388,12 @@ class WechatMacRefreshService:
 
     def _stage_and_publish(
         self, packets, owner, baseline, *, staging_parent, conversation_id=None, progress=None,
+        checkpoints=None,
     ):
         history = wechat_archive_path(self.root)
         self._check_running()
-        if bank._inputs(history) != baseline:
-            raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+        _verified_refresh_inputs(history, baseline, "before_staging")
+        frozen = isinstance(baseline, bank.FrozenMacBankInputs)
         # Only an owned runtime candidate is created; encrypted sources and plaintext
         # remain memory-only. Canonical stage/publish retain their cross-process CAS.
         with tempfile.TemporaryDirectory(
@@ -361,26 +406,39 @@ class WechatMacRefreshService:
             staged.mkdir(mode=0o700)
             ensure_owner_only_directory(staged)
             candidate = staged / "candidate.sqlite3"
+
+            def staged_packet(report):
+                self._check_running()
+                if checkpoints is not None:
+                    checkpoints.staged(report)
+
+            def before_replace():
+                self._check_running()
+                if checkpoints is not None:
+                    checkpoints.require_current()
+
             receipt = bank.stage_mac_recovery_bank(
                 self.root,
                 packets,
                 candidate,
                 account_ids=[owner],
                 conversation_id=conversation_id,
-                progress=lambda _progress: self._check_running(),
+                progress=staged_packet,
                 scope_comparison=conversation_id is None,
                 clone_baseline=True,
                 check_cancel=self._check_running,
+                **({"frozen_inputs": baseline} if frozen else {}),
             )
             self._check_running()
-            if receipt["input_identities"] != baseline:
+            if receipt["input_identities"] != (baseline.inputs if frozen else baseline):
                 raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
             if progress is not None:
                 progress(phase="saving")
             return bank.publish_mac_recovery_bank(
-                self.root, candidate, receipt, before_replace=self._check_running,
+                self.root, candidate, receipt, before_replace=before_replace,
                 reuse_validation=True,
                 check_cancel=self._check_running,
+                **({"frozen_inputs": baseline} if frozen else {}),
             )
 
     def _capture_member_snapshot(self, token, scope):
@@ -429,6 +487,8 @@ class WechatMacRefreshService:
                         token, **safe_progress(values)
                     ),
                     **({"account": True} if isinstance(scope, _AccountScope) else {}),
+                    **({"account_receipt_id": self._receipts._key(token)}
+                       if isinstance(scope, _AccountScope) and self._receipts is not None else {}),
                 )
                 self._check_running()
                 self._update(token, **result)
@@ -439,7 +499,7 @@ class WechatMacRefreshService:
             if resolve_scope(self.root, scope.session_id) != scope:
                 raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
             history = wechat_archive_path(self.root)
-            baseline = bank._inputs(history)
+            baseline = bank.FrozenMacBankInputs(history, self._check_running)
             if scope.kind == "group":
                 self._capture_member_snapshot(token, scope)
             references = self.registry.references(scope.account_id, load_keys=True)
@@ -449,6 +509,7 @@ class WechatMacRefreshService:
             partial = bool(unavailable)
             packets = []
             checked = candidates = skipped = excluded = packet_bytes = 0
+            exclusion_reasons = Counter()
             self._update(
                 token,
                 parts_total=len(references),
@@ -456,19 +517,59 @@ class WechatMacRefreshService:
                 partial=partial,
             )
             comparison = ConversationComparison(history, scope, baseline)
+            row_updates_per_source = max(1, _MAX_CONVERSATION_ROW_PROGRESS // len(references))
             with native_projection_executor() as (executor, in_flight):
                 for ordinal, reference in enumerate(references, 1):
                     self._check_running()
-                    self._update(token, phase="reading", part_current=ordinal)
+                    self._update(
+                        token, phase="reading", part_current=ordinal, part_rows_total=0, part_rows_processed=0,
+                    )
                     database = read_database(reference, check_cancel=self._check_running)
+                    part_exclusions = Counter()
+
+                    def count_exclusion(row):
+                        reason = row["reason"]
+                        if reason not in ROW_EXCLUSION_REASONS:
+                            reason = "row_projection_rejected"
+                        part_exclusions[reason] += 1
+
                     try:
-                        self._update(token, phase="comparing")
+                        native_count = count_native_scope_rows(scope, database)
+                        if native_count > MAX_ARCHIVE_ANCHOR_ROWS:
+                            raise RefreshNotice(RefreshIssue.MESSAGE_BUDGET)
+                        if native_count:
+                            self._update(token, phase="archive", part_rows_total=native_count)
+                        step = max(1, (native_count + row_updates_per_source - 1) // row_updates_per_source)
+                        reported = 0
+
+                        def scan_started():
+                            self._update(token, phase="comparing")
+
+                        def rows_scanned(rows):
+                            nonlocal reported
+                            if reported + step <= rows < native_count:
+                                self._update(token, part_rows_processed=rows)
+                                reported = rows
+
+                        part_counts = Counter()
+                        part_packets, part_bytes = [], 0
                         try:
-                            packet, counts = prepare_packet(
-                                self.root, scope, database, check_cancel=self._check_running,
+                            source_packets = _conversation_part_packets(
+                                self.root, scope, database, native_count, part_counts,
+                                check_cancel=self._check_running,
                                 comparison=comparison, projection_executor=executor,
                                 projection_in_flight=in_flight,
+                                on_excluded=count_exclusion,
+                                on_scan_started=scan_started, on_rows_scanned=rows_scanned,
                             )
+                            with closing(source_packets):
+                                for packet in source_packets:
+                                    part_bytes += len(bank._json(packet).encode())
+                                    if packet_bytes + part_bytes > MAX_PACKET_BYTES:
+                                        raise RefreshNotice(RefreshIssue.MESSAGE_BUDGET)
+                                    part_packets.append(packet)
+                        except WechatTimelineProjectionError:
+                            raise RefreshNotice(RefreshIssue.ARCHIVE_VERIFICATION_REQUIRED) from None
                         except SourceAccountBindingUnavailable:
                             partial = True
                             skipped += 1
@@ -478,17 +579,17 @@ class WechatMacRefreshService:
                                 partial=True,
                                 skipped_parts=skipped,
                                 parts_completed=ordinal,
+                                part_rows_total=0,
+                                part_rows_processed=0,
                             )
                             continue
-                        checked += counts["total"]
-                        excluded += counts["excluded"]
-                        partial = partial or database.partial or bool(counts["excluded"])
-                        if packet is not None:
-                            packet_bytes += len(bank._json(packet).encode())
-                            if packet_bytes > MAX_PACKET_BYTES:
-                                raise RefreshNotice(RefreshIssue.MESSAGE_BUDGET)
-                            packets.append(packet)
-                            candidates += len(packet["messages"])
+                        checked += part_counts["total"]
+                        excluded += part_counts["excluded"]
+                        exclusion_reasons.update(part_exclusions)
+                        partial = partial or database.partial or bool(part_counts["excluded"])
+                        packet_bytes += part_bytes
+                        packets.extend(part_packets)
+                        candidates += sum(len(packet["messages"]) for packet in part_packets)
                     finally:
                         database.close()
                     self._update(
@@ -498,11 +599,13 @@ class WechatMacRefreshService:
                         candidates=candidates,
                         excluded=excluded,
                         parts_completed=ordinal,
+                        part_rows_total=0,
+                        part_rows_processed=0,
+                        **({"excluded_reasons": dict(exclusion_reasons)} if exclusion_reasons else {}),
                     )
             del comparison
             self._check_running()
-            if bank._inputs(history) != baseline:
-                raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+            _verified_refresh_inputs(history, baseline, "conversation_scan_complete")
             added = 0
             if packets:
                 self._update(token, phase="checking")
@@ -565,9 +668,10 @@ class WechatMacRefreshService:
             message = FAILED_MESSAGE
             if isinstance(error, AccountRefreshDeadlineExceeded):
                 message = ACCOUNT_TIMEOUT_MESSAGE
-            elif phase == "saving":
-                _log_publication_failure(error)
-                message = publication_failure_message(error)
+            else:
+                _log_refresh_failure(error, phase)
+                if phase == "saving":
+                    message = publication_failure_message(error)
             self._update(
                 token,
                 state="failed",
@@ -583,14 +687,19 @@ class WechatMacRefreshService:
                     self._active = None
 
     def _run_account(self, token, owner):
+        from .wechat_account_checkpoints import AccountCheckpoints
+        from .wechat_account_exclusions import AccountExclusionCoordinates
         from .wechat_global_refresh import inventory_global_refresh, iter_global_refresh_packets
 
         history = wechat_archive_path(self.root)
-        baseline = bank._inputs(history)
+        baseline = bank.FrozenMacBankInputs(history, self._check_running)
         inventory = inventory_global_refresh(self.root, self.registry, account_id=owner)
         if inventory.account_ids != (owner,):
             raise RefreshError("The configured account sources are no longer available.")
 
+        checkpoints = AccountCheckpoints.open(inventory, owner)
+        run_id = self._account_receipt_id or WechatRefreshReceipts._key(token)
+        exclusions = AccountExclusionCoordinates(checkpoints, inventory, run_id) if checkpoints else None
         coverage = {}
 
         def update_coverage(values):
@@ -603,6 +712,14 @@ class WechatMacRefreshService:
             total = values["selected_sources"]
             completed = values["completed_sources"]
             skipped = values["skipped_sources"]
+            row_reasons = {
+                reason: count for reason, count in values["reason_codes"].items()
+                if reason in ROW_EXCLUSION_REASONS
+            }
+            other_rows = values["excluded"] - sum(row_reasons.values())
+            if other_rows > 0:
+                fallback = "row_projection_rejected"
+                row_reasons[fallback] = row_reasons.get(fallback, 0) + other_rows
             self._update(
                 token,
                 phase="checking" if values["phase"] == "complete" else values["phase"],
@@ -612,11 +729,21 @@ class WechatMacRefreshService:
                 part_rows_total=values["part_rows_total"],
                 part_rows_processed=values["part_rows_processed"],
                 checked=values["checked"],
+                reused_rows=values.get("reused_rows", 0),
+                reused_scopes=values.get("reused_scopes", 0),
+                reused_scope_sources=values.get("reused_scope_sources", 0),
+                skipped_scope_sources=values["skipped_scopes"],
+                scope_issue_reasons={
+                    reason: count for reason, count in values["reason_codes"].items() if reason in SCOPE_ISSUES
+                },
+                scope_recheck_reasons=dict(checkpoints.rechecks) if checkpoints else {},
+                repair_dependent_scopes=len(checkpoints.repaired_or_conflicted) if checkpoints else 0,
                 candidates=values["candidates"],
                 skipped_parts=skipped,
                 unavailable_parts=values["unavailable_sources"],
                 excluded=values["excluded"],
                 partial=partial,
+                **({"excluded_reasons": row_reasons} if row_reasons else {}),
             )
 
         def checked_packets(packets, staging_parent):
@@ -635,6 +762,8 @@ class WechatMacRefreshService:
         with closing(iter_global_refresh_packets(
             self.root, registry=self.registry, inventory=inventory,
             check_cancel=self._check_running, on_progress=update_coverage,
+            checkpoints=checkpoints,
+            on_excluded=exclusions.record if exclusions else None,
         )) as packets:
             first = next(packets, None)
             if first is not None:
@@ -648,11 +777,17 @@ class WechatMacRefreshService:
                 receipt = self._stage_and_publish(
                     checked_packets(chain((first,), packets), staging_parent), owner, baseline,
                     staging_parent=staging_parent,
+                    checkpoints=checkpoints,
                     progress=lambda **values: self._update(token, **values),
                 )
         self._check_running()
-        if not receipt and bank._inputs(history) != baseline:
-            raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+        if not receipt:
+            _verified_refresh_inputs(history, baseline, "account_scan_complete")
+        if (
+            not receipt and not coverage.get("processed_scopes")
+            and coverage.get("reason_codes", {}).get("scope_archive_timeline_unverified")
+        ):
+            raise RefreshNotice(RefreshIssue.ARCHIVE_VERIFICATION_REQUIRED)
         skipped = coverage.get("skipped_sources", 0)
         if skipped and not coverage.get("completed_sources"):
             changed = coverage["reason_codes"].get("source_snapshot_changed", 0)
@@ -661,8 +796,13 @@ class WechatMacRefreshService:
                 else RefreshIssue.ACCOUNT_SOURCES_SKIPPED
             )
         self._update(token, phase="verifying")
+        published_identity = None
         if receipt:
-            bank.verify_published_account_refresh(self.root, owner, receipt)
+            published_identity = bank.verify_published_account_refresh(self.root, owner, receipt)
+        if checkpoints is not None:
+            checkpoints.require_current(published_identity)
+            checkpoints.commit(published_identity, self._check_running)
+            exclusions.commit(published_identity, coverage, self._check_running)
         partial = bool(
             self.status(token)["partial"] or receipt.get("conflicts")
             or receipt.get("variants")

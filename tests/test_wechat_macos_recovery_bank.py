@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.0.6-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_macos_recovery as legacy
 from app.core import wechat_macos_recovery_bank as bank
 from app.core.owner_only_files import owner_only_problem
@@ -24,8 +25,10 @@ from app.core.wechat_contacts import (
     initialize_contact_registry,
 )
 from app.core.wechat_history_browser import query_wechat_history
+from app.core.wechat_resource_index import MAX_PACKED_MEDIA_BYTES
 from app.core.wechat_text import extract_wechat_text
 from tests.test_wechat_contacts import bind, insert_contact, observe
+from tests.test_wechat_identity import _blob
 from tests import test_wechat_macos_recovery as recovery_fixtures
 
 
@@ -266,6 +269,29 @@ def test_bank_adds_authenticated_direct_and_group_events_without_changing_histor
     assert fixture.history.read_bytes() == original
 
 
+def test_bank_preserves_authenticated_null_session_hints_after_publication(bank_archive):
+    fixture = bank_archive
+    packet = deepcopy(fixture.group)
+    packet["peer_proof"] = _proof(10, ROOM, is_session=None)
+    sender = _proof(3, MEMBER, is_session=None)
+    message = packet["messages"][0]
+    message["sender_proof"] = sender
+
+    _publish(fixture, packets=[packet])
+
+    group = _detail(fixture, fixture.group_session)
+    assert group["count"] == 9
+    row = next(row for row in group["messages"] if row["text"] == message["text"])
+    assert legacy.validated_recovery_receipt(row)
+    proof = json.loads(row["provenance"])["macos_recovery"]
+    assert proof["sender_proof"] == sender
+    assert proof["peer_proof"] == packet["peer_proof"]
+    assert row["sender_id"] == MEMBER
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
+        metadata = bank._validate_bank(connection, fixture.history)
+    assert metadata["code_version"] == bank.WRITER_VERSION
+
+
 def test_bank_direct_text_quotes_resolve_filtered_original_authors(bank_archive):
     fixture = bank_archive
     excerpt = "The original literal excerpt"
@@ -408,6 +434,88 @@ def test_bank_preserves_text_system_forwarded_and_metadata_only_resource_roles(
         "WeChat for Mac local database" in item.messaging["source_file"]
         for item in recovered.values()
     )
+
+
+def test_bank_preserves_typed_media_checksums_from_native_rows(bank_archive):
+    fixture = bank_archive
+    packet = fixture.group
+    table = packet["source"]["table"]
+    image = "a0" * 16
+    video = "B1" * 16
+    unrelated = _blob(12, "synthetic-unrelated-native-metadata")
+    packed = _blob(3, _blob(4, image)) + _blob(4, _blob(8, video)) + unrelated
+    inputs = (
+        (57, 3, packed),
+        (58, 43, packed),
+        (59, 3, _blob(4, _blob(8, video))),
+        (60, 47, packed),
+        (61, 3, packed + bytes(MAX_PACKED_MEDIA_BYTES)),
+        (62, 3, _blob(3, _blob(4, image) + _blob(4, video))),
+        (63, 3, packed[:-1]),
+    )
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            f'CREATE TABLE "{table}"(local_id INTEGER PRIMARY KEY, server_id INTEGER, '
+            'local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, '
+            'message_content BLOB, WCDB_CT_message_content INTEGER)'
+        )
+        connection.execute(
+            f'INSERT INTO "{table}" VALUES(?,?,?,?,?,?,?)',
+            (57, 557, 3, 1_700_000_057, 3, "", 0),
+        )
+        names = {3: _proof(3, MEMBER)["row"]}
+        legacy_row = projection._native_rows(connection, table).fetchone()
+        assert "checksum_md5" not in projection._project_message(
+            legacy_row, OWNER, "group", names,
+        )["resource"]
+        connection.execute(f'DELETE FROM "{table}"')
+        connection.execute(f'ALTER TABLE "{table}" ADD COLUMN packed_info_data BLOB')
+        connection.executemany(
+            f'INSERT INTO "{table}" VALUES(?,?,?,?,?,?,?,?)',
+            (
+                (local, 500 + local, kind, 1_700_000_000 + local, 3, "", 0, blob)
+                for local, kind, blob in inputs
+            ),
+        )
+        rows = projection._native_rows(connection, table).fetchall()
+        assert rows[3]["packed_info_data"] is rows[4]["packed_info_data"] is None
+        packet["messages"].extend(
+            projection._project_message(row, OWNER, "group", names) for row in rows
+        )
+
+    original = fixture.history.read_bytes()
+    _publish(fixture)
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
+        receipts = {
+            proof["macos_recovery"]["local_id"]: proof["resource_reference"]
+            for (encoded,) in connection.execute("SELECT provenance FROM messages")
+            if "resource_reference" in (proof := json.loads(encoded))
+        }
+        assert receipts[57]["checksum_md5"] == image
+        assert receipts[58]["checksum_md5"] == video.lower()
+        assert all("checksum_md5" not in receipts[local] for local in range(59, 64))
+        assert receipts[57]["availability"] == "metadata_only"
+        assert set(receipts[57]) == {
+            "kind", "label", "native_time", "checksum_md5", "account_id", "peer_id",
+            "availability",
+        }
+    assert fixture.history.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("message_type", "checksum"), [(34, "f0" * 16), (3, "wrong format"), (3, None)],
+)
+def test_bank_rejects_invalid_media_checksum(bank_archive, message_type, checksum):
+    packet = bank_archive.group
+    message = packet["messages"][4]
+    resource = message["resource"]
+    if message_type == 3:
+        message.update(local_type=3, text="[Image]")
+        resource.update(kind="image", label="[Image]")
+    resource["checksum_md5"] = checksum
+    with pytest.raises(ValueError, match="media checksum"):
+        bank._validate_packet(packet, (OWNER,))
 
 
 def test_latest_group_name_includes_the_verified_mac_recovery_timeline(bank_archive):
@@ -638,6 +746,9 @@ def test_native_event_remains_in_its_original_conversation_across_archive_source
     "change",
     [
         "sender_hash",
+        "sender_null_tampering",
+        "sender_text_session_hint",
+        "sender_bool_session_hint",
         "sender_row",
         "sender_username",
         "room_author",
@@ -660,6 +771,12 @@ def test_invalid_sender_peer_or_existing_scope_proofs_refuse_staging(
     message = packet["messages"][0]
     if change == "sender_hash":
         message["sender_proof"]["row_sha256"] = "a" * 64
+    elif change == "sender_null_tampering":
+        message["sender_proof"]["row"]["is_session"] = None
+    elif change == "sender_text_session_hint":
+        message["sender_proof"] = _proof(3, MEMBER, is_session="0")
+    elif change == "sender_bool_session_hint":
+        message["sender_proof"] = _proof(3, MEMBER, is_session=False)
     elif change == "sender_row":
         message["sender_proof"] = _proof(99, MEMBER)
     elif change == "sender_username":

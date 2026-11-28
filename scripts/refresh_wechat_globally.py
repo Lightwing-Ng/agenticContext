@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repair all eligible archived WeChat conversations from configured verified keys.
 
-Code version: v1.6.1-codex.0
+Code version: v1.6.2-codex.0
 
 The default is a metadata-only inventory. --apply preserves a byte-exact compressed
 rollback, streams authenticated packets into one candidate, checks preservation,
@@ -41,7 +41,7 @@ from app.core.wechat_global_guard import global_refresh_guard
 from scripts.archive_wechat_rollbacks import archive_file
 
 
-VERSION = "v1.6.1-codex.0"
+VERSION = "v1.6.2-codex.0"
 WORKSTATIONS = Path.home() / (
     "Library/CloudStorage/OneDrive-Personal/WeChat Text Archive/Workstations"
 )
@@ -337,7 +337,7 @@ def retry_scope_sources(report_path, inventory, *, include_conflicts=False, sele
         "scope_native_row_budget_exceeded", "scope_account_binding_unavailable"
     }
     if merged:
-        allowed_reasons.add("scope_projection_failed")
+        allowed_reasons.update({"scope_projection_failed", "scope_archive_timeline_unverified"})
     selected = set()
     with failures.open(encoding="utf-8") as stream:
         for index, line in enumerate(stream):

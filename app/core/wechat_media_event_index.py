@@ -1,6 +1,6 @@
 """Read a published global metadata timeline without opening media payloads.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from __future__ import annotations
@@ -483,8 +483,17 @@ def attach_media_event_index(
                     connection.execute(
                         membership_query + placeholders + ")", [row[0] for row in batch]
                     )
+        # Keep global ID batches on the message PK; a scope-driven IN can walk
+        # every selected conversation for each downstream batch of message IDs.
+        selected_scope = (
+            "e.conversation_id IN (SELECT id FROM temp.media_event_selected_conversations)"
+            if conversation_id is not None else
+            "EXISTS(SELECT 1 FROM temp.media_event_selected_conversations s WHERE s.id=e.conversation_id)"
+        )
         connection.execute(
-            f"CREATE TEMP VIEW media_event_timeline_messages AS SELECT * FROM {message_table} UNION ALL SELECT e.* FROM media_event_index.messages e WHERE e.conversation_id IN (SELECT id FROM temp.media_event_selected_conversations) AND NOT EXISTS(SELECT 1 FROM temp.media_event_input_membership b WHERE b.id=e.id)"
+            f"CREATE TEMP VIEW media_event_timeline_messages AS SELECT * FROM {message_table} UNION ALL "
+            f"SELECT e.* FROM media_event_index.messages e WHERE {selected_scope} "
+            "AND NOT EXISTS(SELECT 1 FROM temp.media_event_input_membership b WHERE b.id=e.id)"
         )
         duplicates = dict(
             connection.execute(

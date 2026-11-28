@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.14.3-codex.0
+# Code version: v1.16.0-codex.0
 
 from __future__ import annotations
 
@@ -871,6 +871,11 @@ class WechatArchiveRepository:
         ).fetchone()
         if row is not None:
             return row[0]
+        from .wechat_ipad_supplement import ipad_message_conversation
+
+        ipad_conversation = ipad_message_conversation(self.path, message_id)
+        if ipad_conversation is not None:
+            return ipad_conversation
         from .wechat_macos_recovery import mac_recovery_conversation
 
         try:
@@ -987,6 +992,7 @@ class WechatArchiveRepository:
         strict=False,
         include_secondary=True,
         include_resource_details=True,
+        include_ipad=True,
     ):
         """Share source-bound metadata placeholders across browsing and export."""
         from .wechat_media_event_index import attach_media_event_index
@@ -1092,6 +1098,16 @@ class WechatArchiveRepository:
                 status = detail_status
             elif detail_status == "ready" and status == "absent":
                 status = "ready"
+        if include_ipad:
+            from .wechat_ipad_supplement import attach_ipad_supplement
+
+            # An optional iPad publication can only extend a usable upstream timeline.
+            # An invalid candidate leaves its already verified sources available.
+            if status in {"absent", "ready"}:
+                conversations, messages, _ = attach_ipad_supplement(
+                    connection, self.path, conversations, messages,
+                    conversation_id=conversation_id or status_conversation_id,
+                )
         return conversations, messages, status
 
     def _resource_timeline_tables(
@@ -1598,6 +1614,76 @@ class WechatArchiveRepository:
         except (OSError, ValueError, sqlite3.DatabaseError):
             return None
 
+    def query_primary_conversation(
+        self, *, session, account="", kind="all", query="", page=1, page_size=100,
+    ):
+        """Read one verified native conversation directly from the immutable primary archive."""
+        from .wechat_contacts import canonical_contact_id
+        from .wechat_macos_recovery_bank import _identity
+
+        if (
+            not isinstance(session, str)
+            or re.fullmatch(r"wechat:[0-9a-f]{64}", session) is None
+            or not isinstance(account, str)
+            or kind not in WECHAT_KINDS
+            or type(page_size) is not int
+            or not 1 <= page_size <= 1_000
+        ):
+            return None
+        try:
+            before = _identity(self.path)
+            with closing(sqlite3.connect(
+                self.path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True,
+            )) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("PRAGMA temp_store=MEMORY")
+                row = connection.execute(
+                    "SELECT c.*,p.account_label,p.account_id,"
+                    "p.identity_status,p.source_label,p.source_file FROM main.conversations c "
+                    "JOIN main.partitions p ON p.id=c.partition_id WHERE c.id=? "
+                    "AND c.account_key=p.account_key AND p.identity_status='Verified archive ID'",
+                    (session,),
+                ).fetchone()
+                if (
+                    row is None
+                    or account and row["account_key"] != account
+                    or kind != "all" and row["kind"] != kind
+                    or row["kind"] not in WECHAT_KINDS[1:]
+                    or not isinstance(row["account_id"], str)
+                ):
+                    return None
+                owner = row["account_id"]
+                canonical_contact_id(owner, authority="native_account_owner")
+                if (
+                    row["account_key"] != "account:" + owner
+                    or row["partition_id"] != "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+                ):
+                    return None
+                current = dict(row)
+                terms = str(query or "").casefold().split()[:12]
+                message_where = " WHERE m.conversation_id=?" + " AND instr(m.search_text,?)>0" * len(terms)
+                message_params = [session, *terms]
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM main.messages m" + message_where, message_params,
+                ).fetchone()[0]
+                pages = max(1, math.ceil(total / page_size))
+                safe_page = min(pages, max(1, int(page)))
+                messages = [dict(message) for message in _message_page_rows(
+                    connection, "main.messages", message_where, message_params,
+                    conversation_id=session, page_size=page_size, offset=(safe_page - 1) * page_size,
+                )]
+            if _identity(self.path) != before:
+                return None
+        except (OSError, ValueError, TypeError, sqlite3.DatabaseError):
+            return None
+        if not terms:
+            current["message_count"] = total
+        return {
+            "current": current, "messages": messages, "count": total,
+            "page": safe_page, "pages": pages, "page_size": page_size,
+        }
+
     def _query_uncached(
         self,
         *,
@@ -1781,6 +1867,9 @@ class WechatArchiveRepository:
                 from .wechat_macos_recovery import mark_mac_recovery_rows
 
                 mark_mac_recovery_rows(connection, messages)
+                from .wechat_ipad_supplement import mark_source_context
+
+                mark_source_context(connection, messages)
                 quote_originals = self._quoted_resource_originals(
                     connection, messages, session, message_table=source_message_table,
                 )

@@ -1,6 +1,6 @@
 """Decode bounded WeChat WCDB text without opening media or attachment files.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 
 Plaintext works on Python 3.13. Compressed cells require Python 3.14's optional
 ``compression.zstd`` standard-library backend and, when applicable, the exact
@@ -15,6 +15,7 @@ from typing import Any
 
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024
+ZSTD_FRAME_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 class WCDBDecodeError(ValueError):
@@ -78,6 +79,15 @@ def get_wcdb_dictionary_id(value: bytes | bytearray | memoryview) -> int:
 def get_wcdb_frame_size(value: bytes) -> int | None:
     """Read a compressed frame's declared output size for a bounded decode."""
     return _frame_info(_zstd_backend(), value).decompressed_size
+
+
+def infer_wcdb_compression_marker(value: str | bytes) -> int:
+    """Infer the storage marker for a textual cell in a table without a marker column."""
+    if isinstance(value, str):
+        return 0
+    if not value.startswith(ZSTD_FRAME_MAGIC):
+        return 1
+    return 3 if get_wcdb_dictionary_id(value) else 5
 
 
 def decode_wcdb_text(

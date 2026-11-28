@@ -1,6 +1,6 @@
 """Present persistent WeChat resource references without exposing host paths.
 
-Code version: v1.7.0-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from __future__ import annotations
@@ -182,6 +182,12 @@ def resource_reference(provenance, account_id, peer_id):
 
 
 def _is_app_link(reference):
+    if reference.get("app_subtype") == "4":
+        return (
+            reference["kind"] == "app" and reference.get("public_video_share") == "bilibili"
+            and reference.get("availability") == "metadata_only"
+            and reference.get("app_metadata_version") == "1" and bool(_card_label(reference.get("safe_title")))
+        )
     return (
         reference["kind"] == "app"
         and reference.get("app_subtype") in ("5", str(CHANNELS_APP_SUBTYPE))

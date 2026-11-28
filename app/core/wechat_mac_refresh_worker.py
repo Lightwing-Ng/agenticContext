@@ -1,6 +1,6 @@
 """Delegate a Python 3.13 host refresh to a controlled compatible local worker.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from __future__ import annotations
@@ -152,7 +152,8 @@ def _worker_budget_seconds(local_store_root):
     return MAX_WORKER_SECONDS
 
 
-def run_compatible_worker(local_store_root, scope_id, cancelled, *, on_progress=None, account=False):
+def run_compatible_worker(local_store_root, scope_id, cancelled, *, on_progress=None, account=False,
+                          account_receipt_id=None):
     """Stream bounded safe progress while keeping scope and cleanup server-owned."""
     project_root = Path(__file__).resolve().parents[2]
     environment = _worker_environment(project_root)
@@ -172,6 +173,7 @@ def run_compatible_worker(local_store_root, scope_id, cancelled, *, on_progress=
             str(Path(local_store_root).resolve()),
             "--account" if account else "--session",
             scope_id,
+            *(["--account-receipt-id", account_receipt_id] if account and account_receipt_id else []),
         ],
         cwd=project_root,
         env=environment,
@@ -301,6 +303,7 @@ def _main():
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--session")
     scope.add_argument("--account")
+    parser.add_argument("--account-receipt-id")
     arguments = parser.parse_args(sys.argv[1:])
     failed = {
         "state": "failed",
@@ -319,7 +322,14 @@ def _main():
             raise RefreshError("The local refresh worker is unsupported.")
         from .wechat_mac_refresh import WechatMacRefreshService
 
-        service = WechatMacRefreshService(arguments.local_store)
+        if arguments.account_receipt_id is not None:
+            from .wechat_account_checkpoints import _SHA
+
+            if arguments.account is None or not _SHA.fullmatch(arguments.account_receipt_id):
+                raise RefreshError("The parent account receipt identifier is invalid.")
+        service = WechatMacRefreshService(arguments.local_store, **(
+            {"account_receipt_id": arguments.account_receipt_id} if arguments.account_receipt_id else {}
+        ))
 
         def watch_parent():
             try:

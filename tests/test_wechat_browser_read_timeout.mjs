@@ -1,4 +1,4 @@
-/* Code version: v1.4.0-codex.0 */
+/* Code version: v1.5.0-codex.0 */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -7,7 +7,7 @@ import vm from "node:vm";
 const source = readFileSync(new URL("../app/web/static/wechat-browser-read.js", import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(state, fetch, { preview = false, accountPreview = false, accountRefreshing = false } = {}) {
+function fixture(state, fetch, { preview = false, accountPreview = false, primaryPreview = false, accountRefreshing = false } = {}) {
     const statusUrl = "/api/browser/wechat/read/synthetic-task-identifier";
     let reloads = 0;
     const location = {
@@ -37,6 +37,7 @@ function fixture(state, fetch, { preview = false, accountPreview = false, accoun
         dataset: {
             state, statusUrl, retryUrl: statusUrl, taskId: "synthetic-task", generation: "1",
             wechatReadAccountPreview: String(accountPreview),
+            wechatReadPrimaryPreview: String(primaryPreview),
         },
         querySelector: selector => elements[selector],
         closest: () => ({ querySelectorAll: () => [placeholder, ...previewNodes] }),
@@ -229,6 +230,18 @@ for (const initialState of ["running", "failed"]) {
     });
 }
 
+test("a failed account check keeps the primary archive identified and visible", async () => {
+    const page = fixture("running", async () => ({
+        ok: true,
+        json: async () => ({ task_id: "synthetic-task", generation: 1, state: "failed" }),
+    }), { preview: true, accountPreview: true, primaryPreview: true });
+    await flush();
+    assert.equal(page.root.dataset.state, "failed");
+    assert.ok(page.previewNodes.every(node => !node.hidden));
+    assert.match(page.copy.textContent, /Showing conversations from the primary archive/);
+    assert.equal(page.retry.hidden, false);
+});
+
 test("a changed task identity still hides the earlier account navigation", async () => {
     const page = fixture("running", async () => ({
         ok: true,
@@ -238,4 +251,64 @@ test("a changed task identity still hides the earlier account navigation", async
     assert.equal(page.root.dataset.state, "failed");
     assert.ok(page.previewNodes.every(node => node.hidden));
     assert.match(page.copy.textContent, /The saved-view task changed/);
+});
+
+
+test("a signed account preview keeps polling a healthy long rebuild", async () => {
+    let reads = 0;
+    const page = fixture("running", async () => ({
+        ok: true,
+        json: async () => ({
+            task_id: "synthetic-task", generation: 1,
+            state: ++reads > 1_800 ? "succeeded" : "running",
+        }),
+    }), { preview: true, accountPreview: true });
+    for (let attempt = 0; attempt < 1_800; attempt++) {
+        await flush();
+        assert.equal(page.root.dataset.state, "running");
+        page.waits.shift()();
+    }
+    await flush();
+    assert.ok(page.previewNodes.every(node => !node.hidden));
+    assert.equal(page.reloads(), 1);
+});
+
+test("a signed overview subscribes to its new source without reloading an open account refresh", async () => {
+    const next = "replacement-identifier-0123456789";
+    const nextUrl = "/api/browser/wechat/read/" + next;
+    const calls = [];
+    const page = fixture("running", async (url, { method }) => {
+        calls.push(method);
+        const snapshot = method === "POST" ? {
+            task_id: next, generation: 1, state: "running", status_url: nextUrl, retry_url: nextUrl,
+        } : url.endsWith(next) ? {
+            task_id: next, generation: 1, state: "succeeded",
+        } : { task_id: "synthetic-task", generation: 1, state: "failed", reason: "source_generation_changed" };
+        return { ok: true, json: async () => snapshot };
+    }, { preview: true, accountPreview: true, accountRefreshing: true });
+    await flush();
+    assert.deepEqual(calls, ["GET", "POST"]);
+    assert.equal(page.root.dataset.taskId, next);
+    assert.equal(page.root.dataset.state, "running");
+    assert.ok(page.retry.hidden && page.previewNodes.every(n => !n.hidden));
+    page.waits.shift()();
+    await flush();
+    assert.deepEqual(calls, ["GET", "POST", "GET"]);
+    assert.equal(page.reloads(), 0);
+    page.settleAccountRefresh();
+    assert.equal(page.reloads(), 1);
+});
+
+test("an actual failure or a primary-only preview does not subscribe to another task", async () => {
+    for (const [reason, primaryPreview] of [[undefined, false], ["source_generation_changed", true]]) {
+        const calls = [];
+        const page = fixture("running", async (_url, { method }) => {
+            calls.push(method);
+            return { ok: true, json: async () => ({ task_id: "synthetic-task", generation: 1, state: "failed", reason }) };
+        }, { preview: true, accountPreview: true, primaryPreview });
+        await flush();
+        assert.deepEqual(calls, ["GET"]);
+        assert.equal(page.root.dataset.state, "failed");
+        assert.ok(!page.retry.hidden && page.previewNodes.every(n => !n.hidden));
+    }
 });
