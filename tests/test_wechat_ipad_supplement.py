@@ -1,6 +1,6 @@
 """Keep published iPad additions and exact placeholder repairs monotonic.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from contextlib import closing
@@ -78,7 +78,7 @@ def fixture(tmp_path):
 def test_ipad_append_repair_scopes_and_verified_labels(tmp_path):
     history, scope, fresh, old, added, readable = fixture(tmp_path)
     repo = archive.WechatArchiveRepository(tmp_path)
-    with closing(sqlite3.connect(history)) as db:
+    with closing(sqlite3.connect(history.as_uri(), uri=True)) as db:
         db.row_factory = sqlite3.Row
         conversations, messages, _ = repo._timeline_tables(db, archive._file_identity(history))
         assert messages == ipad.MESSAGE_TABLE
@@ -104,7 +104,7 @@ def test_newer_upstream_record_wins_and_duplicate_is_suppressed(tmp_path):
         db.execute("UPDATE messages SET text='Already repaired elsewhere' WHERE id=?", (old["id"],))
         db.execute("UPDATE conversations SET message_count=3 WHERE id=?", (scope["id"],))
         db.commit()
-    with closing(sqlite3.connect(history)) as db:
+    with closing(sqlite3.connect(history.as_uri(), uri=True)) as db:
         db.row_factory = sqlite3.Row
         conversations, messages, status = ipad.attach_ipad_supplement(
             db, history, "main.conversations", "main.messages", conversation_id=scope["id"],
@@ -123,7 +123,7 @@ def test_rich_card_and_stale_partition_retain_original(tmp_path):
     proof["resource_reference"]["safe_title"] = "Previously readable title"
     old["provenance"] = json.dumps(proof)
     assert not ipad.can_repair(old, candidate, ipad.row_sha256(old))
-    with closing(sqlite3.connect(history)) as db:
+    with closing(sqlite3.connect(history.as_uri(), uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("UPDATE partitions SET account_key='different'")
         assert ipad.attach_ipad_supplement(db, history, "main.conversations", "main.messages") == (
@@ -137,7 +137,7 @@ def test_future_generic_card_cannot_hide_readable_ipad_text(tmp_path):
         upstream = message("future", scope["id"], 3, "[App message]", placeholder=True, time=3)
         insert(db, "messages", upstream)
         db.commit()
-    with closing(sqlite3.connect(history)) as db:
+    with closing(sqlite3.connect(history.as_uri(), uri=True)) as db:
         db.row_factory = sqlite3.Row
         _, messages, status = ipad.attach_ipad_supplement(db, history, "main.conversations", "main.messages")
         assert status == "ready"
