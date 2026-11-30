@@ -1,4 +1,4 @@
-/* Code version: v1.27.2-codex.0 */
+/* Code version: v1.28.0-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -328,6 +328,9 @@
     opacity: var(--wechat-clock-opacity, 1);
 }
 .wechat-message-text { font-size: var(--wechat-message-text-font-size); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Keep the original WeChat token selectable under the display glyph. */
+.wechat-broken-heart { display: inline-block; font-size: 0; }
+.wechat-broken-heart::before { content: "💔"; font-size: var(--wechat-message-text-font-size); }
 .wechat-resources .wechat-message--run-continued {
     gap: 0;
 }

@@ -1,6 +1,6 @@
 """Consecutive native senders retain clocks and actions while reclaiming headers.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ LONG_TEXT = (
 )
 TEXTS = (
     "One.",
-    "Two.",
+    "[BrokenHeart][BrokenHeart][BrokenHeart]真的老了[UnknownFace]<b>literal</b>",
     "[Image]",
     "Four.",
     "A reply.",
@@ -271,6 +271,21 @@ def test_sender_runs_keep_only_the_first_name_and_preserve_clocks_and_actions(
             clock = page.locator(f"#wechat_time_{identifier}")
             expect(clock).to_have_text(fixture.clocks[index][2])
             expect(clock).to_have_attribute("datetime", fixture.clocks[index][1])
+        body = cards.nth(1).locator(".wechat-message-text")
+        hearts = body.get_by_role("img", name="Broken heart", exact=True)
+        expect(hearts).to_have_count(3)
+        assert hearts.evaluate_all("""nodes => nodes.every(node =>
+            getComputedStyle(node, '::before').content.includes('💔') &&
+            node.getBoundingClientRect().width > 0
+        )""")
+        assert body.locator("b").count() == 0
+        assert body.evaluate("""node => {
+            const selection = window.getSelection();
+            selection.selectAllChildren(node);
+            const selected = selection.toString();
+            selection.removeAllRanges();
+            return selected;
+        }""") == TEXTS[1]
         assert page.locator(".wechat-message-row time").count() == 8
         geometry = _run_geometry(page)
         assert (
