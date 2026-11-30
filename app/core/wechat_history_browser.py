@@ -1,9 +1,10 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.48.0-codex.0
+# Code version: v1.48.1-codex.0
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 from html import unescape
@@ -903,20 +904,31 @@ def _present_payment_records(items):
                 pending.extend(record.get("items", ()))
 
 
-def _project_probable_video_senders(root, items, origin, display_names, roster_names):
-    """Annotate eligible group videos without assigning a canonical author or contact."""
+def _group_roster_names(origin, display_names):
+    roster = (
+        origin.get("group_roster", {}).get("current")
+        if origin and display_names.account_owner(origin) else None
+    )
+    return {
+        (roster["account_id"], roster["peer_id"], member["username"]): member["display_name"].strip()
+        for member in roster["members"]
+    } if roster else {}
+
+
+def _probable_video_labels(root, items, origin, display_names, roster_names):
+    """Return optional display labels indexed by the position on this exact page."""
     if not origin or origin.get("kind") != "group":
-        return
+        return {}
     owner = display_names.account_owner(origin)
     if not owner:
-        return
+        return {}
     from .wechat_mac_refresh_projection import is_native_server_id
     from .wechat_video_sender_cache import video_sender_candidates
 
     peer = origin["peer_id"]
     pending = {}
-    for item in items:
-        ctx = item.messaging
+    for index, item in enumerate(items):
+        ctx = item.messaging or {}
         proof = ctx.get("provenance") or {}
         server = proof.get("server_id")
         event = (str(server) if type(server) is int else server, proof.get("unix_timestamp"))
@@ -932,9 +944,9 @@ def _project_probable_video_senders(root, items, origin, display_names, roster_n
             and proof.get("message_type") == 43
             and is_native_server_id(event[0]) and type(event[1]) is int and event[1] > 0
         ):
-            pending.setdefault(event, []).append(item)
+            pending.setdefault(event, []).append(index)
     if not pending:
-        return
+        return {}
     candidates = video_sender_candidates(wechat_archive_path(root), owner, peer, pending)
     contacts = WechatContactRepository(root)
     labels = {}
@@ -973,10 +985,42 @@ def _project_probable_video_senders(root, items, origin, display_names, roster_n
                 if len(names) == 1:
                     labels[sender] = names.pop()
                 break
-    for event, sender in candidates.items():
-        if sender in labels:
-            for item in pending[event]:
-                item.messaging["probable_video_sender"] = {"label": labels[sender]}
+    return {
+        index: {"label": labels[sender]}
+        for event, sender in candidates.items() if sender in labels
+        for index in pending[event]
+    }
+
+
+def _project_probable_video_senders(root, items, origin, display_names, roster_names):
+    for index, hint in _probable_video_labels(root, items, origin, display_names, roster_names).items():
+        items[index].messaging["probable_video_sender"] = hint
+
+
+def refresh_video_sender_hints(root, page, *, available=True):
+    """Refresh optional labels on a verified page, copying only rows whose label changes."""
+    hints = {}
+    if available and page.items:
+        origin = page.current_session.messaging
+        try:
+            names = WechatDisplayNames(root)
+            hints = _probable_video_labels(root, page.items, origin, names, _group_roster_names(origin, names))
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    changed = {}
+    for index, item in enumerate(page.items):
+        metadata = item.messaging or {}
+        hint = hints.get(index)
+        if hint != metadata.get("probable_video_sender"):
+            metadata = dict(metadata)
+            if hint is None:
+                metadata.pop("probable_video_sender")
+            else:
+                metadata["probable_video_sender"] = hint
+            changed[index] = replace(item, messaging=metadata)
+    if not changed:
+        return page
+    return replace(page, items=tuple(changed.get(i, item) for i, item in enumerate(page.items)))
 
 
 def _mark_sender_runs(items, *, filtered=False):
@@ -1399,14 +1443,7 @@ def query_wechat_history(
         )
 
     current = conversation(result["current"]) if result["current"] else None
-    roster = (
-        current.messaging.get("group_roster", {}).get("current")
-        if current and display_names.account_owner(current.messaging) else None
-    )
-    roster_names = {
-        (roster["account_id"], roster["peer_id"], member["username"]): member["display_name"].strip()
-        for member in roster["members"]
-    } if roster else {}
+    roster_names = _group_roster_names(current.messaging if current else None, display_names)
     source_snapshots = result.get("source_snapshots", {})
     context_evidence = WechatContextEvidence(local_store_root).project(
         result["messages"]
