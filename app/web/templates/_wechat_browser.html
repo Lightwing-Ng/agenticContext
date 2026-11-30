@@ -1,9 +1,16 @@
-{# Code version: v1.46.1-codex.0 #}
+{# Code version: v1.47.0-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
 {% from "_wechat_timestamp.html" import wechat_timestamp %}
 {% macro display_name(value) -%}{{- render_display_name(value) -}}{%- endmacro %}
+{% macro plain_message_text(text) -%}
+    {%- set token = '[BrokenHeart]' -%}
+    {%- for part in text.split(token) -%}
+        {%- if not loop.first -%}<span class="wechat-broken-heart" role="img" lang="en-US" aria-label="Broken heart">{{ token }}</span>{%- endif -%}
+        {{- part -}}
+    {%- endfor -%}
+{%- endmacro %}
 {% macro membership_status_text(event) -%}
     {%- if event.method == 'qr' -%}Joined by QR code
     {%- elif event.method == 'invited' and event.actor_label -%}Invited by {{ display_name(event.actor_label) }}
@@ -193,7 +200,8 @@
     {% endif %}
     {% else %}
     {% if indexed_card.index_only_reply %}<small class="wechat-source-note">iPad search index</small>{% endif %}
-    <div class="wechat-message-text" lang="zh-CN">{{ display_text }}</div>
+    {% set plain_text = not embedded and context.provenance and context.provenance.message_type == 1 %}
+    <div class="wechat-message-text" lang="zh-CN">{{ plain_message_text(display_text) if plain_text and display_text and '[BrokenHeart]' in display_text else display_text }}</div>
     {% endif %}
     {% if context.ipad_complementary_resource %}{{ resource_card(context.ipad_complementary_resource, message.stable_id, embedded) }}{% endif %}
 </article>
