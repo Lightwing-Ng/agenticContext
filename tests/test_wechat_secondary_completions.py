@@ -1,8 +1,9 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 import hashlib
@@ -10,10 +11,12 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from threading import Event
 
 import pytest
 
 from app.core import wechat_secondary_completions as completions
+from app.core.compute_resources import discover_compute_resources
 from app.core.owner_only_files import owner_only_problem
 from app.core.wechat_archive import (
     WechatArchiveRepository,
@@ -1389,6 +1392,137 @@ def test_verified_generation_cache_survives_rename_but_rejects_target_and_pin_dr
             )[2]
             == "stale"
         )
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="The proof pool requires worker termination.")
+def test_cold_full_completion_read_uses_spawned_range_validation(
+    completion_fixture, monkeypatch, corrupt
+):
+    fixture = completion_fixture
+    report = _stage(fixture)
+    _publish(fixture, report)
+    target = completions.completion_path(fixture["root"])
+    with sqlite3.connect(target) as output:
+        # Leave a rowid gap so range coverage cannot depend on consecutive rowids.
+        output.execute("UPDATE entries SET rowid=20 WHERE id=?", (fixture["quote"]["id"],))
+        if corrupt:
+            output.execute(
+                "UPDATE entries SET projected_sha256=? WHERE id=?",
+                ("0" * 64, fixture["quote"]["id"]),
+            )
+    before = {path: path.read_bytes() for path in (fixture["history"], fixture["catalog"], target)}
+    launches = []
+    executor = completions.ProcessPoolExecutor
+
+    class ObservedPool(executor):
+        def __init__(self, *, max_workers, **kwargs):
+            launches.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(completions, "_MIN_COMPLETION_ROWS_PER_WORKER", 1)
+    monkeypatch.setattr(completions, "ProcessPoolExecutor", ObservedPool)
+    monkeypatch.setattr(
+        completions, "discover_compute_resources",
+        lambda: discover_compute_resources(logical_cpu_count=4, memory_bytes=8 * 1024**3),
+    )
+    def unexpected_serial_validation(*args, **kwargs):
+        pytest.fail("A definitive worker result must not be retried serially.")
+
+    monkeypatch.setattr(completions, "_validate_entries", unexpected_serial_validation)
+    repository = WechatArchiveRepository(fixture["root"])
+    with closing(completions._readonly(fixture["history"])) as connection:
+        conversations, messages, upstream_status = repository._resource_timeline_tables(
+            connection, _file_identity(fixture["history"])
+        )
+        assert upstream_status == "ready"
+        _, timeline, status = completions.attach_secondary_message_completions(
+            connection, fixture["history"], conversations, messages
+        )
+        if corrupt:
+            assert status == "invalid" and timeline == messages
+            assert connection.execute(
+                "SELECT 1 FROM temp.sqlite_master WHERE name=?", (completions.MESSAGE_TABLE,)
+            ).fetchone() is None
+        else:
+            assert status == "ready"
+            row = connection.execute(
+                "SELECT text FROM " + timeline + " WHERE id=?", (fixture["quote"]["id"],)
+            ).fetchone()
+            assert row["text"] == "Verified reply"
+    assert launches == [2]
+    assert all(path.read_bytes() == data for path, data in before.items())
+
+
+def test_overlapping_full_completion_reads_share_one_exact_validation(
+    completion_fixture, monkeypatch
+):
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    target = completions.completion_path(fixture["root"])
+    with sqlite3.connect(target) as output:
+        output.execute("INSERT INTO archive_info VALUES('test-cold-generation','retained')")
+
+    started = Event()
+    waiting = Event()
+    validation = completions._validate_entries
+    calls = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout=timeout)
+
+    def observe_validation(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        assert waiting.wait(timeout=5)
+        return validation(*args, **kwargs)
+
+    def attach():
+        with closing(completions._readonly(fixture["history"])) as connection:
+            return completions.attach_secondary_message_completions(
+                connection, fixture["history"], "main.conversations", "main.messages",
+            )[2]
+
+    monkeypatch.setattr(completions, "Future", ObservedFuture)
+    monkeypatch.setattr(completions, "_validate_entries", observe_validation)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(attach)
+        assert started.wait(timeout=5)
+        second = executor.submit(attach)
+        assert first.result(timeout=10) == second.result(timeout=10) == "ready"
+    assert calls == [1]
+
+
+def test_relocation_signer_drift_discards_a_verified_completion_result(completion_fixture, monkeypatch):
+    from tests.test_wechat_archive_relocation import _proof, _replace_with_exact_copy
+
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    history = fixture["history"]
+    target = completions.completion_path(fixture["root"])
+    previous = {path: completions._identity(path) for path in (history, fixture["catalog"], target)}
+    _replace_with_exact_copy(history)
+    _proof(history, previous)
+    pins = completions._pins(history)
+    with closing(completions._readonly(target)) as derived:
+        assert completions._matches_read_pins(derived, history, pins)
+
+    validation = completions._validate_entries
+
+    def change_signer(*args, **kwargs):
+        result = validation(*args, **kwargs)
+        key = history.parent / "browser_cache" / "signing.key"
+        key.write_bytes(bytes(value ^ 255 for value in key.read_bytes()))
+        return result
+
+    monkeypatch.setattr(completions, "_validate_entries", change_signer)
+    with closing(completions._readonly(history)) as connection:
+        assert completions.attach_secondary_message_completions(
+            connection, history, "main.conversations", "main.messages",
+        )[2] == "invalid"
+    assert completions._validation_cache_key(target, completions._identity(target), pins) not in completions._CACHE
 
 
 def test_an_external_post_rename_replacement_cannot_seed_verified_cache(

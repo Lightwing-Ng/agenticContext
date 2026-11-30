@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.46.5-codex.0
+# Code version: v1.47.3-codex.0
 
 from __future__ import annotations
 
@@ -1081,6 +1081,75 @@ def _resolve_native_forwarded_contacts(
                 metadata["contact"]["resolution_reason"] = metadata["identity_basis"]
 
 
+def _primary_conversation_page(root, result, *, filtered):
+    """Render original rows with locally configured names for verified accounts."""
+    from .chat_history_browser import ChatHistoryMessage, ChatHistoryPage, ChatHistorySession
+
+    current = result["current"]
+    session = current["id"]
+    title = current["title"]
+    origin = {key: current[key] for key in (
+        "account_key", "account_id", "account_label", "identity_status", "partition_id",
+        "source_label", "source_file", "kind", "peer_id",
+    )}
+    account = {
+        "key": origin["account_key"], "name": origin["account_label"],
+        "identity_status": origin["identity_status"], "account_id": origin["account_id"],
+        "partition_id": origin["partition_id"],
+    }
+    projected, options = WechatDisplayNames(root).project_accounts((account,))
+    origin["viewer_account_label"] = projected[0]["viewer_name"]
+    items = []
+    for row in result["messages"]:
+        try:
+            proof = json.loads(row["provenance"])
+        except (ValueError, TypeError, RecursionError):
+            proof = {}
+        if not isinstance(proof, dict):
+            proof = {}
+        try:
+            flags = json.loads(row["quality_flags"])
+        except (ValueError, TypeError, RecursionError):
+            flags = []
+        direction = row["direction"] if row["direction"] in {"sent", "received"} else "unknown"
+        items.append(ChatHistoryMessage(
+            stable_id=row["id"], source="wechat", conversation_id=session, conversation_url="",
+            conversation_title=title, message_key=row["id"], message_index=row["ordinal"],
+            role=direction, author_label=row["sender_label"], content_text=row["text"],
+            content_html="", source_links=(), model_label="", first_seen_at=row["timestamp_value"],
+            last_seen_at=row["timestamp_value"], messaging={
+                **origin,
+                "direction": direction,
+                "sender_id": row["sender_id"] or "",
+                "sender_identifier_namespace": "native_user_name",
+                "timestamp_label": row["timestamp_label"],
+                "time_basis": row["time_basis"],
+                "provenance": proof,
+                "quality_flags": tuple(flag for flag in flags if isinstance(flag, str))
+                if isinstance(flags, list) else (),
+                "is_system_notice": proof.get("text_extraction_kind") == "system_text",
+            },
+        ))
+    _mark_sender_runs(items, filtered=filtered)
+    return ChatHistoryPage(
+        items=tuple(items), total_count=result["count"], conversation_count=1,
+        current_page=result["page"], total_pages=result["pages"], page_size=result["page_size"],
+        session_view=True, session_id=session,
+        current_session=ChatHistorySession(
+            stable_id=session, source="wechat", conversation_id=session, conversation_url="",
+            conversation_title=title, message_count=current["message_count"],
+            first_seen_at=current["first_time"], last_seen_at=current["last_time"], latest_message="",
+            latest_role="", latest_author_label="", model_label="", source_links=(), messaging=origin,
+        ),
+        messaging={
+            "accounts": projected, "account_options": options, "selected_account": account["key"],
+            "chat_kind": origin["kind"], "requested_session": session,
+            "message_count": current["message_count"], "resource_index_status": "absent",
+            "primary_archive_only": True,
+        },
+    )
+
+
 def query_wechat_history(
     local_store_root,
     *,
@@ -1095,6 +1164,7 @@ def query_wechat_history(
     previous_snapshot=False,
     include_membership_history=True,
     strict_timeline=False,
+    primary_archive_only=False,
 ):
     """Reuse page and session contracts while retaining human-message semantics."""
     from .chat_history_browser import (
@@ -1109,6 +1179,16 @@ def query_wechat_history(
     except (TypeError, ValueError):
         safe_page, safe_size = 1, 100
     repository = WechatArchiveRepository(local_store_root)
+    if primary_archive_only:
+        result = repository.query_primary_conversation(
+            account=account, kind=chat_kind, query=query, page=safe_page,
+            page_size=safe_size, session=session,
+        )
+        if result is None:
+            return None
+        return _primary_conversation_page(
+            local_store_root, result, filtered=bool(str(query or "").strip()),
+        )
     list_parameters = dict(
         account=account, kind=chat_kind, sort=sort, page=safe_page, page_size=safe_size,
     )
@@ -1366,6 +1446,18 @@ def query_wechat_history(
                     metadata[key] = source[key]
             metadata["source_snapshot_id"] = snapshot["snapshot_id"]
         metadata.update(_macos_recovery_source_context(row))
+        if row.get("source_label") == "iPad archive":
+            metadata.update({key: row[key] for key in (
+                "source_label", "source_file", "source_snapshot_id", "backup_id",
+            )})
+        if row.get("ipad_card_source_alias"):
+            metadata["ipad_card_source_alias"] = row["ipad_card_source_alias"]
+        if paired := row.get("ipad_mac_card_union"):
+            metadata["ipad_mac_card_union"] = paired
+            if source_card := paired.get("additional_resource"):
+                metadata["ipad_complementary_resource"] = present_resource(
+                    {**source_card, "availability": "metadata_only"}, mac_resources,
+                )
         observations = (
             result.get("event_projection", {})
             .get("members_by_preferred", {})

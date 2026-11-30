@@ -1,6 +1,6 @@
 """Read-only WeChat archive queries for the Tunnel MCP tools.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.5-codex.0
 
 The tools address only the configured ``local_store/messaging/wechat`` archive.
 Callers cannot pass a filesystem path. Connections use SQLite ``mode=ro`` and
@@ -320,8 +320,11 @@ def message_context(
             history,
             resource_status,
         ):
+            from .wechat_ipad_supplement import displayed_message_id
+
+            preferred = displayed_message_id(connection, identifier)
             target = _message_row(
-                connection, message_table, conversation_table, identifier
+                connection, message_table, conversation_table, preferred
             )
             if target is None:
                 raise WechatArchiveQueryError(
@@ -353,7 +356,7 @@ def message_context(
     except sqlite3.DatabaseError as exc:
         raise _unreadable(exc) from exc
     messages = [
-        _public_archive_message(row, is_target=row["id"] == identifier) for row in rows
+        _public_archive_message(row, is_target=row["id"] == preferred) for row in rows
     ]
     _attach_sender_contacts(root, messages, evidence_rows=rows)
     _require_publication_unchanged(root, publication)
@@ -1198,6 +1201,9 @@ def _snapshot_source_rows(connection, rows, *, schema: str = "main") -> list[dic
     if schema not in {"main", "archive"}:
         raise ValueError("Unsupported archive schema.")
     records = [dict(row) for row in rows]
+    from .wechat_ipad_supplement import mark_source_context
+
+    mark_source_context(connection, records)
     provenances = [_object_or_empty(row.get("provenance")) for row in records]
     identifiers = sorted({
         identifier

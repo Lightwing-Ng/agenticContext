@@ -1,6 +1,6 @@
 """Aggregate one verified contact's text occurrences without merging namesakes.
 
-Code version: v1.25.1-codex.0
+Code version: v1.25.2-codex.0
 """
 
 from __future__ import annotations
@@ -3795,7 +3795,6 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
     history_identity = _file_identity(path)
     repository = WechatArchiveRepository(local_store_root)
     with closing(_readonly(path)) as connection:
-        timeline = None
         row = connection.execute(
             _ROW_SELECT + "WHERE m.id=?",
             (parent_id,),
@@ -3813,31 +3812,33 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
                 row = connection.execute(
                     _ROW_SELECT + "WHERE m.id=?", (parent_id,)
                 ).fetchone()
+        conversation_id = (
+            row["conversation_id"] if row is not None
+            else repository._timeline_conversation_id(connection, parent_id)
+        )
+        if conversation_id is None:
+            return None
+        timeline = repository._timeline_tables(
+            connection, history_identity, conversation_id=conversation_id, strict=True,
+        )
+        from .wechat_ipad_supplement import displayed_message_id
+
+        selected_id = displayed_message_id(connection, parent_id)
+        if selected_id != parent_id:
+            row = None
+            message_id = selected_id + message_id[len(parent_id):]
+            parent_id = selected_id
         if row is None:
-            conversation_id = repository._timeline_conversation_id(
-                connection, parent_id
-            )
-            if conversation_id is None:
-                return None
-            timeline = repository._timeline_tables(
-                connection,
-                history_identity,
-                conversation_id=conversation_id,
-                strict=True,
-            )
             conversations, messages, _ = timeline
             row = connection.execute(
-                _ROW_SELECT.replace("main.messages", messages).replace(
-                    "main.conversations", conversations
-                )
+                _ROW_SELECT.replace("main.messages", messages).replace("main.conversations", conversations)
                 + "WHERE m.id=? AND c.id=?",
                 (parent_id, conversation_id),
             ).fetchone()
             if row is None:
                 return None
         row = dict(row)
-        if timeline is not None:
-            mark_mac_recovery_rows(connection, [row])
+        mark_mac_recovery_rows(connection, [row])
         component_path = []
         anchor_id = "wechat_message_" + message_id
         if embedded:
@@ -3889,11 +3890,6 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
                     break
             if not component_path:
                 return None
-        if timeline is None:
-            timeline = repository._timeline_tables(
-                connection, history_identity,
-                conversation_id=row["conversation_id"], strict=True,
-            )
         conversations, table, _ = timeline
         current = connection.execute(
             "SELECT c.*,p.account_label,p.account_id,p.identity_status,"

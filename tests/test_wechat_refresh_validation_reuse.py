@@ -1,10 +1,11 @@
 """Refresh reuses exact bank proofs without trusting a changed archive.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from copy import deepcopy
 import errno
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -17,10 +18,97 @@ from app.core.wechat_mac_refresh import WechatMacRefreshService
 from app.core import wechat_macos_bank_validation_cache as proof_cache
 from app.core import wechat_macos_recovery_bank as bank
 from tests import test_wechat_macos_recovery_bank as fixtures
+from tests.test_wechat_candidate_storage_rebind import _ctime_only
 
 bank_archive = fixtures.bank_archive
 mac_archive = fixtures.mac_archive
 NEW_MESSAGE = "Synthetic new message from the selected conversation"
+
+
+def test_account_stage_and_publication_recheck_canonical_bytes_on_each_ctime_change(bank_archive, tmp_path):
+    fixtures._publish(bank_archive)
+    original = bank_archive.bank_path.read_bytes()
+    authority = bank.FrozenMacBankInputs(bank_archive.history)
+    packet = deepcopy(bank_archive.group)
+    packet["messages"] = [fixtures._message(57, 1, raw=NEW_MESSAGE)]
+
+    def packets():
+        yield packet
+        _ctime_only(bank_archive.bank_path)
+
+    def before_publication(**progress):
+        assert progress == {"phase": "saving"}
+        _ctime_only(bank_archive.bank_path)
+
+    service = WechatMacRefreshService(bank_archive.root)
+    receipt = service._stage_and_publish(packets(), fixtures.OWNER, authority, staging_parent=tmp_path,
+                                         progress=before_publication)
+    bank.verify_published_account_refresh(bank_archive.root, fixtures.OWNER, receipt)
+    assert receipt["added"] == 1
+    audit = receipt["canonical_bank_storage_rebindings"]
+    assert [r["phase"] for r in audit] == ["stage_complete", "publication"]
+    assert all(r["file_sha256"] == hashlib.sha256(original).hexdigest() for r in audit)
+    assert audit[0]["after_identity"] == audit[1]["before_identity"]
+    assert receipt["input_identities"]["macos_recovery.sqlite3"] == audit[-1]["after_identity"]
+
+
+@pytest.mark.parametrize("change", ["bytes", "other_input", "inode", "sidecar", "hardlink", "owner_only"])
+def test_canonical_input_freeze_rejects_unproved_changes(bank_archive, change):
+    fixtures._publish(bank_archive)
+    path = bank_archive.bank_path
+    authority = bank.FrozenMacBankInputs(bank_archive.history)
+    state = path.stat()
+    if change == "bytes":
+        with path.open("r+b") as f:
+            original = f.read(1)
+            f.seek(0)
+            f.write(bytes((original[0] ^ 1,)))
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
+    elif change == "inode":
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(path.read_bytes())
+        replacement.chmod(0o600)
+        os.utime(replacement, ns=(state.st_atime_ns, state.st_mtime_ns))
+        os.replace(replacement, path)
+    elif change == "other_input":
+        _ctime_only(path)
+        _ctime_only(bank_archive.history)
+    elif change == "sidecar":
+        Path(str(path) + "-wal").touch()
+    elif change == "hardlink":
+        os.link(path, path.with_suffix(".alias"))
+    else:
+        from tests.test_wechat_candidate_storage_rebind import _widen_access
+
+        _widen_access(path)
+    with pytest.raises(ValueError):
+        authority.current(bank_archive.history, "stage_complete")
+    assert authority.rebindings == []
+
+
+def test_parallel_validation_retries_only_after_proved_canonical_rebind(bank_archive, monkeypatch):
+    fixtures._publish(bank_archive)
+    authority = bank.FrozenMacBankInputs(bank_archive.history)
+    candidate, receipt = _stage_group_update(bank_archive)
+    validate = bank._validate_bank
+    attempts = []
+
+    def drift_once(connection, *args, **kwargs):
+        if kwargs.get("candidate_pin"):
+            attempts.append(kwargs["allow_parallel"])
+            if len(attempts) == 1:
+                _ctime_only(bank_archive.bank_path)
+                raise bank._ParallelBankChanged("Canonical file changed during the synthetic worker read.")
+        return validate(connection, *args, **kwargs)
+
+    monkeypatch.setattr(bank, "_validate_bank", drift_once)
+    final = bank.publish_mac_recovery_bank(
+        bank_archive.root, candidate, receipt, frozen_inputs=authority,
+        before_replace=lambda: _ctime_only(bank_archive.bank_path),
+    )
+    assert attempts == [True, False]
+    assert len(final["canonical_bank_storage_rebindings"]) == 2
+    bank.verify_published_account_refresh(bank_archive.root, fixtures.OWNER, final)
 
 
 def _stage_group_update(fixture):

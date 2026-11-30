@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.61.2-codex.0`
+Documentation version: `v1.68.2-codex.0`
 
 ## Bounded native resource details
 
@@ -33,6 +33,14 @@ stale base-catalog inventory. Native shadow replacements can already contain a
 fully parsed reply, forward or text record; these are not resource-detail gaps.
 Existing valid details are retained, quarantined conflicts are excluded, and
 ambiguous or contradictory new witnesses are reported rather than selected.
+
+For a group text recovered from the iPhone full-text search index with no sender,
+pass its `--message-id`, the verified source conversation's `--donor-session`,
+and the registered `--donor-shard` to `scripts/capture_wechat_resource_details.py`.
+Repeat `--message-id` for additional targets in the group. Supply `--limit` and
+a private workstation `--output` to capture the evidence. The lookup checks
+the original server message ID, group, time, text and native sender mapping.
+The resulting manifest can be staged and reviewed through the same repair command.
 
 Review the stage counters before using the separate `publish` command with
 the report, an external rollback path, and a new result receipt. Publication
@@ -152,7 +160,10 @@ saving, and readback phases. Counters distinguish configured parts, completed pa
 unavailable or skipped parts, checked messages, and possible update candidates. Candidates
 are not additions: added, upgraded, and reparsed describe committed new messages,
 placeholder replacements, and same-source semantic repairs only after atomic publication.
-No percentage or completion-time estimate is inferred from these counts.
+The interface shows a percentage while a source scan has a measurable total.
+Validation, saving, and readback show the current phase and completed source count.
+New conversation refresh receipts include aggregate counts for recognized row
+exclusion reasons. Earlier receipts can still report the total excluded count.
 
 The compatible worker sends changed enum/counter snapshots as newline-delimited progress
 frames before its terminal result. Each frame is limited to 4 KiB and the complete stream to
@@ -169,6 +180,15 @@ publication guard.
 Each explicit refresh reads a stable, authenticated main/WAL snapshot and updates
 only the selected conversation or eligible conversations of the selected account. Source
 databases remain read-only; plaintext and encrypted snapshots remain memory-only.
+The first matching source prepares the verified saved-conversation comparison before
+the row meter starts. A conversation that exceeds one packet's native row limit
+is checked in bounded windows, with the same aggregate packet budget and original
+publication checks. A source's candidates still need complete source proof before
+they reach the recovery bank.
+The Name2Id proof retains a literal null session hint when the source has one.
+The native username, row identity, and complete row digest still have to agree.
+An invalid message sender is reported as a row exclusion. A source without an
+authenticated target peer stays unavailable for that conversation.
 The only large temporary file is the bounded runtime bank candidate, which is either
 atomically published or cleaned up by its owning job. No extraction workstation or
 attachment copy is created for a routine refresh.
@@ -181,6 +201,40 @@ The candidate still receives full publication validation. The same worker can re
 that validation for readback after checking the published file's digest and its inputs.
 The web process may need to validate the new bank separately if it runs under a
 different Python or SQLite version.
+
+For large conversations in an account refresh, a bounded process pool projects
+native rows in batches. The owning process keeps the authenticated snapshot,
+checks and stages packets in the original order, and reuses one pinned archive
+comparison across that conversation's packet windows. The worker budget uses the
+available CPU and memory budgets and reserves capacity for interactive work.
+
+An account refresh records which rows matched the archive. A repeat opens a fresh
+snapshot of each registered source. If the source, comparison rules, and published
+archive still match the signed checkpoint, it can skip those matches and retry
+the recorded candidate and excluded row IDs. It verifies the retained coordinates
+and local account anchors before staging. A changed source or archive, lost
+coordinates, or a replaced message can require another full comparison.
+If only the archived file's change time differs between runs, the reader can
+reuse its checkpoint after matching the signed archive digest against a fresh
+full-file digest. A publication that changes the shared archive's contents
+invalidates earlier checkpoints for either account.
+The per-source progress denominator counts rows scheduled for the current run.
+The separate reuse count includes matches from partially retried conversations.
+
+SQLite's reserved lock page can appear in a large, authenticated snapshot. Only
+content pages participate in the content authentication count. A verified reset
+WAL index can identify a previously observed view for comparison. This leaves
+the source coverage warning in place. The first refresh after upgrading can need
+a full comparison to establish a checkpoint for the new rules.
+
+On Python 3.14 or newer, a cold full read of a large secondary completion
+catalog can also validate independent row ranges in up to eight read-only
+processes. The coordinator checks the global append keys, requires complete
+coverage, and checks the same input identities before serving the overlay.
+Matching concurrent full reads share one validation. Scoped reads, small
+catalogs, and hosts without a usable process pool use the existing serial proof.
+Cancellation or a failed proof prevents the new result from being used. SQLite
+still applies overlay membership and builds the final conversation summaries.
 
 The reader accepts main files up to 2 GiB, WAL up to 64 MiB and SHM up to 16 MiB.
 When the main file and possible WAL growth exceed 1 GiB, admission requires known
@@ -354,6 +408,17 @@ original XML or forwarded structure from it.
 
 ### Read authenticated WeChat for Mac sources
 
+When supplemental archive verification blocks a conversation list, Local resources
+can list the primary archive overview or a selected account's verified native
+partition. If there is no eligible signed navigation preview, a selected account
+can display its available primary conversations while the full summary is still being
+verified. The view reloads when the verified summary is ready. A stale supplemental timeline can also fall back to the selected
+conversation's primary messages and scoped search. These views label primary
+archive counts and apply current viewing names to verified owners. Refresh and
+export require their own source verification. Primary conversation detail offers
+the last primary archive page and shows the disabled refresh action with its
+verification requirement.
+
 Mac SQLCipher database keys are scoped to the native account directory and database. Keep raw
 keys outside the repository and disposable workstations, in a private local directory with
 directory mode `0700` and file mode `0600`. Never put keys in Git, command arguments, ordinary
@@ -361,12 +426,30 @@ logs, runtime message stores, or an implicitly enabled cloud backup. Reauthentic
 before reuse; a previously verified key does not prove that a rebuilt or rekeyed database still
 uses it. Database encryption keys do not supply an iOS WCDB compression dictionary.
 
+Normal refresh still validates the complete current snapshot and
+its independent account and conversation proofs before accepting messages. A
+conversation with an unverified retained timeline requires archive source
+verification before it can accept native messages. Account refresh can still
+process independently verified conversations and reports partial coverage when
+some comparisons fail.
+The global inventory also counts message shards under unambiguous native
+directory names for archived accounts with no verified key records. Those names
+serve only as coverage hints.
+
 Preserve a stable encrypted main/WAL/SHM/journal file group before reading. Validate the whole
 group's identities and full hashes across the copy window. Authenticate every selected database
 page and committed WAL frame; validate WAL salts, checksums, commit boundaries, and stale tails.
 Run full SQLite integrity validation on the decrypted, memory-only committed snapshot. Record
 the exact usable WAL prefix instead of calling an uncertain tail complete. Inventory open
 databases separately from all physical database files; partial key coverage is not a full restore.
+
+When a native message table omits the WCDB compression column, refresh reads
+text and UTF-8 blobs directly and recognizes Zstandard frames from their magic
+bytes. An unavailable frame dictionary remains a recorded decode gap. An
+invalid value in an existing compression column is still rejected. New native
+image and video resource references can retain typed MD5 values from bounded
+packed metadata. The checksum records the source field without opening the
+attachment or validating its payload.
 
 `wechat_macos_recovery.py` publishes small sealed recovery metadata, and
 `wechat_macos_recovery_bank.py` stages an indexed additive SQLite bank beside the original
@@ -418,6 +501,10 @@ replay cannot downgrade the current row, and another source's identical richer r
 verified no-op. Ordinary non-repair stages remain schema 3, and older schemas and writer 1.3
 banks remain readable. Repairs use the existing full-input comparison and atomic publication
 guards; `reparsed` counts published repairs separately from placeholder upgrades and additions.
+If an unchanged native row has a conflicting interpretation, staging retains the incumbent
+message and occurrence, records a conflict, and continues with other rows. A proposed revision
+whose historical occurrence proof fails is rolled back before recording the conflict. Changes
+to the preserved source digest or native coordinates still fail staging.
 
 For storage audits, distinguish logical size, allocated blocks, APFS shared extents, current
 runtime stores, derived caches, and old hidden staging databases. A larger text metadata index is
@@ -473,6 +560,50 @@ while still rejecting conflicting identities. Recheck every retained resolution 
 later binding append; checking only the newest snapshot misses regressions in earlier names.
 
 ### Prepare and apply a subsequent device-backup increment
+
+For an active archive with individually pinned Mac, resource, and message-completion databases,
+publish new Finder iPad observations through the independent `ipad_supplement.sqlite3` layer.
+Run `scripts/stage_wechat_ipad_observations.py` against the finished backup and canonical history.
+In a new workstation, retain the source hashes, native row coordinates, account proofs, and
+per-shard coverage. Use `scripts/wechat_ipad_brand_witness.py` for same-backup publisher digests.
+Equal chat database hashes can still accompany a previously unused publisher witness.
+
+For a published iPad supplement, `scripts/repair_wechat_ipad_cards.py stage` reads the
+finished Finder backup and the selected accounts' registered Mac sources. Supply
+`--local-store`, `--backup`, a new workstation directory through `--output`, and one
+`--account` per authorized native owner. Optional `--message-id` arguments limit the
+comparison to specific visible messages. The comparison retains indexed iPad text,
+native quote roles, source card labels, thumbnail coordinates and verified senders
+as individually attributed fields. The stored locator continues to identify the
+original iPad row. The staging report distinguishes source coverage from repairs.
+When device clocks differ, the workstation records their separate native observations.
+A reply can use a clock difference of up to three seconds only when its unique
+server ID, native sender, direction, indexed reply, and two other events in the same
+conversation and source corroborate the match. Private chats also require the same
+account and peer on both devices and an outgoing reply by that account. The archive
+retains both device clocks and both observed strings when Unicode normalization was
+used to compare the replies.
+Run `publish` with the same local store and output directory. It checks the original
+IDs, clocks, searchable text, quote roles, resource labels, and source evidence before
+using atomic catalog publication. Repeating a comparison with fewer readable inputs
+preserves the previously verified fields.
+The previous generation and the signed navigation preview remain available during
+the transition. Repeat the comparison after additional sources become available.
+
+Build the comparison index with `scripts/index_wechat_ipad_baseline.py`, selecting each source
+owner. Capture the signed summary and pre-publication rich-message samples with
+`scripts/verify_wechat_ipad_readback.py before`. Run `scripts/apply_wechat_ipad_supplement.py stage`
+to compare observations against the existing archive. It retains unresolved identities and
+ambiguous events in the workstation. Repairing an existing row requires an exact
+original row digest and verified new fields. Stage additional input sets against the same
+archive with `--previous-stage` and a fresh operation directory. Review the counts of readable
+messages, resource metadata, and repairs separately.
+
+The `publish` subcommand checks the candidate digest, original files, reader version, and
+previous generation before replacing the single supplemental file under the maintenance lock.
+After loading the current reader, run `scripts/verify_wechat_ipad_readback.py after` to compare
+each previously signed conversation and verify resolved messages through their normal URLs.
+Keep local evidence resident until cloud preservation has been independently verified.
 
 Use `scripts/inspect_wechat_backup_increment.py` with explicit `--backup`,
 `--previous-workstation`, and a new `--workstation`. It preserves resident source files

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Inventory retained native app witnesses or capture a bounded repair batch.
+"""Capture native repair evidence for retained app cards or explicitly selected FTS group texts.
 
-Code version: v1.1.1-codex.0
+Code version: v1.2.1-codex.0
 """
 
 import argparse
@@ -27,9 +27,12 @@ from app.core.owner_only_files import owner_only_directory_problem
 from app.core.wechat_archive import WechatArchiveRepository, _file_identity
 from app.core.wechat_completion_json_codec import load_json_cell
 from app.core.wechat_conversation_events import _inputs
-from app.core.wechat_resource_detail_repair import MAX_EVENTS, MAX_PACKETS, _readonly, _write_private_bytes
+from app.core.wechat_resource_detail_repair import (
+    MAX_EVENTS, MAX_PACKETS, _candidate_rows, _readonly, _write_private_bytes,
+)
 from app.core.wechat_resource_details import (
-    COLUMNS, MAX_ENTRIES, load_registry, row_sha256,
+    COLUMNS, MAX_ENTRIES, _conversation_scope, _FTS_MESSAGE_TABLE, load_registry,
+    project_resource_details, row_sha256,
 )
 from app.core.wechat_resource_sender_evidence import match_secondary_native_event
 from scripts.repair_wechat_resource_details import MAX_PACKET_FILE_BYTES, WORKSTATIONS
@@ -280,13 +283,154 @@ def _native_message(context, scope, witness, reference, counts):
     return message
 
 
+@dataclass
+class ArchiveTextTarget:
+    row: dict
+    conversation: dict
+    server_id: str
+
+
+def _fts_server_id(row):
+    """Require a traceable primary FTS row before looking for its native event."""
+    if row["sender_id"]:
+        return None
+    try:
+        proof = json.loads(row["provenance"])
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(proof, dict) or proof.get("message_type") != 1
+        or proof.get("text_extraction_kind") != "plain_text"
+    ):
+        return None
+    locator = proof.get("locator")
+    if not isinstance(locator, dict) or locator.get("text_origin") != "corroborated_recovery_index":
+        return None
+    sources = locator.get("corroboration")
+    if not isinstance(sources, list) or not any(
+        isinstance(source, dict) and source.get("database") == "fts/fts_message.db"
+        and isinstance(source.get("table"), str) and _FTS_MESSAGE_TABLE.fullmatch(source["table"])
+        and type(source.get("row_id")) is int and source["row_id"] > 0
+        for source in sources
+    ):
+        return None
+    server = proof.get("server_id")
+    return server if projection.is_native_server_id(server) else None
+
+
+def _archive_text_targets(repository, history, identifiers, donor_scope, *, accounts, session, counts):
+    """Read only the requested original IDs and their accepted upstream replacements."""
+    by_session = defaultdict(set)
+    for identifier, conversation_id in history.execute(
+        "SELECT id,conversation_id FROM main.messages WHERE id IN (SELECT value FROM json_each(?))",
+        (json.dumps(identifiers),),
+    ):
+        if not session or session == conversation_id:
+            by_session[conversation_id].add(identifier)
+    targets, ineligible = [], 0
+    for conversation_id, requested in sorted(by_session.items()):
+        with closing(_readonly(repository.path)) as upstream:
+            conversations, messages, status = repository._timeline_tables(
+                upstream, _file_identity(repository.path), conversation_id=conversation_id,
+                strict=True, include_resource_details=False, include_ipad=False,
+            )
+            if status not in {"ready", "absent"}:
+                raise ValueError("The archived text target needs a verified upstream timeline.")
+            conversation = upstream.execute(
+                f"SELECT * FROM {conversations} WHERE id=?", (conversation_id,),
+            ).fetchone()
+            if conversation is None:
+                continue
+            try:
+                scope = _conversation_scope(dict(conversation))
+            except ValueError:
+                ineligible += len(requested)
+                continue
+            owner = scope["account_key"].removeprefix("account:")
+            if (
+                scope["kind"] != "group" or scope["peer_id"] != donor_scope.peer_id
+                or (accounts and owner not in accounts)
+            ):
+                ineligible += len(requested)
+                continue
+            for result in _candidate_rows(upstream, messages, conversation_id, requested):
+                row = dict(result)
+                server = _fts_server_id(row)
+                if server is None:
+                    ineligible += 1
+                    continue
+                targets.append(ArchiveTextTarget(row, scope, server))
+    counts["ineligible_text_target"] += ineligible
+    counts["unavailable_text_target"] += len(identifiers) - len(targets) - ineligible
+    return targets
+
+
+def _native_text_coordinates(connection, table, server_ids):
+    """Locate exact IDs once in the selected room, retaining at most two hits per ID."""
+    if not server_ids:
+        return {}, None
+    query = f'SELECT local_id FROM "{table}" WHERE server_id=? LIMIT 2'
+    try:
+        plan = connection.execute("EXPLAIN QUERY PLAN " + query, (int(next(iter(server_ids))),))
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+            raise
+        return {}, "unsupported_native_table"
+    if any(item[3].startswith("SEARCH ") and item[3].endswith(" (server_id=?)") for item in plan):
+        return {
+            server: [row[0] for row in connection.execute(query, (int(server),))]
+            for server in server_ids
+        }, None
+    matches = {server: [] for server in server_ids}
+    limit = projection.MAX_ARCHIVE_ANCHOR_ROWS
+    # Read coordinates only. A truncated room cannot establish uniqueness, even for early hits.
+    for index, (server, local_id) in enumerate(connection.execute(
+        f'SELECT server_id,local_id FROM "{table}" LIMIT ?', (limit + 1,),
+    )):
+        if index == limit:
+            return {}, "native_text_lookup_row_budget"
+        hits = matches.get(str(server))
+        if hits is not None and len(hits) < 2:
+            hits.append(local_id)
+    return matches, None
+
+
+def _native_text_message(context, scope, target, local_ids, counts):
+    if len(local_ids) != 1:
+        counts["ambiguous_native_event" if local_ids else "native_event_absent"] += 1
+        return None
+    local_id = local_ids[0]
+    if type(local_id) is not int or local_id <= 0:
+        counts["native_coordinate_conflict"] += 1
+        return None
+    try:
+        native_rows = projection._native_rows(
+            context.database.connection, projection._table(scope.peer_id), local_id=local_id,
+        )
+    except native.RefreshError:
+        counts["unsupported_native_table"] += 1
+        return None
+    row = native_rows.fetchone()
+    if (
+        row is None or native_rows.fetchone() is not None or str(row["server_id"]) != target.server_id
+        or row["local_type"] != 1
+    ):
+        counts["native_coordinate_conflict"] += 1
+        return None
+    message, reason = projection._project_native_row(row, context.names, scope)
+    if reason:
+        counts[reason] += 1
+        return None
+    return message
+
+
 def _capture_shard(local_store, history, database, account, targets, packet_slots, counts):
     context = projection.prepare_source_context(account, database)
     scopes = defaultdict(list)
     anchors = {}
     for candidate, header, witness in targets:
         scopes[header["session_id"]].append((candidate, header, witness))
-        for anchor in header["account_binding"]["anchors"]:
+        for anchor in header.get("account_binding", {}).get("anchors", ()):
             key = (anchor["table"], anchor["local_id"], anchor["archive_message_id"])
             anchors.setdefault(key, anchor)
     learned = sorted(anchors.values(), key=lambda anchor: anchor["direction"] != "sent")
@@ -319,22 +463,6 @@ def _capture_shard(local_store, history, database, account, targets, packet_slot
                 database.account_directory, context.names, context.peer_rows,
                 context.tables, lambda: None, learned_witnesses=learned,
             )
-        messages, entries = {}, []
-        for candidate, header, witness in claims:
-            if header["peer_id"] != scope.peer_id or header["source"]["table"] != table:
-                counts["donor_scope_conflict"] += 1
-                continue
-            message = _native_message(context, scope, witness, candidate.reference, counts)
-            if message is None:
-                continue
-            messages.setdefault(message["local_id"], message)
-            entries.append({
-                "message_id": candidate.row["id"],
-                "original_row_sha256": row_sha256(candidate.row),
-                "target_conversation_id": candidate.row["conversation_id"],
-            })
-        if not messages:
-            continue
         packet = {
             "schema_version": 2,
             "receipt_id": "refresh-" + source["snapshot_id"],
@@ -346,8 +474,44 @@ def _capture_shard(local_store, history, database, account, targets, packet_slot
             "source": source,
             "anchors": [],
             "account_binding": binding,
-            "messages": [messages[key] for key in sorted(messages)],
         }
+        messages, entries = {}, []
+        coordinates, lookup_error = _native_text_coordinates(database.connection, table, {
+            candidate.server_id for candidate, _, _ in claims if isinstance(candidate, ArchiveTextTarget)
+        })
+        for candidate, header, witness in claims:
+            if header["peer_id"] != scope.peer_id or header["source"]["table"] != table:
+                counts["donor_scope_conflict"] += 1
+                continue
+            if isinstance(candidate, ArchiveTextTarget):
+                if lookup_error:
+                    counts[lookup_error] += 1
+                    continue
+                message = _native_text_message(context, scope, candidate, coordinates[candidate.server_id], counts)
+                if message is not None:
+                    try:
+                        edited = project_resource_details(
+                            candidate.row, candidate.conversation, {**packet, **message}, connection=history,
+                        )
+                    except ValueError:
+                        counts["native_text_evidence_conflict"] += 1
+                        continue
+                    if edited == candidate.row:
+                        counts["already_repaired"] += 1
+                        continue
+            else:
+                message = _native_message(context, scope, witness, candidate.reference, counts)
+            if message is None:
+                continue
+            messages.setdefault(message["local_id"], message)
+            entries.append({
+                "message_id": candidate.row["id"],
+                "original_row_sha256": row_sha256(candidate.row),
+                "target_conversation_id": candidate.row["conversation_id"],
+            })
+        if not messages:
+            continue
+        packet["messages"] = [messages[key] for key in sorted(messages)]
         bank._validate_packet(packet, (account,))
         bank._binding(history, packet)
         bank._validate_account_binding(history, packet)
@@ -376,6 +540,9 @@ def _capture(local_store, history, by_shard, counts):
             except (OSError, ValueError):
                 references[account] = {}
         reference = references[account].get((directory, path))
+        if directory is None:
+            matching = [ref for ref in references[account].values() if ref.relative_path == path]
+            reference = matching[0] if len(matching) == 1 else None
         if reference is None:
             counts["configured_source_unavailable"] += len(targets)
             continue
@@ -469,6 +636,8 @@ def main(argv=None):
     parser.add_argument("--target-session", help="Restrict to this exact target archive conversation.")
     parser.add_argument("--after-message-id", default="", help="Resume after the last attempted target ID.")
     parser.add_argument("--message-id", action="append", help="Select an exact target ID. Repeat to select several.")
+    parser.add_argument("--donor-session", help="Verified Mac group conversation for explicit FTS text targets.")
+    parser.add_argument("--donor-shard", help="One registered db_storage/message/message_N.db source for those targets.")
     parser.add_argument("--limit", type=int, help="Maximum eligible rows to attempt in this capture.")
     parser.add_argument("--output", type=Path, help="New private workstation JSON for captured packets.")
     args = parser.parse_args(argv)
@@ -489,15 +658,55 @@ def main(argv=None):
         and not 1 <= args.limit <= min(MAX_ENTRIES, MAX_EVENTS, bank.MAX_PACKET_MESSAGES)
     ):
         parser.error("Capture requires both a bounded --limit and an explicit --output.")
+    explicit_text = args.donor_session is not None or args.donor_shard is not None
+    if explicit_text and (
+        not identifiers or not args.donor_session or not _SESSION.fullmatch(args.donor_session)
+        or not args.donor_shard or not native._DATABASE.fullmatch(args.donor_shard)
+        or (args.limit is not None and len(identifiers) > args.limit)
+    ):
+        parser.error("FTS text capture needs explicit message IDs, one donor session and one registered shard.")
     repository = WechatArchiveRepository(args.local_store)
     pins = _inputs(repository)
     retained, _ = load_registry(repository.path)
     retained_ids = {entry["message_id"] for entry in retained}
-    if args.limit is not None and args.limit + len(retained_ids) > MAX_ENTRIES:
+    if not explicit_text and args.limit is not None and args.limit + len(retained_ids) > MAX_ENTRIES:
         parser.error("The requested capture exceeds the remaining resource detail registry budget.")
     counts = Counter()
     path, directory = _private_directory(args.output) if args.output is not None else (None, None)
     try:
+        if explicit_text:
+            counts["requested_ids"] = len(identifiers)
+            scope = projection.resolve_scope(args.local_store, args.donor_session)
+            if scope.kind != "group":
+                raise ValueError("The selected native text donor must be a verified group conversation.")
+            with closing(_readonly(repository.path)) as history:
+                targets = _archive_text_targets(
+                    repository, history, [value for value in identifiers if value not in retained_ids],
+                    scope, accounts=accounts, session=args.target_session, counts=counts,
+                )
+                counts["already_repaired"] += len(set(identifiers) & retained_ids)
+                counts["selected"] = len(targets)
+                counts["requested_not_eligible"] = len(identifiers) - len(targets)
+                report = {"mode": "read_only_capture" if path else "retained_metadata"}
+                packets, manifest = [], []
+                if path is not None and targets:
+                    shard = scope.account_id, None, args.donor_shard
+                    header = {
+                        "session_id": scope.session_id, "peer_id": scope.peer_id,
+                        "source": {"table": projection._table(scope.peer_id)},
+                    }
+                    groups = {shard: [(target, header, None) for target in targets]}
+                    packets, manifest = _capture(args.local_store, history, groups, counts)
+                if _inputs(repository) != pins:
+                    raise ValueError("Archive inputs changed during inventory or capture.")
+                if path is not None:
+                    counts["captured"] = len(manifest)
+                    counts["uncovered"] = len(targets) - len(manifest)
+                report["counts"] = dict(counts)
+                if path is not None:
+                    _write(path, directory, {"packets": packets, "manifest": manifest, **report})
+            print(json.dumps(report, sort_keys=True))
+            return 0
         completion_path = repository.path.with_name(completions.FILENAME)
         if not completion_path.exists() and not completion_path.is_symlink():
             if args.output is not None:

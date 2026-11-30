@@ -1,6 +1,6 @@
 """Index native resource references without copying or decoding media payloads.
 
-Code version: v1.2.1-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -15,16 +15,21 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from urllib.parse import urlsplit, urlunsplit
 from xml.etree import ElementTree
 
 from .owner_only_files import ensure_owner_only
 from .wechat_archive import _identifier, _time_fields, wechat_archive_path
+from .wechat_identity import _selected_blobs
+from .wechat_text import _leaf
 from .wechat_wcdb import WCDBBackendUnavailableError, WCDBDecodeError, decode_wcdb_text
 
 
 _CHAT = re.compile(r"Chat_([0-9a-f]{32})")
 _DATABASE = re.compile(r"(?:message_[0-9]+|MM)\.sqlite")
 _MD5 = re.compile(r"[0-9a-fA-F]{32}")
+MAX_PACKED_MEDIA_BYTES = 4_096
+_PACKED_MEDIA_FIELDS = {3: (3, 4), 43: (4, 8)}
 _KINDS = {
     3: "image",
     34: "audio",
@@ -58,6 +63,7 @@ CHANNELS_LABEL_PATHS = {
 }
 _APP_LABEL_FIELDS = (
     "safe_title",
+    "public_video_share",
     "publisher_name",
     "publisher_name_source",
     "app_name",
@@ -153,6 +159,24 @@ def _positive_id(value):
 
 def _checksum(value):
     return value.lower() if isinstance(value, str) and _MD5.fullmatch(value) else ""
+
+
+def packed_media_md5(message_type: int, blob: bytes | None) -> str:
+    """Read the typed image or video checksum from a modern native message row."""
+    fields = _PACKED_MEDIA_FIELDS.get(message_type)
+    if (
+        fields is None
+        or not isinstance(blob, bytes)
+        or len(blob) > MAX_PACKED_MEDIA_BYTES
+    ):
+        return ""
+    outer, inner = fields
+    try:
+        media = _selected_blobs(blob, {outer}).get(outer, b"")
+        md5 = _selected_blobs(media, {inner}).get(inner, b"").decode("ascii")
+    except ValueError:
+        return ""
+    return _checksum(md5)
 
 
 def _size(value):
@@ -382,13 +406,48 @@ def _app_label_values(document, app, subtype):
     return labels
 
 
+def _public_video_url(value):
+    if (
+        not isinstance(value, str) or not value or len(value) > 4096
+        or any(ord(c) < 33 or ord(c) == 127 or c == "\\" for c in value)
+    ):
+        return ""
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        if parts.scheme not in {"https", "http"} or not host or parts.username is not None:
+            return ""
+        if parts.port is not None or parts.netloc.lower() != host:
+            return ""
+        if not (
+            host == "b23.tv" and re.fullmatch(r"/[a-zA-Z0-9]{4,32}/?", parts.path)
+            or host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
+            and re.fullmatch(r"/video/(?:BV[a-zA-Z0-9]{10}|av[0-9]{1,20})/?", parts.path)
+        ):
+            return ""
+    except ValueError:
+        return ""
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def public_video_share(document, app):
+    """Return inert labels and the private canonical destination from one native app envelope."""
+    if _leaf(app, "type") != "4":
+        return {}, ""
+    url = _public_video_url(_leaf(app, "url"))
+    if not url:
+        return {}, ""
+    labels = _app_label_values(document, app, "4")
+    return {**labels, "public_video_share": "bilibili"}, url
+
+
 def _app_labels(payload, group, received):
     """Return inert card labels without URLs, keys, or media metadata."""
     app = _app_metadata(payload, group, received)
     return {key: app[key] for key in _APP_LABEL_FIELDS if key in app}
 
 
-def _app_metadata(payload, group, received):
+def _app_metadata(payload, group, received, *, index_rows=()):
     result = {}
     if isinstance(payload, bytes):
         try:
@@ -431,7 +490,16 @@ def _app_metadata(payload, group, received):
         result["app_subtype"] = subtype
         if subtype in {"5", str(CHANNELS_APP_SUBTYPE)}:
             result["availability"] = "metadata_only"
-        if result["kind"] == "app":
+        if subtype == "4" and _index_reference(index_rows, "video") == ({}, False):
+            labels, _destination = public_video_share(document, app)
+            # A separately attested local video remains eligible for its existing file action.
+            attachment = any(
+                (item.text or "").strip() not in {"", "0"}
+                for field in ("attachid", "totallen", "md5") for item in app.findall("appattach/" + field)
+            )
+            if labels.get("safe_title") and not attachment:
+                result.update(kind="app", availability="metadata_only", app_metadata_version="1", **labels)
+        elif result["kind"] == "app":
             labels = _app_label_values(document, app, subtype)
             if labels:
                 result.update(labels, app_metadata_version="1")
@@ -675,9 +743,12 @@ def build_resource_index(local_store_root, preservation_snapshot, *, account_ids
                                     "peer_id": peer,
                                     "unix_timestamp": unix_time,
                                 }
+                                index_rows = indexed.get(
+                                    (local_id, unix_time, message_type), ()
+                                )
                                 app = (
                                     _app_metadata(
-                                        payload, conversation_kind == "group", received
+                                        payload, conversation_kind == "group", received, index_rows=index_rows
                                     )
                                     if message_type == 49 and payload is not None
                                     else {}
@@ -728,9 +799,6 @@ def build_resource_index(local_store_root, preservation_snapshot, *, account_ids
                                         )
                                         if received and not sender:
                                             sender = _string(file["fromUserName"])
-                                index_rows = indexed.get(
-                                    (local_id, unix_time, message_type), ()
-                                )
                                 ambiguous_checksum = False
                                 if not reference["checksum_md5"]:
                                     indexed_reference, ambiguous_checksum = (

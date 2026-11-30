@@ -1,6 +1,6 @@
 """Journal closed, monotone parser repairs of the same authenticated native row.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -399,7 +399,7 @@ def apply(connection, canonical_id, projected, source_key, *, metadata_only=Fals
     ):
         return None
     if not _has_table(connection):
-        connection.executescript(SCHEMA)
+        connection.execute(SCHEMA)
     previous = connection.execute(
         "SELECT sequence,digest FROM projection_revisions WHERE message_id=? ORDER BY sequence DESC LIMIT 1",
         (canonical_id,),

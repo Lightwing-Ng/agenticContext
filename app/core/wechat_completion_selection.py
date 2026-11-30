@@ -1,6 +1,6 @@
 """Bound private compaction probes to candidate IDs and scalar notice membership.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 The validated upstream view remains authoritative. Candidate rows and duplicate
 upstream observations retain their existing SQLite comparison semantics.
 """
@@ -15,6 +15,7 @@ _BATCH = "temp.completion_selection_batch"
 _ROWS = "temp.completion_selection_rows"
 _MEMBERS = "temp.completion_selection_members"
 _NOTICE_KEYS = "temp.completion_selection_notice_keys"
+_SECONDARY_ENTRIES = "secondary_completions.entries"
 _ENTRY_COLUMNS = (
     "id", "conversation_id", "operation", "strategy", "original_sha256",
     "projected_sha256", "source_key", "witness_key",
@@ -127,7 +128,7 @@ class BoundedActiveSelection:
     def entries(self, entry_table, *, conversation_id=None):
         """Yield the existing ordered audit fields and exact active decision."""
         if entry_table not in {
-            "main.entries", "completion_source.entries", "secondary_completions.entries"
+            "main.entries", "completion_source.entries", _SECONDARY_ENTRIES
         }:
             raise ValueError("Unsafe completion selection entries.")
         yield from merge(
@@ -137,6 +138,32 @@ class BoundedActiveSelection:
         )
 
     def _entries_by_operation(self, entry_table, operation, conversation_id):
+        fields = ",".join("e." + name for name in _ENTRY_COLUMNS)
+        predicate = self.common._active_predicate(_ROWS, membership_table=_MEMBERS)
+        query = (
+            "SELECT " + fields + ",CASE WHEN " + predicate
+            + " THEN 1 ELSE 0 END AS is_active FROM " + entry_table
+            + " e WHERE e.id IN (SELECT id FROM " + _BATCH + ") ORDER BY e.id"
+        )
+        for _ in self._prepared_batches(entry_table, operation, conversation_id):
+            cursor = self.connection.execute(query)
+            # Both operation iterators share the same bounded SQL workspace.
+            # Materialize only this batch before the other iterator reuses it.
+            for row in cursor.fetchall():
+                yield dict(zip((*_ENTRY_COLUMNS, "is_active"), row, strict=True))
+
+    def insert_browser_active_ids(self, *, conversation_id=None):
+        """Populate the browser's temporary ID set with the same bounded exact predicate."""
+        query = (
+            "INSERT INTO temp.secondary_completion_active SELECT e.id FROM "
+            + _SECONDARY_ENTRIES + " e WHERE e.id IN (SELECT id FROM " + _BATCH + ") AND "
+            + self.common._active_predicate(_ROWS, membership_table=_MEMBERS)
+        )
+        for operation in ("replace", "append"):
+            for _ in self._prepared_batches(_SECONDARY_ENTRIES, operation, conversation_id):
+                self.connection.execute(query)
+
+    def _prepared_batches(self, entry_table, operation, conversation_id):
         previous = None
         while True:
             query = "SELECT id FROM " + entry_table
@@ -147,8 +174,7 @@ class BoundedActiveSelection:
             if previous is not None:
                 conditions.append("id>?")
                 parameters.append(previous)
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
+            query += " WHERE " + " AND ".join(conditions)
             rows = self.connection.execute(
                 query + " ORDER BY id LIMIT ?", (*parameters, ENTRY_BATCH_SIZE)
             ).fetchall()
@@ -156,19 +182,8 @@ class BoundedActiveSelection:
                 return
             identifiers = [row[0] for row in rows]
             self._scope(identifiers, entry_table)
-            fields = ",".join("e." + name for name in _ENTRY_COLUMNS)
-            cursor = self.connection.execute(
-                "SELECT " + fields + ",CASE WHEN "
-                + self.common._active_predicate(_ROWS, membership_table=_MEMBERS)
-                + " THEN 1 ELSE 0 END AS is_active FROM " + entry_table
-                + " e WHERE e.id IN (SELECT id FROM " + _BATCH + ") ORDER BY e.id"
-            )
-            # Both operation iterators share the same bounded SQL workspace.
-            # Materialize only this batch's small audit fields before merging;
-            # the other iterator can then safely prepare its next batch.
-            for row in cursor.fetchall():
-                yield dict(zip((*_ENTRY_COLUMNS, "is_active"), row, strict=True))
             previous = identifiers[-1]
+            yield
 
     def original_is_active(self, original):
         """Check a replayed prior row without rebuilding a global upstream index."""

@@ -1,6 +1,6 @@
 """Keep disk capacity refusals visible across the local refresh worker.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 import json
@@ -21,16 +21,13 @@ refresh_archive = fixtures.refresh_archive
 
 
 def test_low_disk_space_reaches_refresh_status_without_staging(refresh_archive, monkeypatch):
-    root, history, session, _records = refresh_archive
+    root, history, session, records = refresh_archive
     service = refresh.WechatMacRefreshService(
         root, key_registry=fixtures.Registry(), platform="darwin"
     )
     monkeypatch.setattr(refresh.shutil, "disk_usage", lambda _path: SimpleNamespace(free=0))
-    monkeypatch.setattr(
-        refresh, "read_database", lambda *_args, **_kwargs: SimpleNamespace(
-            partial=False, close=lambda: None,
-        ),
-    )
+    scope = refresh.resolve_scope(root, session)
+    monkeypatch.setattr(refresh, "read_database", lambda *_args, **_kwargs: fixtures._database(scope, records))
     monkeypatch.setattr(
         refresh, "prepare_packet", lambda *_args, **_kwargs: (
             {"session_id": session, "messages": [{}]}, {"total": 1, "excluded": 0},

@@ -1,6 +1,6 @@
 """Validate retained schema-4 Mac revisions without writing or reparsing sources.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 
 Only the four retained monotone revision policies are accepted. New parser
 policies and revision publication remain owned by the canonical bank writer.
@@ -72,6 +72,7 @@ _REASONS = {
 }
 _CARD_LABEL_FIELDS = (
     "safe_title",
+    "public_video_share",
     "app_name",
     "app_name_source",
     "publisher_name",
@@ -196,6 +197,7 @@ def _resource_upgrade(old_row, new_row):
         or old.get("kind") != "app"
         or new.get("kind") != "app"
         or new.get("app_metadata_version") != "1"
+        or ("public_video_share" in new and not _bank()._valid_resource_labels(new, 49))
         or (
             CHANNELS_LABEL_PATHS.keys() & new.keys()
             and new.get("app_subtype") != str(CHANNELS_APP_SUBTYPE)

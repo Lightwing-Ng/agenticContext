@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.8.0-codex.0
+Code version: v1.13.1-codex.0
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from copy import deepcopy
 from datetime import datetime
@@ -30,15 +30,24 @@ from .wechat_mac_refresh_source import (
     RefreshNotice,
     SourceAccountBindingUnavailable,
 )
-from .wechat_resource_index import _APP_LABEL_FIELDS, _KINDS, _LABELS, _app_metadata
+from .wechat_resource_index import (
+    MAX_PACKED_MEDIA_BYTES,
+    _APP_LABEL_FIELDS,
+    _KINDS,
+    _LABELS,
+    _app_metadata,
+    packed_media_md5,
+)
 from .wechat_text import extract_wechat_text, is_native_pat_projection
 from .wechat_wcdb import (
     MAX_TEXT_BYTES,
+    ZSTD_FRAME_MAGIC,
     MissingDictionaryError,
     WCDBBackendUnavailableError,
     WCDBDecodeError,
     decode_wcdb_text,
     get_wcdb_frame_size,
+    infer_wcdb_compression_marker,
 )
 
 
@@ -52,13 +61,24 @@ _SOURCE_BINDING_FIELDS = (
     "database_relative_path",
 )
 MAX_ARCHIVE_ANCHOR_ROWS = 1_000_000
+_ARCHIVE_CANCEL_ROWS = 32
 MAX_NATIVE_TABLES = 10_000
 MAX_LEARNED_WITNESSES = 32
+LEGACY_WITNESS_FIELDS = frozenset(("peer_id", "direction", "table", "local_id", "archive_message_id"))
+WITNESS_FIELDS = LEGACY_WITNESS_FIELDS | {"server_id"}
+MAX_SPARSE_RETRY_IDS = 65_536
+_SPARSE_QUERY_ROWS = 512
 _MAX_STORED_WITNESS_PROOF_BYTES = 1024**2
 _PROJECTION_BATCH_ROWS = 512
+MIN_PARALLEL_PROJECTION_ROWS = 8 * _PROJECTION_BATCH_ROWS
+_SCAN_PROGRESS_ROWS = 1024
 _PROJECTION_BATCH_BYTES = 16 * 1024**2
 _PROJECTION_IN_FLIGHT = 4
 _MAX_NATIVE_PROJECTION_WORKERS = 16
+
+
+class SparseComparisonUnavailable(RefreshError):
+    """The saved coordinates cannot start a verified selective comparison."""
 
 
 class _PacketBudgetExceeded(RefreshError):
@@ -70,6 +90,7 @@ class _NativeWindow:
     after_local_id: int | None = None
     last_local_id: int | None = None
     byte_limited: bool = False
+    selected_ids: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -86,14 +107,20 @@ class ConversationComparison:
     def __init__(self, history_path, scope, baseline):
         self._history_path = history_path.absolute()
         self._scope = scope
-        self._baseline = deepcopy(baseline)
+        self._frozen = baseline if isinstance(baseline, bank.FrozenMacBankInputs) else None
+        self._baseline = None if self._frozen else deepcopy(baseline)
         self._overlay_inputs = None
         self._indexes = None
 
     def require_current(self, history_path, scope):
         if history_path.absolute() != self._history_path or scope != self._scope:
             raise RefreshError("The archive comparison belongs to another conversation.")
-        if bank._inputs(history_path) != self._baseline:
+        if self._frozen:
+            try:
+                self._frozen.current(history_path, "conversation_comparison")
+            except ValueError as error:
+                raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED) from error
+        elif bank._inputs(history_path) != self._baseline:
             raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
         overlay_inputs = _comparison_overlay_inputs(history_path)
         if self._overlay_inputs is None:
@@ -144,6 +171,9 @@ class SourceProjectionContext:
             return
         key = (anchor["peer_id"], anchor["direction"])
         if key in self.learned_witnesses:
+            previous = self.learned_witnesses[key]
+            if "peer_proof" in anchor and "peer_proof" not in previous:
+                self.learned_witnesses[key] = deepcopy(anchor)
             return
         if len(self.learned_witnesses) >= MAX_LEARNED_WITNESSES:
             if anchor["direction"] != "sent" or any(
@@ -249,7 +279,7 @@ def _owner_row(names, owner):
             "The authenticated native owner needs one unambiguous name row."
         )
     try:
-        return bank._name_proof(_name_proof(matches[0]), owner)
+        return bank._checked_name_row(matches[0], expected_user=owner)
     except ValueError:
         raise RefreshError(
             "The authenticated native owner mapping is invalid."
@@ -294,6 +324,7 @@ def _comparison_overlay_inputs(history_path):
 
 
 def _archive_comparison_indexes(local_store_root, history_path, history, scope, check_cancel):
+    check_cancel()
     history.execute("PRAGMA temp_store=MEMORY")
     repository = WechatArchiveRepository(local_store_root)
     _conversations, message_table, status = repository._timeline_tables(
@@ -301,9 +332,11 @@ def _archive_comparison_indexes(local_store_root, history_path, history, scope, 
         _file_identity(history_path),
         conversation_id=scope.session_id,
         strict=True,
+        include_ipad=False,
     )
     if status not in {"ready", "absent"}:
         raise RefreshError("The existing conversation timeline is temporarily unavailable.")
+    check_cancel()
     known = {}
     for index, existing in enumerate(history.execute(
         f"SELECT * FROM {message_table} WHERE conversation_id=?",
@@ -311,23 +344,27 @@ def _archive_comparison_indexes(local_store_root, history_path, history, scope, 
     )):
         if index >= MAX_ARCHIVE_ANCHOR_ROWS:
             raise RefreshError("The existing conversation exceeds its bounded row budget.")
-        check_cancel()
         proof = json.loads(existing["provenance"])
         known.setdefault(str(proof.get("server_id")), set()).add(
             _comparison_signature(existing)
         )
+        if (index + 1) % _ARCHIVE_CANCEL_ROWS == 0:
+            check_cancel()
+    check_cancel()
     archive = {}
     for index, row in enumerate(history.execute(
         "SELECT id,sender_id,direction,text,timestamp_value,provenance"
         " FROM main.messages WHERE conversation_id=?",
         (scope.session_id,),
     )):
-        check_cancel()
         if index >= MAX_ARCHIVE_ANCHOR_ROWS:
             raise RefreshError("The original conversation exceeds its bounded anchor budget.")
         proof = json.loads(row["provenance"])
         if proof.get("message_type") == 1:
             archive.setdefault(str(proof.get("server_id")), []).append(row)
+        if (index + 1) % _ARCHIVE_CANCEL_ROWS == 0:
+            check_cancel()
+    check_cancel()
     return known, archive
 
 
@@ -354,10 +391,11 @@ def _native_rows(connection, table, *, local_id=None, window=None):
     )
     if (
         not required.issubset(columns)
-        or marker is None
-        or _IDENTIFIER.fullmatch(marker) is None
+        or marker is not None and _IDENTIFIER.fullmatch(marker) is None
     ):
         raise RefreshError("A native message table has an unsupported schema.")
+    # Keep an invalid NULL value distinct from a column absent from the schema.
+    marker_sql = f'COALESCE("{marker}", -1)' if marker is not None else "NULL"
     condition = " WHERE local_id=?" if local_id is not None else ""
     parameters = [local_id] if local_id is not None else []
     if window is not None and window.after_local_id is not None:
@@ -366,30 +404,60 @@ def _native_rows(connection, table, *, local_id=None, window=None):
     limit = " LIMIT ?" if window is not None else ""
     if window is not None:
         parameters.append(bank.MAX_PACKET_MESSAGES)
-    return connection.execute(
-        'SELECT local_id,server_id,local_type,create_time,real_sender_id,message_content,"'
-        + marker
-        + '" AS compression_marker FROM "'
-        + table
-        + '"'
-        + condition
-        + " ORDER BY local_id"
-        + limit,
-        parameters,
+    packed_sql = "NULL"
+    if "packed_info_data" in {name.lower() for name in columns}:
+        packed_sql = (
+            "CASE WHEN (local_type & 0xFFFFFFFF) IN (3, 43) "
+            "AND typeof(packed_info_data)='blob' AND length(packed_info_data)<=? "
+            "THEN packed_info_data END"
+        )
+        parameters.insert(0, MAX_PACKED_MEDIA_BYTES)
+    select_row = (
+        'SELECT local_id,server_id,local_type,create_time,real_sender_id,message_content,'
+        + marker_sql + ' AS compression_marker,' + packed_sql
+        + ' AS packed_info_data FROM "' + table + '"'
     )
+    if window is not None and window.selected_ids is not None:
+        fixed_parameters = (MAX_PACKED_MEDIA_BYTES,) if packed_sql != "NULL" else ()
+        return _indexed_local_rows(connection, select_row, window.selected_ids, fixed_parameters)
+    return connection.execute(select_row + condition + " ORDER BY local_id" + limit, parameters)
+
+
+def _indexed_local_rows(connection, select_row, ids, fixed_parameters=()):
+    """Read sorted coordinates in SQLite bind-parameter-sized batches."""
+    bind_limit = connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - len(fixed_parameters)
+    batch_size = min(_SPARSE_QUERY_ROWS, bind_limit)
+    if batch_size < 1:
+        raise SparseComparisonUnavailable("Indexed comparison exceeds the SQLite parameter budget.")
+    for start in range(0, len(ids), batch_size):
+        batch = ids[start:start + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        yield from connection.execute(
+            select_row + " WHERE local_id IN (" + placeholders + ") ORDER BY local_id",
+            (*fixed_parameters, *batch),
+        )
+
+
+def is_native_server_id(value):
+    return (isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+            and int(value) <= 2**63 - 1)
 
 
 def _server(value):
     value = str(value)
-    if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > 2**63 - 1:
+    if not is_native_server_id(value):
         raise RefreshError("A native event has no supported server identifier.")
     return value
 
 
 def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TEXT_BYTES):
     typ = row["local_type"] & 0xFFFFFFFF
-    sender_row = names.get(row["real_sender_id"])
-    sender = sender_row["user_name"] if sender_row else ""
+    sender_id = row["real_sender_id"]
+    if type(sender_id) is not int or sender_id < 0:
+        raise RefreshError("A native message has no authenticated sender.")
+    sender_row = names.get(sender_id)
+    name = sender_row["user_name"] if sender_row else None
+    sender = name if isinstance(name, str) else ""
     raw = row["message_content"]
     if not isinstance(raw, (str, bytes)):
         raise RefreshError("A native message body has an unsupported storage class.")
@@ -401,14 +469,17 @@ def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TE
         "sender_id": sender,
         "sender_label": sender,
         "direction": "sent" if sender == owner else "received",
-        "real_sender_id": row["real_sender_id"],
+        "real_sender_id": sender_id,
         "content_sha256": hashlib.sha256(
             raw.encode() if isinstance(raw, str) else raw
         ).hexdigest(),
     }
     projection = None
     if typ in {1, 49, 10000, 10002}:
-        decoded = decode_wcdb_text(raw, row["compression_marker"], limit=text_limit)
+        marker = row["compression_marker"]
+        if marker is None:
+            marker = infer_wcdb_compression_marker(raw)
+        decoded = decode_wcdb_text(raw, marker, limit=text_limit)
         if kind == "group" and sender and sender != owner:
             for prefix in (sender + ":\r\n", sender + ":\n"):
                 if decoded.startswith(prefix):
@@ -444,10 +515,17 @@ def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TE
         # original sender coordinate while presenting the typed notice neutrally.
         message.update(sender_id="", sender_label="System Message", direction="unknown")
     else:
-        if not sender:
+        if (
+            not sender
+            or kind == "direct" and peer_id is not None and sender not in {owner, peer_id}
+            or kind == "group" and sender.endswith(("@chatroom", "@im.chatroom"))
+        ):
             raise RefreshError("A native message has no authenticated sender.")
-        if sender_row:
-            message["sender_proof"] = _name_proof(sender_row)
+        try:
+            bank._checked_name_row(sender_row, expected_user=sender, expected_row=sender_id)
+        except ValueError:
+            raise RefreshError("A native message has no authenticated sender.") from None
+        message["sender_proof"] = _name_proof(sender_row)
     if projection is not None:
         message.update(text=projection["text"], native_text=projection)
     else:
@@ -463,6 +541,10 @@ def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TE
                 "native_time": row["create_time"],
             },
         )
+        if typ in {3, 43} and "packed_info_data" in row.keys():
+            checksum = packed_media_md5(typ, row["packed_info_data"])
+            if checksum:
+                message["resource"]["checksum_md5"] = checksum
         if typ == 49:
             subtype = str(row["local_type"] >> 32)
             message["resource"]["app_subtype"] = subtype
@@ -516,11 +598,12 @@ def _projectable_rows(rows, check_cancel):
 def _projection_row_cost(row, names):
     server = row["server_id"]
     sender_id = row["real_sender_id"]
+    marker = row["compression_marker"]
     if (
         not (type(server) is int or isinstance(server, str) and len(server) <= 19)
         or any(type(row[field]) is not int for field in ("local_id", "local_type", "create_time"))
         or sender_id is not None and type(sender_id) is not int
-        or row["compression_marker"] is not None and type(row["compression_marker"]) is not int
+        or marker is not None and type(marker) is not int
     ):
         return None
     sender = names.get(sender_id)
@@ -534,8 +617,9 @@ def _projection_row_cost(row, names):
     size = 4 * len(value) if isinstance(value, (str, bytes)) else 0
     limit = MAX_TEXT_BYTES
     if (
-        isinstance(value, bytes) and row["compression_marker"] in (2, 3, 4, 5)
+        isinstance(value, bytes)
         and row["local_type"] & 0xFFFFFFFF in {1, 49, 10000, 10002}
+        and (marker in (2, 3, 4, 5) or marker is None and value.startswith(ZSTD_FRAME_MAGIC))
     ):
         try:
             declared = get_wcdb_frame_size(value)
@@ -546,6 +630,8 @@ def _projection_row_cost(row, names):
         # Enforce the declared size during decoding, not only during scheduling.
         limit = declared
         size = max(size, 4 * limit)
+    if "packed_info_data" in row.keys() and isinstance(row["packed_info_data"], bytes):
+        size += len(row["packed_info_data"])
     return 1024 + size + name_bytes, limit
 
 
@@ -572,12 +658,16 @@ def _projection_batches(rows, names):
 
 
 @contextmanager
-def native_projection_executor():
+def native_projection_executor(*, reserve_for_archive_reads=False):
     """Scale this bounded CPU stage independently of the general worker pool."""
     resources = discover_compute_resources()
     cores = resources.physical_cpu_count or resources.logical_cpu_count
+    cpu_limit = _MAX_NATIVE_PROJECTION_WORKERS
+    if reserve_for_archive_reads:
+        # Account refresh can run while the archive builds a verified view.
+        cpu_limit = min(resources.cpu_process_workers, max(1, (cores - 2) // 2))
     workers = max(1, min(
-        _MAX_NATIVE_PROJECTION_WORKERS, cores - 2,
+        cpu_limit, cores - 2,
         resources.max_in_flight_bytes // _PROJECTION_BATCH_BYTES,
     ))
     if workers == 1 or not hasattr(ProcessPoolExecutor, "terminate_workers"):
@@ -655,12 +745,25 @@ def _ordered_native_projection(
             check_cancel()
             yield row, *_project_native_row(row, names, scope), None
 
-    for batch, limits in chain((first, second), batches):
-        pending.append(submit(batch, limits))
-        if len(pending) == in_flight:
-            yield from consume(*pending.popleft())
-    while pending:
-        yield from consume(*pending.popleft())
+    try:
+        for batch, limits in chain((first, second), batches):
+            pending.append(submit(batch, limits))
+            if len(pending) == in_flight:
+                yield from consume(*pending[0])
+                pending.popleft()
+        while pending:
+            yield from consume(*pending[0])
+            pending.popleft()
+    finally:
+        # A byte-limited caller will retry from its last consumed row. Retire
+        # every speculative batch before the next window can submit more work.
+        running = {
+            future for _, future in pending
+            if future is not None and not future.cancel() and not future.done()
+        }
+        while running:
+            check_cancel()
+            _, running = wait(running, timeout=0.1)
 
 
 def _archive_anchor(archived, row, message, peer, peer_row):
@@ -783,6 +886,88 @@ def _stored_witnesses(local_store_root, scope, source, directory, check_cancel):
     return list(selected.values())
 
 
+def valid_witness_coordinate(item, *, compact=False):
+    if not isinstance(item, dict):
+        return False
+    fields = item.keys()
+    if fields != LEGACY_WITNESS_FIELDS and (
+        not WITNESS_FIELDS.issubset(fields) or compact and fields != WITNESS_FIELDS
+        or not is_native_server_id(item["server_id"])
+    ):
+        return False
+    return (
+        isinstance(item["peer_id"], str) and item["table"] == _table(item["peer_id"])
+        and item["direction"] in ("sent", "received")
+        and type(item["local_id"]) is int and 0 < item["local_id"] < 2**63
+        and isinstance(item["archive_message_id"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", item["archive_message_id"]) is not None
+    )
+
+
+def _verified_witness_anchor(native, history, owner, names, peer_rows, tables, coordinate, owner_row):
+    if not valid_witness_coordinate(coordinate):
+        return None
+    peer, table = coordinate["peer_id"], coordinate["table"]
+    if table not in tables or peer not in peer_rows:
+        return None
+    archived = history.execute(
+        "SELECT m.*,c.peer_id,c.partition_id,p.account_id,p.identity_status "
+        "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+        "JOIN partitions p ON p.id=c.partition_id WHERE m.id=?",
+        (coordinate["archive_message_id"],),
+    ).fetchone()
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    if (archived is None or archived["peer_id"] != peer or archived["account_id"] != owner
+            or archived["partition_id"] != partition or archived["identity_status"] != "Verified archive ID"):
+        return None
+    rows = _native_rows(native, table, local_id=coordinate["local_id"])
+    row = rows.fetchone()
+    if row is None or row["local_type"] != 1 or rows.fetchone() is not None:
+        return None
+    try:
+        bank._checked_name_row(peer_rows[peer], expected_user=peer)
+        message = _project_message(
+            row, owner, "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct",
+            names, peer_id=peer,
+        )
+    except (ValueError, WCDBBackendUnavailableError):
+        return None
+    if (message["direction"] != coordinate["direction"]
+            or "server_id" in coordinate and coordinate["server_id"] != message["server_id"]):
+        return None
+    if message["direction"] == "sent" and (
+        row["real_sender_id"] != owner_row["rowid"] or message["sender_proof"] != _name_proof(owner_row)
+    ):
+        return None
+    # The archive ID and native primary key must independently reproduce the same
+    # server ID, time, sender, direction and text, including for legacy coordinates.
+    return _archive_anchor(archived, row, message, peer, peer_rows[peer])
+
+
+def restore_legacy_witnesses(local_store_root, scope, database, context, witnesses, check_cancel):
+    """Upgrade five-field coordinates only after replaying their native and archive evidence."""
+    context.require_current(database, scope.account_id)
+    owner_row = _owner_row(context.names, scope.account_id)
+    uri = wechat_archive_path(local_store_root).resolve().as_uri() + "?mode=ro&immutable=1"
+    upgraded = []
+    with closing(sqlite3.connect(uri, uri=True)) as history:
+        history.row_factory = sqlite3.Row
+        for coordinate in witnesses:
+            check_cancel()
+            if "server_id" in coordinate:
+                upgraded.append(coordinate)
+                continue
+            anchor = _verified_witness_anchor(
+                database.connection, history, scope.account_id, context.names,
+                context.peer_rows, context.tables, coordinate, owner_row,
+            )
+            if anchor is None:
+                return None
+            upgraded.append({**coordinate, "server_id": anchor["server_id"]})
+    context.require_current(database, scope.account_id)
+    return upgraded
+
+
 def _global_binding(
     local_store_root,
     native,
@@ -809,74 +994,28 @@ def _global_binding(
             or len(learned_witnesses) > MAX_LEARNED_WITNESSES
         ):
             raise RefreshError("The learned source witness pool exceeds its budget.")
-        candidates = sorted(
-            [*learned_witnesses, *coordinates],
-            key=lambda value: value.get("direction") != "sent",
-        )
-        selected_coordinates = {}
-        for coordinate in candidates:
-            key = (
-                coordinate["table"],
-                coordinate["local_id"],
-                coordinate["archive_message_id"],
-            )
-            selected_coordinates.setdefault(key, coordinate)
-            if len(selected_coordinates) >= MAX_LEARNED_WITNESSES:
-                break
-        coordinates = list(selected_coordinates.values())
+        positions = {}
+        for coordinate in (*learned_witnesses, *coordinates):
+            if not valid_witness_coordinate(coordinate):
+                continue
+            key = (coordinate["table"], coordinate["local_id"], coordinate["archive_message_id"])
+            previous = positions.get(key)
+            # Native/bank anchors carry a peer proof. Receipts carry only coordinates.
+            if (previous is None or "peer_proof" in coordinate and "peer_proof" not in previous
+                    or "server_id" in coordinate and "server_id" not in previous):
+                positions[key] = coordinate
+        coordinates = sorted(positions.values(), key=lambda value: value["direction"] != "sent")
+        coordinates = coordinates[:MAX_LEARNED_WITNESSES]
     for coordinate in coordinates:
         check_cancel()
-        peer = coordinate["peer_id"]
-        table = _table(peer)
-        if table not in tables or peer not in peer_rows:
-            continue
-        archived = history.execute(
-            "SELECT m.*,c.peer_id,c.partition_id,p.account_id,p.identity_status "
-            "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
-            "JOIN partitions p ON p.id=c.partition_id WHERE m.id=?",
-            (coordinate["archive_message_id"],),
-        ).fetchone()
-        if (
-            archived is None
-            or archived["peer_id"] != peer
-            or archived["account_id"] != scope.account_id
-        ):
-            continue
-        partition = (
-            "ios-"
-            + hashlib.md5(scope.account_id.encode(), usedforsecurity=False).hexdigest()
+        anchor = _verified_witness_anchor(
+            native, history, scope.account_id, names, peer_rows, tables, coordinate, owner_row,
         )
-        if (
-            archived["partition_id"] != partition
-            or archived["identity_status"] != "Verified archive ID"
-        ):
+        if anchor is None:
             continue
-        rows = _native_rows(native, table, local_id=coordinate["local_id"])
-        row = rows.fetchone()
-        if row is None or row["local_type"] != 1:
-            continue
-        try:
-            message = _project_message(
-                row,
-                scope.account_id,
-                "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct",
-                names,
-            )
-        except (ValueError, WCDBBackendUnavailableError):
-            continue
-        if message["server_id"] != coordinate["server_id"]:
-            continue
-        anchor = _archive_anchor(archived, row, message, peer, peer_rows[peer])
-        if anchor and (
-            message["direction"] != "sent"
-            or row["real_sender_id"] == owner_row["rowid"]
-            and message["sender_proof"] == owner_proof
-        ):
-            if not any(
-                item["peer_id"] == peer and item["direction"] == message["direction"]
-                for item in selected
-            ):
-                selected.append(anchor)
+        if not any(item["peer_id"] == anchor["peer_id"] and item["direction"] == anchor["direction"]
+                   for item in selected):
+            selected.append(anchor)
         if len({item["peer_id"] for item in selected}) >= 2 and any(
             item["direction"] == "sent" for item in selected
         ):
@@ -906,13 +1045,15 @@ def prepare_packet(
     context=None,
     on_excluded=None,
     on_counts=None,
+    on_scan_started=None,
+    on_rows_scanned=None,
     comparison=None,
     projection_executor=None,
     projection_in_flight=_PROJECTION_IN_FLIGHT,
     _window=None,
     _local_anchor_pool=None,
 ):
-    """Return only new or changed target events; identical replay creates no new bank copy."""
+    """Return changed events and optionally report rows consumed by this packet."""
     check_cancel = check_cancel if check_cancel is not None else lambda: None
     check_cancel()
     native = database.connection
@@ -922,10 +1063,12 @@ def prepare_packet(
     table = _table(scope.peer_id)
     if table not in tables:
         return None, {"total": 0, "existing": 0, "excluded": 0}
-    if scope.peer_id not in peer_rows:
-        raise RefreshError(
-            "The authenticated native peer does not match this conversation."
-        )
+    try:
+        peer_row = bank._checked_name_row(peer_rows.get(scope.peer_id), expected_user=scope.peer_id)
+    except ValueError:
+        raise SourceAccountBindingUnavailable(
+            "This database has no exact authenticated peer mapping for this conversation."
+        ) from None
     source = dict(database.source, table=table)
     packet = {
         "schema_version": 2,
@@ -934,7 +1077,7 @@ def prepare_packet(
         "session_id": scope.session_id,
         "peer_id": scope.peer_id,
         "conversation_kind": scope.kind,
-        "peer_proof": _name_proof(peer_rows[scope.peer_id]),
+        "peer_proof": _name_proof(peer_row),
         "source": source,
         "anchors": [],
         "messages": [],
@@ -946,6 +1089,7 @@ def prepare_packet(
         history_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
     )
     history.row_factory = sqlite3.Row
+    projected_rows = None
     try:
         if comparison is None:
             known, archive = _archive_comparison_indexes(
@@ -955,15 +1099,28 @@ def prepare_packet(
             known, archive = comparison.indexes(
                 local_store_root, history_path, history, scope, check_cancel
             )
+        if on_scan_started is not None:
+            on_scan_started()
         local_anchors = {} if _local_anchor_pool is None else _local_anchor_pool
         counts = {"total": 0, "existing": 0, "excluded": 0}
+        reported = 0
         message_bytes = 0
         header_bytes = len(bank._json(packet).encode())
         header_reserve = min(64 * 1024, max(1024, bank.MAX_PACKET_BYTES // 16))
         def record_exclusion(row, reason):
             counts["excluded"] += 1
             if on_excluded is not None:
+                try:
+                    server = _server(row["server_id"])
+                except RefreshError:
+                    server = None
                 on_excluded({
+                    "server_id": server,
+                    "unix_timestamp": row["create_time"] if type(row["create_time"]) is int else None,
+                    "native_type": row["local_type"] if type(row["local_type"]) is int else None,
+                    "source_complete": not database.partial and source.get("integrity_check") == "ok",
+                    "main_sha256": source.get("main_sha256"),
+                    "wal_sha256": source.get("wal_sha256"),
                     "reason": reason,
                     "account_id": scope.account_id,
                     "session_id": scope.session_id,
@@ -975,11 +1132,16 @@ def prepare_packet(
                     "message_type": row["local_type"] & 0xFFFFFFFF if type(row["local_type"]) is int else None,
                 })
 
-        for row, message, reason, signature in _ordered_native_projection(
+        projected_rows = _ordered_native_projection(
             _native_rows(native, table, window=_window), names, scope,
-            projection_executor if _window is None else None, check_cancel, packet=packet,
+            projection_executor, check_cancel, packet=packet,
             in_flight=projection_in_flight,
-        ):
+        )
+        for row, message, reason, signature in projected_rows:
+            if on_rows_scanned is not None and counts["total"] - reported >= _SCAN_PROGRESS_ROWS:
+                # The current row may cross the byte limit. The preceding rows cannot be rewound.
+                reported = counts["total"]
+                on_rows_scanned(reported)
             counts["total"] += 1
             previous_local_id = _window.last_local_id if _window is not None else None
             if _window is not None:
@@ -990,7 +1152,7 @@ def prepare_packet(
             try:
                 for original in archive.get(message["server_id"], ()):
                     anchor = _archive_anchor(
-                        original, row, message, scope.peer_id, peer_rows[scope.peer_id]
+                        original, row, message, scope.peer_id, peer_row
                     )
                     if anchor:
                         if len(local_anchors) < 2 or _local_anchor_pool is None:
@@ -1023,6 +1185,8 @@ def prepare_packet(
             except (WCDBDecodeError, WCDBBackendUnavailableError, RefreshError) as error:
                 record_exclusion(row, projection_exclusion_reason(error))
         context.require_current(database, scope.account_id)
+        if on_rows_scanned is not None and counts["total"] > reported:
+            on_rows_scanned(counts["total"])
         if on_counts is not None:
             on_counts(dict(counts))
         if not packet["messages"]:
@@ -1064,7 +1228,85 @@ def prepare_packet(
             comparison.require_current(history_path, scope)
         return packet, counts
     finally:
-        history.close()
+        try:
+            if projected_rows is not None:
+                projected_rows.close()
+        finally:
+            history.close()
+
+
+def count_native_scope_rows(scope, database):
+    """Count one peer's rows in the same authenticated snapshot used for projection."""
+    native = database.connection
+    table = _table(scope.peer_id)
+    if native.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone() is None:
+        return 0
+    return native.execute('SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
+
+
+def _verify_sparse_coordinates(
+    local_store_root, scope, database, context, comparison, history_path,
+    total, retry_ids, anchor_ids, check_cancel,
+):
+    """Validate the entire selection and its original anchors before reporting any work."""
+    if (not isinstance(retry_ids, tuple) or not 0 < len(retry_ids) <= min(total, MAX_SPARSE_RETRY_IDS)
+            or not isinstance(anchor_ids, tuple) or len(anchor_ids) > 2
+            or any(type(value) is not int or not 0 < value < 2**63 for value in chain(retry_ids, anchor_ids))
+            or any(a >= b for a, b in zip(retry_ids, retry_ids[1:]))
+            or len(set(anchor_ids)) != len(anchor_ids)):
+        raise SparseComparisonUnavailable("Invalid indexed comparison coordinates.")
+    connection = database.connection
+    table = _table(scope.peer_id)
+    primary = [(row[1], row[2].upper()) for row in connection.execute(
+        'PRAGMA table_info("' + table + '")'
+    ) if row[5]]
+    if primary != [("local_id", "INTEGER")]:
+        raise SparseComparisonUnavailable("The native table has no unique indexed local ID.")
+    comparison.require_current(history_path, scope)
+    selected = _indexed_local_rows(connection, 'SELECT local_id FROM "' + table + '"', retry_ids)
+    seen = 0
+    for index, row in enumerate(selected):
+        if index >= len(retry_ids) or row[0] != retry_ids[index]:
+            raise SparseComparisonUnavailable("A stored local coordinate is unavailable.")
+        if index % _SPARSE_QUERY_ROWS == 0:
+            check_cancel()
+        seen = index + 1
+    if seen != len(retry_ids):
+        raise SparseComparisonUnavailable("A stored local coordinate is unavailable.")
+    anchors = {}
+    if anchor_ids:
+        try:
+            peer_row = bank._checked_name_row(context.peer_rows.get(scope.peer_id), expected_user=scope.peer_id)
+        except ValueError:
+            raise SparseComparisonUnavailable("A stored native anchor lost its peer mapping.") from None
+        archive_uri = history_path.resolve().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(archive_uri, uri=True)) as archive_db:
+            archive_db.row_factory = sqlite3.Row
+            _, archive = comparison.indexes(local_store_root, history_path, archive_db, scope, check_cancel)
+        for local_id in anchor_ids:
+            check_cancel()
+            row = _native_rows(connection, table, local_id=local_id).fetchone()
+            if row is None or row["local_type"] != 1:
+                raise SparseComparisonUnavailable("A stored native anchor is unavailable.")
+            message, reason = _project_native_row(row, context.names, scope)
+            if reason is not None:
+                raise SparseComparisonUnavailable("A stored native anchor is unreadable.")
+            for index, original in enumerate(archive.get(message["server_id"], ())):
+                if index % _ARCHIVE_CANCEL_ROWS == 0:
+                    check_cancel()
+                anchor = _archive_anchor(original, row, message, scope.peer_id, peer_row)
+                if anchor and anchor["server_id"] not in anchors:
+                    anchors[anchor["server_id"]] = anchor
+                    break
+            else:
+                raise SparseComparisonUnavailable("A stored native anchor does not match the original archive.")
+    context.require_current(database, scope.account_id)
+    comparison.require_current(history_path, scope)
+    for anchor in anchors.values():
+        context.remember_witness(anchor)
+    return anchors
 
 
 def iter_prepare_packets(
@@ -1076,7 +1318,15 @@ def iter_prepare_packets(
     check_cancel=None,
     on_excluded=None,
     on_counts=None,
+    on_scan_started=None,
+    on_rows_scanned=None,
+    comparison=None,
+    projection_executor=None,
+    projection_in_flight=_PROJECTION_IN_FLIGHT,
     _native_count=None,
+    _selected_local_ids=None,
+    _anchor_local_ids=(),
+    on_scope_anchors=None,
 ):
     """Split one pinned scope into bounded packets without weakening any proof.
 
@@ -1084,30 +1334,46 @@ def iter_prepare_packets(
     retains the existing one-million-row anchor boundary, and serialized packets
     retain their existing byte boundary. The original prepare_packet API remains
     a single-packet operation with its original physical-row limit.
+    Row progress is cumulative across windows of the same source.
     """
     check_cancel = check_cancel if check_cancel is not None else lambda: None
     context = context or prepare_source_context(scope.account_id, database)
     context.require_current(database, scope.account_id)
-    table = _table(scope.peer_id)
-    if table not in context.tables:
+    if _table(scope.peer_id) not in context.tables:
+        if _selected_local_ids is not None:
+            raise SparseComparisonUnavailable("The stored comparison table is unavailable.")
         return
     # Global refresh already counted the table on this read-only snapshot.
     total = _native_count
     if total is None:
-        total = database.connection.execute(
-            'SELECT COUNT(*) FROM "' + table + '"'
-        ).fetchone()[0]
+        total = count_native_scope_rows(scope, database)
     if type(total) is not int or not 0 <= total <= MAX_ARCHIVE_ANCHOR_ROWS:
         raise RefreshError("The native scope exceeds its bounded global row budget.")
     history = wechat_archive_path(local_store_root)
-    history_pin = bank._identity(history)
-    scanned, after_local_id, anchors = 0, None, {}
+    if comparison is None:
+        comparison = ConversationComparison(history, scope, bank._inputs(history))
+    anchors = {}
+    if _selected_local_ids is not None:
+        anchors = _verify_sparse_coordinates(
+            local_store_root, scope, database, context, comparison, history,
+            total, _selected_local_ids, _anchor_local_ids, check_cancel,
+        )
+        total = len(_selected_local_ids)
+    elif _anchor_local_ids:
+        raise SparseComparisonUnavailable("Stored anchors require an indexed comparison.")
+    if total < MIN_PARALLEL_PROJECTION_ROWS:
+        projection_executor = None
+    scanned, after_local_id = 0, None
+
+    def report_window_rows(rows):
+        on_rows_scanned(scanned + rows)
+
     while scanned < total:
         check_cancel()
-        if bank._identity(history) != history_pin:
-            raise RefreshError("The archive changed between native packet windows.")
         context.require_current(database, scope.account_id)
         window = _NativeWindow(after_local_id=after_local_id)
+        if _selected_local_ids is not None:
+            window.selected_ids = _selected_local_ids[scanned:scanned + bank.MAX_PACKET_MESSAGES]
         packet, counts = prepare_packet(
             local_store_root,
             scope,
@@ -1116,6 +1382,11 @@ def iter_prepare_packets(
             check_cancel=check_cancel,
             on_excluded=on_excluded,
             on_counts=on_counts,
+            on_scan_started=on_scan_started,
+            on_rows_scanned=report_window_rows if on_rows_scanned is not None else None,
+            comparison=comparison,
+            projection_executor=projection_executor,
+            projection_in_flight=projection_in_flight,
             _window=window,
             _local_anchor_pool=anchors,
         )
@@ -1132,3 +1403,8 @@ def iter_prepare_packets(
             raise RefreshError("The native scope changed between packet windows.")
         if packet is not None:
             yield packet
+    if on_scope_anchors is not None:
+        check_cancel()
+        context.require_current(database, scope.account_id)
+        comparison.require_current(history, scope)
+        on_scope_anchors(tuple(anchor["local_id"] for anchor in anchors.values()))

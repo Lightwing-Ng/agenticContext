@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.4.1-codex.0
+Code version: v1.8.1-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -11,22 +11,26 @@ plaintext snapshot, discovers credentials, or substitutes an inferred sender.
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing
-from dataclasses import dataclass, field
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
 import sqlite3
 from time import sleep
 
 from . import wechat_macos_recovery_bank as bank
-from .wechat_archive import wechat_archive_path
+from .wechat_archive import WechatTimelineProjectionError, wechat_archive_path
 from .wechat_mac_refresh_projection import (
     ConversationScope,
     MAX_ARCHIVE_ANCHOR_ROWS,
+    MIN_PARALLEL_PROJECTION_ROWS,
+    SparseComparisonUnavailable,
     _SESSION,
     _table,
     iter_prepare_packets,
+    native_projection_executor,
     prepare_source_context,
+    restore_legacy_witnesses,
 )
 from .wechat_mac_refresh_source import (
     KeyRegistry,
@@ -59,7 +63,9 @@ class GlobalRefreshInventory:
     total_archived_accounts, accounts_total, accounts_with_keys,
     accounts_without_keys, eligible_scopes, configured_sources,
     configured_source_bytes, unavailable_sources, and unavailable_accounts.
-    Source bytes describe encrypted main files, not an estimate of free RAM.
+    Source bytes describe encrypted main files. An unfiltered inventory counts
+    resident unconfigured shards in recognized account directories, including
+    directories with no configured source references.
     """
 
     account_ids: tuple[str, ...]
@@ -173,7 +179,8 @@ def inventory_global_refresh(local_store_root, registry=None, *, account_id=None
         local_store_root, account_id
     )
     owners = sorted({scope.account_id for scope in scopes})
-    references, configured, unavailable, unavailable_accounts = [], set(), 0, 0
+    references, configured, inspected = [], set(), set()
+    unavailable = unavailable_accounts = 0
     for owner in owners:
         try:
             accepted = registry.references(owner)
@@ -185,10 +192,13 @@ def inventory_global_refresh(local_store_root, registry=None, *, account_id=None
         except (OSError, ValueError, TypeError, sqlite3.Error):
             unavailable_accounts += 1
             continue
+        inspected.add(owner)
         if accepted:
             configured.add(owner)
             references.extend(accepted)
         unavailable += missing
+    if account_id is None and inspected:
+        unavailable += registry.unconfigured_directory_database_count(inspected, references)
     paths = [str(reference.database_path) for reference in references]
     if len(paths) != len(set(paths)):
         raise RefreshError("A global source has ambiguous configured account ownership.")
@@ -224,6 +234,7 @@ def iter_global_refresh_packets(
     on_progress=None,
     on_excluded=None,
     scope_sources=None,
+    checkpoints=None,
 ):
     """Yield validated candidate packets while keeping one decrypted shard resident.
 
@@ -234,9 +245,11 @@ def iter_global_refresh_packets(
     ``processed_scope_sources`` and ``skipped_scopes`` count source/scope pairs.
     ``reason_codes`` uses row_, scope_, source_, and account_ prefixes to retain
     the counting unit. Counts describe preparation, never committed changes.
-    Current-source row counts cover eligible tables on the pinned shard. Rows
-    rejected during inspection count as processed, and retries do not repeat
-    that credit. Sources without a row plan report zero for both counters.
+    Current-source totals cover the rows scheduled on the pinned shard. A signed
+    sparse comparison retries every prior candidate and exclusion. Only rows that
+    previously matched the archive can be credited without another projection.
+    Rejected rows count as processed, and binding retries do not repeat that
+    credit. Sources without a row plan report zero for both counters.
 
     ``on_excluded`` is a private-report callback for stable source coordinates and
     safe reason codes. It receives no plaintext body, credential, or exception text.
@@ -279,8 +292,12 @@ def iter_global_refresh_packets(
     ]
     reasons = Counter()
     processed = set()
+    reused = set()
     status = {
         "checked": 0,
+        "reused_rows": 0,
+        "reused_scopes": 0,
+        "reused_scope_sources": 0,
         "candidates": 0,
         "excluded": 0,
         "processed_scopes": 0,
@@ -376,6 +393,11 @@ def iter_global_refresh_packets(
                 if database.partial:
                     reasons["source_incomplete_wal_coverage"] += 1
 
+                source_key = checkpoints.source_key(reference, database) if checkpoints else None
+                if checkpoints and database.partial and source_key is None:
+                    # The same authenticated observed prefix can reuse positive matches.
+                    # The source's missing coverage remains reported on every run.
+                    source_key = checkpoints.observed_source_key(reference, database)
                 scope_plan = []
                 for scope in inventory.scopes:
                     if scope.account_id != owner:
@@ -393,13 +415,31 @@ def iter_global_refresh_packets(
                         ).fetchone()[0]
                     except sqlite3.Error:
                         native_count = None
-                    scope_plan.append((scope, native_count))
+                    prior = checkpoints.lookup(source_key, scope, native_count) if checkpoints else None
+                    if prior is not None and any("server_id" not in item for item in prior.witnesses):
+                        try:
+                            upgraded = restore_legacy_witnesses(
+                                local_store_root, scope, database, context, prior.witnesses, running,
+                            )
+                        except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
+                            raise
+                        except (OSError, ValueError, TypeError, sqlite3.Error):
+                            upgraded = None
+                        if upgraded is None:
+                            checkpoints.rechecks["scope_not_previously_complete"] += 1
+                            prior = None
+                        else:
+                            prior = replace(prior, witnesses=upgraded)
+                    scope_plan.append((scope, native_count, prior))
                     if native_count is not None and native_count <= MAX_ARCHIVE_ANCHOR_ROWS:
-                        status["part_rows_total"] += native_count
+                        status["part_rows_total"] += native_count if prior is None else len(prior.retry_ids)
                 progress("comparing")
                 credited_rows = {}
+                credited_exclusions = {}
 
-                def process_scope(scope, native_count, *, retry=False):
+                def process_scope(
+                    scope, native_count, prior=None, *, retry=False, reported_sparse_ids=None,
+                ):
                     running(check_inputs=True)
                     if native_count is None:
                         reason = "scope_native_table_unavailable"
@@ -417,23 +457,66 @@ def iter_global_refresh_packets(
                         progress("comparing")
                         return False
                     row_reasons = Counter()
+                    window_exclusions = []
                     attempt_rows = 0
+                    attempt_exclusions = 0
+                    seen_exclusions = 0
+                    already_reported = (
+                        credited_exclusions.get(scope.session_id, 0) if reported_sparse_ids is None else 0
+                    )
+                    sparse_exclusions = set() if prior is not None else None
+                    matched_rows = 0
+                    candidate_rows = 0
+                    expected_rows = len(prior.retry_ids) if prior is not None else native_count
+                    retry_ids = [] if source_key else None
+                    anchors = []
+                    previous_witnesses = set(context.learned_witnesses)
+
+                    def note_retry(local_id):
+                        nonlocal retry_ids
+                        if retry_ids is None:
+                            return
+                        if (type(local_id) is not int or not 0 < local_id < 2**63
+                                or len(retry_ids) >= checkpoints.MAX_RETRY_IDS):
+                            retry_ids = None
+                            return
+                        retry_ids.append(local_id)
 
                     def row_excluded(value):
+                        nonlocal seen_exclusions
+                        local_id = value.get("local_id")
+                        note_retry(local_id)
+                        seen_exclusions += 1
+                        if sparse_exclusions is not None:
+                            sparse_exclusions.add(local_id)
+                        # A same-plan retry preserves order. A full fallback can use a
+                        # different order, so match its already reported sparse coordinates.
+                        if seen_exclusions <= already_reported or (
+                            reported_sparse_ids is not None and local_id in reported_sparse_ids
+                        ):
+                            return
                         row_reasons[value["reason"]] += 1
                         if on_excluded is not None:
-                            on_excluded(dict(value))
+                            window_exclusions.append(value)
 
                     def credit_rows(value):
-                        nonlocal attempt_rows
+                        nonlocal attempt_rows, attempt_exclusions, matched_rows
                         window_rows = value["total"]
                         attempt_rows += window_rows
+                        matched_rows += value.get("existing", 0)
+                        attempt_exclusions += value.get("excluded", 0)
                         status["checked"] += window_rows
-                        status["excluded"] += value.get("excluded", 0)
+                        previous_exclusions = credited_exclusions.get(scope.session_id, 0)
+                        if attempt_exclusions > previous_exclusions:
+                            credited_exclusions[scope.session_id] = attempt_exclusions
+                        status["excluded"] += row_reasons.total()
                         reasons.update(row_reasons)
                         row_reasons.clear()
+                        for event in window_exclusions:
+                            on_excluded(event)
+                        window_exclusions.clear()
                         previous = credited_rows.get(scope.session_id, 0)
-                        credited = min(attempt_rows, native_count)
+                        credited = min(attempt_rows, expected_rows)
                         if credited > previous:
                             status["part_rows_processed"] += credited - previous
                             credited_rows[scope.session_id] = credited
@@ -449,35 +532,85 @@ def iter_global_refresh_packets(
                             check_cancel=running,
                             on_excluded=row_excluded,
                             on_counts=credit_rows,
+                            projection_executor=projection_executor,
+                            projection_in_flight=projection_in_flight,
                             _native_count=native_count,
+                            **({"on_scope_anchors": anchors.extend} if source_key else {}),
+                            **({"_selected_local_ids": prior.retry_ids, "_anchor_local_ids": prior.anchor_ids}
+                               if prior is not None else {}),
                         )
                         for packet in packets:
                             running(check_inputs=True)
+                            if retry_ids is not None:
+                                for message in packet["messages"]:
+                                    note_retry(message.get("local_id"))
+                            candidate_rows += len(packet["messages"])
                             status["candidates"] += len(packet["messages"])
                             progress("comparing")
                             emitted = True
                             yield packet
                     except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
                         raise
+                    except SparseComparisonUnavailable:
+                        if prior is None or emitted or attempt_rows:
+                            raise GlobalRefreshInputChanged("Invalid sparse comparison after projection began.")
+                        # Revalidate the whole table before granting positive-match credit.
+                        status["part_rows_total"] += native_count - expected_rows
+                        progress("comparing")
+                        return (yield from process_scope(scope, native_count, retry=retry))
                     except SourceAccountBindingUnavailable:
                         if not retry and not emitted:
                             status["deferred_scope_sources"] += 1
                             progress("comparing")
-                            return True
+                            return scope, native_count, prior
+                        if prior is not None and not emitted:
+                            # Reopen positively matched rows as possible binding witnesses.
+                            status["part_rows_total"] += native_count - expected_rows
+                            progress("comparing")
+                            return (yield from process_scope(
+                                scope, native_count, retry=True, reported_sparse_ids=sparse_exclusions,
+                            ))
                         reason = "scope_account_binding_unavailable"
                         reasons[reason] += 1
                         status["skipped_scopes"] += 1
                         excluded(reason, reference, scope)
                         progress("comparing")
                         return False
-                    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
-                        reason = "scope_projection_failed"
+                    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as error:
+                        reason = (
+                            "scope_archive_timeline_unverified"
+                            if isinstance(error, WechatTimelineProjectionError)
+                            else "scope_projection_failed"
+                        )
                         reasons[reason] += 1
                         status["skipped_scopes"] += 1
                         excluded(reason, reference, scope)
                         progress("comparing")
                         return False
                     running(check_inputs=True)
+                    comparison_complete = (
+                        attempt_rows == expected_rows
+                        and attempt_rows == matched_rows + candidate_rows + attempt_exclusions
+                    )
+                    if prior is not None:
+                        if not comparison_complete:
+                            raise GlobalRefreshInputChanged("The sparse comparison did not account for every record.")
+                        reused_count = native_count - expected_rows
+                        checkpoints.reused(scope, reused_count, complete=False)
+                        status["reused_rows"] += reused_count
+                    if source_key and comparison_complete:
+                        witnesses = list(prior.witnesses) if prior is not None else []
+                        witnesses.extend(
+                            item for key, item in context.learned_witnesses.items()
+                            if key not in previous_witnesses
+                        )
+                        if retry_ids is None or len(retry_ids) != candidate_rows + attempt_exclusions:
+                            retry_ids = ()
+                        checkpoints.remember(
+                            source_key, scope, native_count, witnesses, retry_ids=retry_ids,
+                            anchor_ids=anchors, excluded=bool(attempt_exclusions),
+                            has_candidates=bool(candidate_rows),
+                        )
                     status["processed_scope_sources"] += 1
                     processed.add(scope.session_id)
                     status["processed_scopes"] = len(processed)
@@ -486,13 +619,42 @@ def iter_global_refresh_packets(
                     progress("comparing")
                     return False
 
-                pending = []
-                for scope, native_count in scope_plan:
-                    if (yield from process_scope(scope, native_count)):
-                        pending.append((scope, native_count))
-                for scope, native_count in pending:
-                    status["retried_scope_sources"] += 1
-                    yield from process_scope(scope, native_count, retry=True)
+                parallel = any(
+                    count is not None and count <= MAX_ARCHIVE_ANCHOR_ROWS
+                    and (count if prior is None else len(prior.retry_ids)) >= MIN_PARALLEL_PROJECTION_ROWS
+                    for _, count, prior in scope_plan
+                )
+                execution = (
+                    native_projection_executor(reserve_for_archive_reads=True)
+                    if parallel else nullcontext((None, 1))
+                )
+                with execution as (projection_executor, projection_in_flight):
+                    pending = []
+                    for scope, native_count, prior in scope_plan:
+                        if prior is not None:
+                            running(check_inputs=True)
+                            context.require_current(database, owner)
+                            # Relearn only coordinates. Any later account binding verifies them
+                            # against the authenticated native row and canonical archive again.
+                            for witness in prior.witnesses:
+                                context.remember_witness(witness)
+                        if prior is not None and not prior.retry_ids:
+                            checkpoints.reused(scope, native_count, complete=True)
+                            checkpoints.remember(source_key, scope, native_count, prior.witnesses)
+                            reused.add(scope.session_id)
+                            processed.add(scope.session_id)
+                            status["reused_scopes"] = len(reused)
+                            status["reused_scope_sources"] += 1
+                            status["reused_rows"] += native_count
+                            status["processed_scope_sources"] += 1
+                            status["processed_scopes"] = len(processed)
+                            continue
+                        deferred = yield from process_scope(scope, native_count, prior)
+                        if deferred:
+                            pending.append(deferred)
+                    for scope, native_count, prior in pending:
+                        status["retried_scope_sources"] += 1
+                        yield from process_scope(scope, native_count, prior, retry=True)
                 status["completed_sources"] += 1
             finally:
                 database.close()

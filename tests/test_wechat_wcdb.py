@@ -1,6 +1,6 @@
 """Verify faithful WCDB decoding and Python 3.13's explicit backend boundary.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from app.core.wechat_wcdb import (
     WCDBDecodeError,
     decode_wcdb_text,
     get_wcdb_dictionary_id,
+    infer_wcdb_compression_marker,
 )
 
 
@@ -39,6 +40,11 @@ def test_plain_sqlite_text_is_exact_without_a_backend(marker, no_backend):
 @pytest.mark.parametrize("wrapper", [bytes, bytearray, memoryview])
 def test_plain_utf8_blob_is_portable(marker, wrapper, no_backend):
     assert decode_wcdb_text(wrapper("你好\n".encode()), marker) == "你好\n"
+
+
+def test_marker_inference_does_not_load_a_backend_for_plaintext(no_backend):
+    assert infer_wcdb_compression_marker("你好") == 0
+    assert infer_wcdb_compression_marker("你好".encode()) == 1
 
 
 @pytest.mark.parametrize("marker", [None, True, "2", -1, 6, 100])
@@ -144,6 +150,16 @@ def test_injected_backend_preserves_missing_dictionary_id(fake_backend):
         decode_wcdb_text(b"frame", 2)
     assert error.value.dictionary_id == 3
     assert not fake_backend.calls
+
+
+def test_marker_inference_preserves_required_dictionary_id(fake_backend):
+    raw = wechat_wcdb.ZSTD_FRAME_MAGIC + b"synthetic"
+    marker = infer_wcdb_compression_marker(raw)
+    with pytest.raises(MissingDictionaryError) as error:
+        decode_wcdb_text(raw, marker)
+    assert error.value.dictionary_id == 3
+    fake_backend.frame.dictionary_id = 0
+    assert decode_wcdb_text(raw, infer_wcdb_compression_marker(raw)) == "合成"
 
 
 def test_injected_backend_rejects_mismatched_or_invalid_dictionary(fake_backend):

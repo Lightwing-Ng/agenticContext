@@ -1,4 +1,4 @@
-/* Code version: v1.3.0-codex.0 */
+/* Code version: v1.4.0-codex.0 */
 
 (function initializeWechatReadPage() {
     "use strict";
@@ -19,6 +19,8 @@
     const retry = root.querySelector("[data-wechat-read-retry]");
     const placeholders = root.closest(".browser-workspace").querySelectorAll("[data-wechat-read-placeholder]");
     const keepAccountPreview = root.dataset.wechatReadAccountPreview === "true";
+    const primaryArchivePreview = root.dataset.wechatReadPrimaryPreview === "true";
+    const signedAccountPreview = keepAccountPreview && !primaryArchivePreview;
     let stopped = false;
     let reads = 0;
     let statusUrl = root.dataset.statusUrl;
@@ -37,7 +39,7 @@
         return url.href;
     }
 
-    async function requestTask(value, method = "GET") {
+    async function requestTask(value, method = "GET", readSnapshot = method === "GET") {
         const url = address(value);
         const controller = new AbortController();
         const timeout = window.setTimeout(() => controller.abort(), 10_000);
@@ -48,7 +50,7 @@
                 headers: { Accept: "application/json" },
                 signal: controller.signal,
             });
-            const snapshot = method === "GET" && response.ok ? await response.json() : null;
+            const snapshot = readSnapshot && response.ok ? await response.json() : null;
             return { status: response.status, ok: response.ok, snapshot };
         } finally {
             window.clearTimeout(timeout);
@@ -68,7 +70,12 @@
             placeholder.removeAttribute("aria-busy");
         }
         if (title) title.hidden = false;
-        if (copy) copy.textContent = showingPreview ? `${message} Showing the last verified conversations.` : message;
+        if (copy) {
+            const previewMessage = primaryArchivePreview
+                ? "Showing conversations from the primary archive."
+                : "Showing the last verified conversations.";
+            copy.textContent = showingPreview ? `${message} ${previewMessage}` : message;
+        }
         if (retry) retry.hidden = false;
     }
 
@@ -101,10 +108,46 @@
         window.location.reload();
     }
 
+    async function subscribeToCurrentSource(run) {
+        const { ok, snapshot } = await requestTask(retryUrl, "POST", true);
+        if (!canReloadCurrentView() || run !== pollRun) return false;
+        const token = snapshot?.task_id;
+        if (!ok || typeof token !== "string" || !/^[A-Za-z0-9_-]{24,128}$/.test(token)
+            || token === root.dataset.taskId || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 1
+            || !["running", "succeeded", "failed"].includes(snapshot.state)) {
+            fail("The new saved-view task is unavailable. Try loading this view again.", true);
+            return false;
+        }
+        let status, retryAddress;
+        try {
+            status = address(snapshot.status_url);
+            retryAddress = address(snapshot.retry_url);
+        } catch (_) {
+            fail("The new saved-view task is unavailable. Try loading this view again.", true);
+            return false;
+        }
+        if (new URL(status).pathname !== "/api/browser/wechat/read/" + token || retryAddress !== status) {
+            fail("The new saved-view task is unavailable. Try loading this view again.", true);
+            return false;
+        }
+        statusUrl = root.dataset.statusUrl = status;
+        retryUrl = root.dataset.retryUrl = retryAddress;
+        root.dataset.taskId = token;
+        root.dataset.generation = String(snapshot.generation);
+        const previous = window.history.state;
+        if (previous?.[guardKey]?.url === originalUrl) {
+            const next = { ...previous };
+            delete next[guardKey];
+            window.history.replaceState(next, "", originalUrl);
+        }
+        return true;
+    }
+
     async function poll() {
         const run = ++pollRun;
         let outageStart;
-        while (!stopped && run === pollRun && window.location.href === originalUrl && reads < 1_800) {
+        while (!stopped && run === pollRun && window.location.href === originalUrl
+            && (signedAccountPreview || reads < 1_800)) {
             reads += 1;
             try {
                 const { status, ok, snapshot } = await requestTask(statusUrl);
@@ -119,13 +162,16 @@
                     fail("The saved-view task changed. Try loading this view again.");
                     return;
                 }
-                outageStart = undefined;
                 if (snapshot.state === "succeeded") { ready(snapshot); return; }
-                if (snapshot.state !== "running") {
+                if (signedAccountPreview && snapshot.state === "failed"
+                    && snapshot.reason === "source_generation_changed" && retryUrl) {
+                    if (!await subscribeToCurrentSource(run)) return;
+                } else if (snapshot.state !== "running") {
                     fail(snapshot.message || "Saved records could not be checked. Try again.",
                         keepAccountPreview && snapshot.state === "failed");
                     return;
                 }
+                outageStart = undefined;
             } catch (_) {
                 if (stopped || run !== pollRun || window.location.href !== originalUrl) return;
                 outageStart ??= Date.now();
@@ -134,7 +180,7 @@
                     return;
                 }
             }
-            await wait(reads < 4 ? 250 : 1_000);
+            await wait(reads < 4 ? 250 : reads < 1_800 ? 1_000 : 5_000);
         }
         if (run !== pollRun) return;
         if (!stopped && window.location.href === originalUrl) fail("Saved records are still being checked. Try loading this view again.", true);

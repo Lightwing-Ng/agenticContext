@@ -1,6 +1,6 @@
 """Expose only opaque read-page task state, never records or source paths.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 import re
@@ -17,6 +17,8 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{24,128}")
 def read_job_payload(public):
     token = public.get("task_id", "")
     payload = {key: public[key] for key in ("task_id", "generation", "state", "message")}
+    if public.get("reason") == "source_generation_changed":
+        payload["reason"] = public["reason"]
     payload["status_url"] = url_for("local_resources.browser_wechat_read_status", token=token)
     payload["retry_url"] = payload["status_url"]
     return payload

@@ -1,6 +1,6 @@
 """Retain source occurrences while projecting proven same-session text events.
 
-Code version: v1.9.1-codex.0
+Code version: v1.10.0-codex.0
 """
 
 from __future__ import annotations
@@ -94,6 +94,8 @@ _TABLES = {
     "temp.macos_recovery_bank_timeline_messages",
     "secondary_completion_timeline_messages",
     "temp.secondary_completion_timeline_messages",
+    "ipad_timeline_messages",
+    "temp.ipad_timeline_messages",
     "resource_detail_timeline_messages",
     "temp.resource_detail_timeline_messages",
 }
@@ -216,6 +218,16 @@ def _inputs(repository, history_identity=None):
     from .wechat_resource_details import detail_input_identities
 
     result.update(detail_input_identities(history))
+    from .wechat_ipad_supplement import FILENAME as ipad_filename
+
+    ipad = history.with_name(ipad_filename)
+    if ipad.exists() or ipad.is_symlink():
+        try:
+            ipad_identity = _identity(ipad)
+        except ValueError:
+            value = ipad.lstat()
+            ipad_identity = {"unavailable": True, "size": value.st_size, "mtime_ns": value.st_mtime_ns}
+        result[str(ipad.resolve())] = ipad_identity
     from .wechat_archive_relocation import FILENAME, receipt_identity
 
     relocation = receipt_identity(history)

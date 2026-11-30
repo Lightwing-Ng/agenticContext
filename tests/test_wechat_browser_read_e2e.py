@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.7.1-codex.0
+Code version: v1.9.3-codex.0
 """
 
 from __future__ import annotations
@@ -251,6 +251,62 @@ def _finish_pending_read(page, fixture):
     expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
 
 
+def test_signed_overview_follows_republication_while_its_account_refresh_remains_open(
+    disposable_browser, read_server, monkeypatch
+):
+    from app.core.storage import wechat_summary_read as summary
+    from app.core.wechat_archive import WechatArchiveRepository, _file_identity
+    from app.web.wechat_read_routes import WECHAT_DIRECT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION
+
+    app = read_server.application
+    repository = WechatArchiveRepository(app.extensions[WECHAT_DIRECT_READ_EXTENSION].root)
+    identity = _file_identity(repository.path)
+    def publish():
+        with sqlite3.connect(repository.path) as db:
+            assert summary.snapshot.load_conversation_snapshot(repository, db, identity)
+        assert summary.publish_account_summaries(repository, identity)
+    publish()
+    version = ["pending-code"]
+    monkeypatch.setattr(summary.snapshot, "_code_fingerprint", lambda: version[0])
+    worker, release, entered = app.extensions[WECHAT_SUMMARY_EXTENSION], Event(), Event()
+    def wait_for_publication():
+        entered.set()
+        release.wait(10)
+        return "ready" if release.is_set() else "running"
+    monkeypatch.setattr(type(worker), "active", property(lambda _: True))
+    monkeypatch.setattr(worker, "wait_for_publication", wait_for_publication)
+    monkeypatch.setattr(WechatMacRefreshService, "account_available", lambda *_a: True)
+    context = disposable_browser.new_context(reduced_motion="reduce")
+    page = context.new_page()
+    page.route("**/api/browser/wechat/refresh/account", lambda r: r.fulfill(
+        status=202, json={"state": "running", "status_url": _REFRESH_STATUS_URL}))
+    page.route("**" + _REFRESH_STATUS_URL, lambda r: r.fulfill(json={"state": "running"}))
+    documents = []
+    page.on("request", lambda r: documents.append(r.url) if r.resource_type == "document" else None)
+    try:
+        page.goto(read_server.url + "/browser?" + urlencode({"view": "text", "source": "wechat",
+                  "account": "account:wxid_account_a", "chat_kind": "all"}))
+        panel = page.locator("[data-wechat-read-account-preview]:not([data-wechat-read-primary-preview])")
+        expect(panel).to_be_visible()
+        first = panel.get_attribute("data-task-id")
+        assert entered.wait(2)
+        page.get_by_role("button", name="Refresh WeChat account", exact=True).click()
+        dialog = page.get_by_role("dialog", name="Refreshing WeChat account")
+        expect(dialog).to_be_visible()
+        version[0] = "published-code"
+        publish()
+        release.set()
+        expect(panel).not_to_have_attribute("data-task-id", first)
+        expect(panel).to_have_attribute("data-state", "running")
+        expect(panel.locator("tr[data-chat-session-id]").first).to_be_visible()
+        expect(panel.locator("[data-wechat-read-title]")).to_be_hidden()
+        expect(dialog).to_be_visible()
+        assert len(documents) == 1
+    finally:
+        release.set()
+        context.close()
+
+
 @pytest.mark.parametrize("width", [1280, 832, 390])
 def test_selected_account_refresh_keeps_search_right_after_saved_view_fails(
     disposable_browser, read_server, monkeypatch, width
@@ -304,7 +360,12 @@ def test_account_refresh_from_pending_view_posts_only_account_and_keeps_the_url(
 
         def refresh_account(route):
             requests.append((route.request.method, route.request.post_data_json))
-            route.fulfill(json={"state": "succeeded", "added": 1234, "partial": True})
+            route.fulfill(json={
+                "state": "succeeded", "partial": True,
+                "parts_completed": 7, "parts_total": 7, "checked": 21_000,
+                "added": 1_234, "conflicts": 230, "excluded": 34,
+                "excluded_reasons": {"row_missing_authenticated_sender": 34},
+            })
 
         page.route(endpoint, refresh_account)
         with page.expect_navigation(wait_until="domcontentloaded"):
@@ -312,8 +373,15 @@ def test_account_refresh_from_pending_view_posts_only_account_and_keeps_the_url(
         assert page.url == opened.original_url
         assert requests == [("POST", {"account_id": "wxid_account_a"})]
         banner = page.locator("[data-wechat-refresh-banner]")
-        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("WeChat account partly refreshed")
-        expect(banner.locator("[data-wechat-refresh-copy]")).to_contain_text("Added 1,234 messages.")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("WeChat account refresh finished with exceptions")
+        expect(banner.get_by_role("listitem")).to_have_text([
+            "Added 1,234 messages.",
+            "7 of 7 selected sources completed.",
+            "21,000 source records checked in total.",
+            "230 conflicts recorded during comparison.",
+            "34 records could not be processed.",
+            "34 records had an unverified sender.",
+        ])
         assert opened.errors == []
     finally:
         opened.close()
@@ -335,6 +403,11 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         "checked": 1_217_045,
         "part_rows_processed": 1_217_045,
         "part_rows_total": 2_000_000,
+        "reused_rows": 400_000,
+        "repair_dependent_scopes": 30,
+        "candidates": 38_484,
+        "unavailable_parts": 13,
+        "excluded": 2_537,
     }
     try:
         refresh = page.locator("[data-wechat-account-refresh]")
@@ -353,10 +426,33 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         page.clock.run_for(1_000)
         meter = modal.get_by_role("progressbar", name="Source 1 of 7 record processing progress")
         expect(meter).to_have_attribute("aria-valuenow", "60")
-        expect(meter).to_have_attribute("aria-valuetext", "1,217,045 / 2,000,000 records processed (60%)")
-        expect(modal.locator("[data-wait-modal-progress-copy]")).to_have_text(
-            "1,217,045 / 2,000,000 records processed (60%)"
-        )
+        expect(meter).to_have_attribute("aria-valuetext", "1,217,045 / 2,000,000 scheduled records processed (60%)")
+        expect(modal.locator("#cache_wait_modal_copy")).to_have_text("Comparing stored records. New messages are counted after saving.")
+        details = modal.get_by_role("list")
+        items = details.get_by_role("listitem")
+        expect(items).to_have_text([
+            "Source 1 of 7.",
+            "1,217,045 source records checked in total.",
+            "38,484 candidate records selected for verification.",
+            "Reused prior comparisons for 400,000 source records.",
+            "30 conversations had a repair or conflict during this refresh.",
+            "13 additional sources need verified keys.",
+            "2,537 records could not be processed.",
+            "1,217,045 / 2,000,000 scheduled records processed (60%)",
+        ])
+        expect(details).to_have_css("list-style-type", "disc")
+        expect(details).to_have_css("list-style-position", "outside")
+        expect(modal.locator("[data-wait-modal-progress-copy]")).to_be_hidden()
+        lines = items.last.evaluate("""(item) => {
+            const range = document.createRange();
+            range.selectNodeContents(item);
+            return Array.from(range.getClientRects(), ({ left, right }) => ({ left, right }));
+        }""")
+        item_bounds = items.last.bounding_box()
+        assert all(line["left"] == pytest.approx(item_bounds["x"], abs=1) for line in lines)
+        assert all(line["right"] <= item_bounds["x"] + item_bounds["width"] + 1 for line in lines)
+        if width == 390:
+            assert len(lines) > 1
         measured_fill = meter.locator(".status-progress-fill").bounding_box()
         assert measured_fill["width"] == pytest.approx(meter.bounding_box()["width"] * 1_217_045 / 2_000_000, abs=1)
         dialog_width = modal.locator(".workspace-modal-dialog").bounding_box()["width"]
@@ -371,19 +467,21 @@ def test_account_refresh_shows_measured_progress_within_a_source(
         trigger.click()
         page.locator("[data-cache-activity-panel]").get_by_role("button", name="Refreshing WeChat account").click()
         expect(meter).to_have_attribute("aria-valuenow", "75")
+        expect(items.last).to_have_text("1,500,000 / 2,000,000 scheduled records processed (75%)")
 
         page.evaluate("window.otherWait = CacheWaitModal.show({ title: 'Another local task' })")
         another = page.get_by_role("dialog", name="Another local task")
         expect(another).to_be_visible()
         expect(another.get_by_role("progressbar")).to_have_count(0)
+        expect(another.get_by_role("list")).to_have_count(0)
         page.evaluate("window.otherWait.finish()")
         expect(meter).to_have_attribute("aria-valuenow", "75")
 
         snapshot.update(phase="verifying", parts_completed=7, part_rows_processed=0, part_rows_total=0)
         page.clock.run_for(1_000)
-        sources = modal.get_by_role("progressbar", name="WeChat refresh source processing progress")
-        expect(sources).to_have_attribute("aria-valuenow", "100")
-        expect(modal.locator("#cache_wait_modal_copy")).to_contain_text("Checking the updated account.")
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+        expect(modal.locator("#cache_wait_modal_copy")).to_have_text("Checking the updated account.")
+        expect(items.first).to_have_text("Source scan complete (7 of 7).")
         expect(refresh).to_be_disabled()
         snapshot.update(state="failed", message="The synthetic refresh ended safely.")
         page.clock.run_for(1_000)

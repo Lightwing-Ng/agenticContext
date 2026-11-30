@@ -5,13 +5,12 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.25.10-codex.0
+# Code version: v1.26.4-codex.0
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-import json
 import re
 import time
 from typing import Any
@@ -69,6 +68,7 @@ from app.web.presentation import (
 
 
 LOCAL_RESOURCES_BLUEPRINT_NAME = "local_resources"
+_ACCOUNT_SUMMARY_WAIT_SECONDS = 1_800
 _WECHAT_CONTACT_ID = re.compile(r"wechat:contact:[0-9a-f]{64}")
 
 _PROMPT_PUBLIC_ERRORS = (
@@ -229,8 +229,8 @@ def serialize_prompt_item(item) -> dict[str, Any]:
 def register_local_resource_routes(app: Flask, context: LocalResourceRouteContext) -> None:
     """Register the Local resources pages, media transport, and prompt API."""
     from app.core.storage import (
-        ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService,
-        account_summary_pin, read_account_summary,
+        ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService, WechatReadSourceChanged,
+        account_summary_page_pin, account_summary_pin, read_account_summary, read_primary_account_summary,
     )
     from app.web.wechat_read_routes import (
         WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
@@ -259,20 +259,41 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             chat_kind=parameters["chat_kind"], previous=previous,
         )
 
+    def primary_scoped_page(parameters):
+        return read_primary_account_summary(
+            root, account=parameters["account"], sort=parameters["sort"], page=parameters["page"],
+            chat_kind=parameters["chat_kind"],
+        )
+
     def await_scoped_page(parameters):
         worker = app.extensions[WECHAT_SUMMARY_EXTENSION]
-        deadline = time.monotonic() + 1_800
-        while time.monotonic() < deadline:
+        initial_pin = account_summary_pin(root)
+        deadline = time.monotonic() + _ACCOUNT_SUMMARY_WAIT_SECONDS
+        while True:
             page = scoped_page(parameters)
             if page is not None:
                 return page
-            if worker.wait_for_publication() in {"failed", "stopped"}:
-                break
+            state = worker.wait_for_publication()
+            if account_summary_pin(root) != initial_pin:
+                raise WechatReadSourceChanged
+            if state in {"failed", "stopped"} or time.monotonic() >= deadline:
+                if scoped_page(parameters, previous=True) is None:
+                    break
+                if state in {"failed", "stopped"}:
+                    # The route keeps the authenticated preview visible with its retry control.
+                    raise ValueError("The verified account summary could not be refreshed.")
+                # Keep the same pending read while a large additive publication is validated.
+                worker.wake(recheck=True)
+                deadline = time.monotonic() + _ACCOUNT_SUMMARY_WAIT_SECONDS
+        page = primary_scoped_page(parameters)
+        if page is not None:
+            return page
         raise ValueError("A verified account summary is unavailable.")
 
     app.extensions[WECHAT_DIRECT_READ_EXTENSION] = WechatBrowserReadService(
         root, loader=await_scoped_page, validator=lambda _: None,
-        pin=lambda: json.dumps(account_summary_pin(root), sort_keys=True),
+        pin=partial(account_summary_page_pin, root),
+        source_change_verified=lambda p: scoped_page(p) is not None or scoped_page(p, previous=True) is not None,
     )
     register_wechat_read_routes(blueprint)
     from app.web.wechat_group_roster_routes import register_wechat_group_roster_routes
@@ -585,6 +606,10 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                 ):
                     if scoped:
                         preview = scoped_page(parameters, previous=True)
+                        if preview is None:
+                            primary_preview = primary_scoped_page(parameters)
+                            if primary_preview is not None and primary_preview.sessions:
+                                preview = primary_preview
                     else:
                         from app.core.storage import query_wechat_history
 

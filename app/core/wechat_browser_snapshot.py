@@ -1,13 +1,13 @@
 """Persist authenticated conversation summaries after full timeline validation.
 
-Code version: v1.2.5-codex.0
+Code version: v1.2.9-codex.0
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import hmac
 import json
@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import tempfile
 from threading import RLock
+from time import monotonic
 
 from .owner_only_files import (
     ensure_owner_only,
@@ -35,6 +36,8 @@ MAX_ROWS = 100_000
 MAX_SNAPSHOT_BYTES = 32 * 1024**2
 MAX_CODE_BYTES = 32 * 1024**2
 MAX_MEMORY_SNAPSHOTS = 2
+_BUILD_PIN_CHECK_SECONDS = 5.0
+_BUILD_PIN_CHECK_OPCODES = 100_000
 _TABLE = "browser_snapshot_conversations"
 _COLUMNS = (
     "id", "partition_id", "account_key", "peer_id", "title", "kind",
@@ -347,13 +350,41 @@ def _write_private_cache(target, encoded, unchanged, *, prefix):
     return True
 
 
+@contextmanager
+def _watch_build_inputs(connection, repository, identity, pin):
+    """Stop a long overview query once its pinned sources or reader change."""
+    next_check = monotonic() + _BUILD_PIN_CHECK_SECONDS
+    stale = False
+
+    def interrupted():
+        nonlocal next_check, stale
+        now = monotonic()
+        if not stale and now >= next_check:
+            next_check = now + _BUILD_PIN_CHECK_SECONDS
+            try:
+                stale = _pin(repository, identity) != pin
+            except (OSError, ValueError, TypeError):
+                stale = True
+        return int(stale)
+
+    connection.set_progress_handler(interrupted, _BUILD_PIN_CHECK_OPCODES)
+    try:
+        yield
+    finally:
+        connection.set_progress_handler(None, 0)
+        if stale:
+            # Invalidate only this private build. Other readers keep their last
+            # signed navigation snapshot until the worker publishes its successor.
+            raise _CacheUnavailable("The WeChat overview inputs changed during preparation.")
+
+
 def _build(repository, history_identity, pin):
     from .wechat_archive import WechatTimelineProjectionError
     from .wechat_group_names import latest_group_titles
 
     with closing(sqlite3.connect(
         repository.path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
-    )) as connection:
+    )) as connection, _watch_build_inputs(connection, repository, history_identity, pin):
         connection.row_factory = sqlite3.Row
         try:
             table, messages, status = repository._timeline_tables(
@@ -515,6 +546,46 @@ def _resident_detail_identity(value):
     return _resident_identity(value, inode_key="inode")
 
 
+def _ipad_preview_successor(path, previous, current):
+    """An existing signed navigation snapshot may span a private additive publication."""
+    from .wechat_conversation_events import _identity
+
+    if not _resident_identity(current, inode_key="inode") or (
+        previous is not None and not _resident_identity(previous, inode_key="inode")
+    ):
+        return False
+
+    def matches():
+        identity = _identity(path)
+        if os.name == "nt":
+            identity["ctime_ns"] = (file_change_time(path) - 116_444_736_000_000_000) * 100
+        return identity == current and _private_file(path, path.lstat())
+
+    try:
+        if not matches():
+            return False
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+            source.execute("PRAGMA trusted_schema=OFF")
+            if source.execute(
+                "SELECT type FROM sqlite_master WHERE name='archive_info' AND upper(sql) NOT LIKE '%VIRTUAL%'"
+            ).fetchone() != ("table",):
+                return False
+            header = dict(source.execute(
+                "SELECT key,value FROM archive_info WHERE key IN ('format','preview_parent','baseline_sha256',"
+                "'history_partitions_sha256') AND length(value)<=1024"
+            ))
+        return (
+            header.get("format") == "1" and "preview_parent" in header
+            and json.loads(header["preview_parent"]) == previous
+            and all(re.fullmatch(r"[0-9a-f]{64}", header.get(field, "")) for field in (
+                "baseline_sha256", "history_partitions_sha256",
+            ))
+            and matches()
+        )
+    except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+        return False
+
+
 def _preview_pin_matches(previous, current, completion_path, bank_path):
     from .wechat_resource_detail_index import FILENAME as INDEX_FILENAME, MAX_BYTES as MAX_INDEX_BYTES
     from .wechat_resource_details import FILENAME, MAX_BYTES
@@ -539,6 +610,17 @@ def _preview_pin_matches(previous, current, completion_path, bank_path):
     }
     details_path = str(Path(bank_path).with_name(FILENAME))
     detail_index_path = str(Path(bank_path).with_name(INDEX_FILENAME))
+    from .wechat_ipad_supplement import FILENAME as ipad_filename
+
+    ipad_path = str(Path(bank_path).with_name(ipad_filename))
+    if ipad_path in changed:
+        if changed - {ipad_path, bank_path} or not _ipad_preview_successor(
+            Path(ipad_path), old_inputs.get(ipad_path), new_inputs.get(ipad_path),
+        ):
+            return False
+        # The authenticated, body-free navigation can also span a replacement
+        # of the existing Mac overlay. Neither new layer supplies preview rows.
+        changed.remove(ipad_path)
     if changed - {completion_path, bank_path, details_path, detail_index_path}:
         return False
     # These overlays keep the conversation scope intact. The navigation
@@ -554,6 +636,8 @@ def _preview_pin_matches(previous, current, completion_path, bank_path):
         bank_path not in changed
         or _resident_identity(old_inputs.get(bank_path), inode_key="inode")
         and _resident_identity(new_inputs.get(bank_path), inode_key="inode")
+        and (old_inputs.get(ipad_path) == new_inputs.get(ipad_path)
+             or _private_file(Path(bank_path), Path(bank_path).lstat()))
     )
     old_details = old_inputs.get(details_path)
     new_details = new_inputs.get(details_path)

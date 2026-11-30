@@ -1,12 +1,14 @@
 """Global merge leases exclude new and in-flight local refresh publication.
 
-Code version: v1.0.2-codex.0
+Code version: v1.2.0-codex.0
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import multiprocessing
 import os
+from threading import Event, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -68,6 +70,16 @@ def test_absent_guard_probe_does_not_create_runtime_files(tmp_path):
     assert not root.exists()
 
 
+def test_independent_card_update_allows_scans_and_is_excluded_by_a_global_merge(tmp_path):
+    root = tmp_path / "store"
+    wechat_archive_path(root).parent.mkdir(parents=True)
+    with guard.global_refresh_read_guard(root):
+        assert not guard.global_refresh_busy(root)
+    with guard.global_refresh_guard(root), pytest.raises(guard.GlobalRefreshBusy):
+        with guard.global_refresh_read_guard(root):
+            pytest.fail("An independent catalog cannot publish through a global merge.")
+
+
 def test_global_merge_guard_is_cross_process_and_persists_one_lock_inode(tmp_path):
     root = tmp_path / "store"
     path = wechat_archive_path(root).with_name(guard.LOCK_FILENAME)
@@ -84,6 +96,38 @@ def test_global_merge_guard_is_cross_process_and_persists_one_lock_inode(tmp_pat
     assert path.stat().st_ino == inode
     assert guard.global_refresh_busy(root) is False
     _assert_fixed_metadata(path, root)
+
+
+def test_overlapping_probes_do_not_appear_as_a_publisher(tmp_path, monkeypatch):
+    with guard.global_refresh_guard(tmp_path):
+        pass
+    acquired, release = Event(), Event()
+    state = local()
+    verify = guard._verify
+
+    def hold_after_lock(handle, path):
+        verify(handle, path)
+        if getattr(state, "hold", False):
+            state.visits += 1
+            if state.visits == 2:
+                acquired.set()
+                assert release.wait(10)
+
+    def held_probe():
+        state.hold, state.visits = True, 0
+        return guard.global_refresh_busy(tmp_path)
+
+    monkeypatch.setattr(guard, "_verify", hold_after_lock)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        held = pool.submit(held_probe)
+        try:
+            assert acquired.wait(5)
+            assert list(pool.map(guard.global_refresh_busy, [tmp_path] * 4)) == [False] * 4
+        finally:
+            release.set()
+        assert held.result() is False
+        with _foreign_guard(tmp_path):
+            assert list(pool.map(guard.global_refresh_busy, [tmp_path] * 4)) == [True] * 4
 
 
 def _assert_fixed_metadata(path, root):

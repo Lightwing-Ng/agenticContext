@@ -1,13 +1,13 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.3.0-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from __future__ import annotations
 
 
 PHASES = frozenset(
-    {"preparing", "members", "reading", "comparing", "checking", "saving", "verifying", "complete"}
+    {"preparing", "members", "reading", "archive", "comparing", "checking", "saving", "verifying", "complete"}
 )
 COUNTERS = (
     "parts_total",
@@ -16,6 +16,11 @@ COUNTERS = (
     "part_rows_total",
     "part_rows_processed",
     "checked",
+    "reused_rows",
+    "reused_scopes",
+    "reused_scope_sources",
+    "skipped_scope_sources",
+    "repair_dependent_scopes",
     "candidates",
     "skipped_parts",
     "unavailable_parts",
@@ -24,8 +29,31 @@ COUNTERS = (
     "reparsed",
     "conflicts",
 )
-PROGRESS_FIELDS = frozenset({"phase", "partial", "member_snapshot", *COUNTERS})
+PROGRESS_FIELDS = frozenset({
+    "phase", "partial", "member_snapshot", "excluded_reasons",
+    "scope_issue_reasons", "scope_recheck_reasons", *COUNTERS,
+})
+SCOPE_ISSUES = frozenset({
+    "scope_native_table_unavailable", "scope_native_row_budget_exceeded",
+    "scope_archive_timeline_unverified", "scope_projection_failed", "scope_account_binding_unavailable",
+})
+RECHECK_REASONS = frozenset({
+    "new_or_changed_source", "scope_not_previously_complete", "no_valid_previous_receipt",
+    "archive_or_projection_policy_changed", "ambiguous_or_changed_conversation", "source_not_fully_verified",
+})
 MAX_COUNTER = 2**53 - 1
+ROW_EXCLUSION_REASONS = frozenset({
+    "row_app_system_type_conflict",
+    "row_compressed_text_backend_unavailable",
+    "row_missing_authenticated_sender",
+    "row_missing_zstd_dictionary",
+    "row_pat_scope_conflict",
+    "row_projection_rejected",
+    "row_unsupported_server_identifier",
+    "row_unsupported_storage_class",
+    "row_unsupported_typed_projection",
+    "row_wcdb_decode_failure",
+})
 
 FAILED_MESSAGE = "Chat history could not be refreshed safely. Try again shortly."
 ACCOUNT_TIMEOUT_MESSAGE = (
@@ -66,7 +94,7 @@ def publication_failure_message(error):
 
 
 def safe_progress(value, *, require_phase=False):
-    """Project only known enums, booleans, and exact JavaScript-safe counters."""
+    """Project known enums, booleans, counters, and aggregate row exclusions."""
     if not isinstance(value, dict):
         raise ValueError("Refresh progress must be a presentation object.")
     result = {}
@@ -82,6 +110,32 @@ def safe_progress(value, *, require_phase=False):
             if type(counter) is not int or not 0 <= counter <= MAX_COUNTER:
                 raise ValueError("Refresh progress has an invalid counter.")
             result[field] = counter
+    if "excluded_reasons" in value:
+        reasons = value["excluded_reasons"]
+        if (
+            type(reasons) is not dict
+            or not 0 < len(reasons) <= len(ROW_EXCLUSION_REASONS)
+            or any(
+                reason not in ROW_EXCLUSION_REASONS or type(count) is not int
+                or not 0 < count <= MAX_COUNTER
+                for reason, count in reasons.items()
+            )
+            or sum(reasons.values()) != result.get("excluded")
+            or result["excluded"] > result.get("checked", MAX_COUNTER)
+        ):
+            raise ValueError("Refresh progress has invalid row exclusion totals.")
+        result["excluded_reasons"] = dict(reasons)
+    for field, allowed in (("scope_issue_reasons", SCOPE_ISSUES), ("scope_recheck_reasons", RECHECK_REASONS)):
+        if field not in value:
+            continue
+        reasons = value[field]
+        if (type(reasons) is not dict or len(reasons) > len(allowed)
+                or any(key not in allowed or type(number) is not int or not 0 < number <= MAX_COUNTER
+                       for key, number in reasons.items())):
+            raise ValueError("Refresh progress has invalid chat comparison reasons.")
+        if field == "scope_issue_reasons" and sum(reasons.values()) != result.get("skipped_scope_sources", 0):
+            raise ValueError("Refresh progress has inconsistent skipped chat comparison counts.")
+        result[field] = dict(reasons)
     if "partial" in value:
         if type(value["partial"]) is not bool:
             raise ValueError("Refresh progress needs an exact coverage flag.")

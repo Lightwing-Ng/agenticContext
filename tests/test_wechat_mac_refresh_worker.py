@@ -1,6 +1,6 @@
 """Compatible workers keep secret data out of argv and cooperate with cancellation.
 
-Code version: v1.1.2-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from io import BytesIO, StringIO
@@ -315,6 +315,12 @@ def test_progress_reaches_parent_before_child_finishes(tmp_path, monkeypatch):
         "parts_completed": 1,
         "checked": 1200,
         "candidates": 4,
+        "excluded": 3,
+        "excluded_reasons": {"row_missing_zstd_dictionary": 2, "row_wcdb_decode_failure": 1},
+    }
+    finished = {
+        **SUCCESS, "checked": 1200, "partial": True, "excluded": progress["excluded"],
+        "excluded_reasons": progress["excluded_reasons"],
     }
     observed, results, failures = [], [], []
 
@@ -325,7 +331,7 @@ def test_progress_reaches_parent_before_child_finishes(tmp_path, monkeypatch):
             )
             pipe.flush()
             assert release.wait(5)
-            pipe.write(json.dumps(SUCCESS).encode() + b"\n")
+            pipe.write(json.dumps(finished).encode() + b"\n")
             pipe.flush()
         process.returncode = 0
 
@@ -360,7 +366,7 @@ def test_progress_reaches_parent_before_child_finishes(tmp_path, monkeypatch):
         release.set()
         producer.join(5)
         parent.join(5)
-    assert returned.is_set() and not failures and results == [SUCCESS]
+    assert returned.is_set() and not failures and results == [finished]
     assert process.stdin.closed and process.stdout.closed
 
 
@@ -445,6 +451,10 @@ def test_child_emits_changed_safe_progress_frames_and_member_snapshot_result(
         {"phase": "reading", "partial": "false"},
         {"phase": "members", "member_snapshot": "/private/contact-source"},
         {"phase": "reading", "database_path": "/private/key-path"},
+        {"phase": "reading", "excluded": 1, "excluded_reasons": {"/private/key-path": 1}},
+        {"phase": "reading", "excluded": 1, "excluded_reasons": {"row_wcdb_decode_failure": True}},
+        {"phase": "reading", "excluded": 2, "excluded_reasons": {"row_wcdb_decode_failure": 1}},
+        {"phase": "reading", "checked": 1, "excluded": 2, "excluded_reasons": {"row_wcdb_decode_failure": 2}},
     ],
 )
 def test_unsafe_progress_is_never_delivered_and_cancels_owned_worker(

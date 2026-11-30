@@ -1,6 +1,6 @@
 """Application entrypoint for agenticContext."""
 
-# Code version: v1.8.1-codex.0
+# Code version: v1.9.0-codex.0
 
 from __future__ import annotations
 
@@ -48,6 +48,11 @@ def _stop_runtime_services(app: Any) -> None:
             cancel_contact_jobs()
         except Exception as exc:
             LOGGER.error("Could not cancel contact analysis during shutdown: %s", exc)
+    if __name__ == "__main__":
+        completions = sys.modules.get("app.core.wechat_secondary_completions")
+        cancel_completion_jobs = getattr(completions, "cancel_completion_validation_jobs", None)
+        if callable(cancel_completion_jobs):
+            cancel_completion_jobs()
     extensions = getattr(app, "extensions", {})
     runtime_shutdown = (
         extensions.get("runtime_shutdown")

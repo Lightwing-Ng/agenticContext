@@ -1,6 +1,6 @@
 """A completed refresh follows new messages after the verified conversation reloads.
 
-Code version: v1.0.2-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -29,18 +29,19 @@ _REFRESH_STATUS_URL = "/api/browser/wechat/refresh/synthetic-conversation-refres
 
 
 @pytest.mark.parametrize(
-    ("initial_count", "requested_page", "query", "fragment", "follows_latest"),
+    ("initial_count", "requested_page", "query", "fragment", "follows_latest", "added"),
     [
-        pytest.param(100, "1", "", "", True, id="explicit-last-page"),
-        pytest.param(200, None, "", "", True, id="unpaginated-conversation"),
-        pytest.param(200, "1", "", "", False, id="explicit-earlier-page"),
-        pytest.param(200, None, "group", "", False, id="search"),
-        pytest.param(200, None, "", "bookmark", False, id="message-anchor"),
+        pytest.param(100, "1", "", "", True, 19, id="explicit-last-page"),
+        pytest.param(100, "1", "", "", True, 0, id="previous-last-page-updated-by-another-refresh"),
+        pytest.param(200, None, "", "", True, 19, id="unpaginated-conversation"),
+        pytest.param(200, "1", "", "", False, 19, id="explicit-earlier-page"),
+        pytest.param(200, None, "group", "", False, 19, id="search"),
+        pytest.param(200, None, "", "bookmark", False, 19, id="message-anchor"),
     ],
 )
 def test_refresh_restores_the_result_after_the_saved_view_is_ready(
     tmp_path, monkeypatch, disposable_browser, refresh_keys,
-    initial_count, requested_page, query, fragment, follows_latest,
+    initial_count, requested_page, query, fragment, follows_latest, added,
 ):
     updated_count = initial_count + 19
     original = make_archive(tmp_path / "original", repeated=initial_count)
@@ -100,15 +101,17 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
         def complete_refresh(route):
             import_wechat_archive(updated, store)
             route.fulfill(json={
-                "state": "succeeded", "added": 19, "total": updated_count, "partial": True,
+                "state": "succeeded", "added": added, "total": updated_count, "partial": True,
                 "skipped_parts": 1, "unavailable_parts": 2, "excluded": 3,
+                **({"excluded_reasons": {"row_missing_zstd_dictionary": 2, "row_missing_authenticated_sender": 1}}
+                   if follows_latest else {}),
             })
 
         page.route("**" + _REFRESH_STATUS_URL, complete_refresh)
         refresh.click()
         expect(page.locator("[data-wechat-read-pending]")).to_be_visible()
         assert phase.entered.wait(timeout=5)
-        assert page.evaluate("history.state.agenticContextWechatRefreshV1.added") == 19
+        assert page.evaluate("history.state.agenticContextWechatRefreshV1.added") == added
         expected_scope = dict(scope)
         if follows_latest:
             expected_scope["page"] = str(initial_count // 100 + 1)
@@ -126,19 +129,64 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
         assert (previous_last_message in message_ids) != follows_latest
         banner = page.locator("[data-wechat-refresh-banner]")
         expect(banner.locator("[data-wechat-refresh-title]")).to_have_text(
-            "Chat history partly refreshed"
+            "Chat history refresh finished with exceptions"
         )
-        expect(banner.locator("[data-wechat-refresh-copy]")).to_have_text(
-            f"Added 19 messages. The conversation now contains {updated_count} messages. "
-            "1 source could not be verified. 2 additional sources need verified keys. "
-            "3 records could not be processed."
-        )
+        expected_metrics = [
+            "Added 19 messages." if added else "No new messages were added.",
+            f"The conversation {'now contains' if added else 'contains'} {updated_count} messages.",
+            "1 source could not be verified.",
+            "2 additional sources need verified keys.",
+            "3 records could not be processed.",
+        ]
+        if follows_latest:
+            expected_metrics.extend([
+                "2 records required an unavailable compression dictionary.",
+                "1 record had an unverified sender.",
+            ])
+        expect(banner.get_by_role("listitem")).to_have_text(expected_metrics)
+        latest = banner.get_by_role("link", name="Open latest messages")
+        if not follows_latest and not query:
+            expect(latest).to_be_visible()
+            target = parse_qs(urlsplit(latest.get_attribute("href")).query)
+            assert target["page"] == [str(initial_count // 100 + 1)]
+            assert target["session"] == [session]
+            assert target["account"] == [account]
+        else:
+            expect(latest).to_have_count(0)
         if follows_latest:
             page.wait_for_function("""() => {
                 const port = document.querySelector('[data-chat-scrollport]');
                 return port.scrollTop > 0 && port.scrollHeight - port.clientHeight - port.scrollTop < 2;
             }""")
+        if follows_latest and added and requested_page == "1":
+            # Deliver a font metric change after the first successful tail scroll.
+            # A completed page can reflow again while the reader is using it.
+            port = page.locator("[data-chat-scrollport]")
+            last_text = messages.last.locator(".wechat-message-text").last
+            height = port.evaluate("element => element.scrollHeight")
+            last_text.evaluate("element => { element.style.lineHeight = '180px'; }")
+            assert port.evaluate("element => element.scrollHeight") > height + 50
+            page.wait_for_function("""() => {
+                const port = document.querySelector('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop < 2;
+            }""")
+            port.press("PageUp")
+            page.wait_for_function("""() => {
+                const port = document.querySelector('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop > 100;
+            }""")
+            assert last_text.evaluate("""async element => {
+                element.style.lineHeight = '280px';
+                await new Promise(requestAnimationFrame);
+                await new Promise(requestAnimationFrame);
+                const port = element.closest('[data-chat-scrollport]');
+                return port.scrollHeight - port.clientHeight - port.scrollTop > 100;
+            }""")
         assert page.evaluate("history.state") == {"unrelated": "preserved"}
+        if requested_page == "1" and not follows_latest:
+            latest.click()
+            expect(messages).to_have_count(19)
+            assert parse_qs(urlsplit(page.url).query)["page"] == [str(initial_count // 100 + 1)]
     finally:
         controlled.release_all()
         context.close()

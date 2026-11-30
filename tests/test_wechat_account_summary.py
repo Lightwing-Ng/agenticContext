@@ -1,9 +1,11 @@
 """Account lists consume only a verified shard of the current publication.
 
-Code version: v1.3.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from contextlib import closing
+import hashlib
+import json
 import sqlite3
 from threading import Event
 import time
@@ -14,11 +16,13 @@ import pytest
 from app.core.storage import wechat_summary_read as summary
 from app.core.storage.wechat_summary_worker import WechatSummaryWorker
 from app.core.wechat_archive import WechatArchiveRepository, _file_identity, _identifier
-from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
+from app.core.wechat_contacts import canonical_contact_id, contact_registry_path, initialize_contact_registry
+from app.core.wechat_display_names import display_names_path
 from app.core.wechat_history_browser import query_wechat_history
 from app.web.wechat_read_routes import (
     WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
 )
+from app.web.wechat_refresh_routes import WECHAT_REFRESH_EXTENSION
 from tests import test_wechat_browser_snapshot as snapshot_tests
 from tests import test_wechat_session_csv as session_tests
 from tests.test_wechat_context_links import context_link_fixture
@@ -235,6 +239,77 @@ def test_previous_shard_retains_preview_rules_and_hides_message_previews(snapsho
     assert summary.read_account_summary(snapshot_store.store, **scope, previous=True) is None
 
 
+def test_primary_summary_shows_only_selected_primary_rows_without_previews(snapshot_store, monkeypatch):
+    repository = snapshot_store.repository
+    selected_partition = snapshot_tests.fixtures.NATIVE
+    owner = _ACCOUNT.removeprefix("account:")
+    foreign_owner = "wxid_synthetic_other"
+    foreign_account = f"account:{foreign_owner}"
+    foreign_partition = "ios-" + hashlib.md5(foreign_owner.encode(), usedforsecurity=False).hexdigest()
+    with closing(sqlite3.connect(repository.path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO partitions VALUES(?,?,?,?,?,?,?,?)",
+            (foreign_partition, foreign_account, foreign_owner, "Other", "Verified archive ID", "iPad archive", "", ""),
+        )
+        conversations = (
+            (selected_partition, _ACCOUNT, "Direct original 1", "direct", 1),
+            (selected_partition, _ACCOUNT, "Direct original 2", "direct", 2),
+            (selected_partition, _ACCOUNT, "Primary group", "group", 4),
+            (foreign_partition, foreign_account, "Other account", "direct", 5),
+            (foreign_partition, _ACCOUNT, "Wrong partition", "direct", 6),
+        )
+        connection.executemany(
+            "INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(f"wechat:{order:064x}", partition, account, "wxid_peer", title, kind,
+              order, order, order, "", "", "Hidden original preview")
+             for partition, account, title, kind, order in conversations],
+        )
+
+    viewer_name = "Current account name"
+    display_names_path(snapshot_store.store).write_text(json.dumps({
+        "schema_version": 1,
+        "contacts": {canonical_contact_id(owner, authority="native_account_owner"): viewer_name},
+    }), encoding="utf-8")
+
+    def optional_read(*_args, **_kwargs):
+        pytest.fail("Primary-only navigation opened an optional source.")
+
+    monkeypatch.setattr(summary, "WechatMacResourceResolver", optional_read)
+    monkeypatch.setattr(summary.snapshot, "_read_signing_key", optional_read)
+    monkeypatch.setattr(summary, "CHAT_HISTORY_PAGE_SIZE", 1)
+    for index, title in enumerate(("Direct original 2", "Direct original 1"), 1):
+        page = summary.read_primary_account_summary(
+            snapshot_store.store, account=_ACCOUNT, chat_kind="direct", sort="newest", page=index,
+        )
+        assert page.current_page == index
+        assert page.total_pages == page.total_count == 2
+        assert page.messaging["primary_archive_only"] is True
+        assert page.messaging["message_count"] == 3
+        assert {row["key"] for row in page.messaging["accounts"]} == {_ACCOUNT}
+        assert {row["key"]: row["viewer_name"] for row in page.messaging["account_options"]} == {
+            _ACCOUNT: f"{viewer_name} · {owner[-6:]}", foreign_account: "",
+        }
+        assert not page.items and len(page.sessions) == 1
+        assert page.sessions[0].conversation_title == title
+        assert page.sessions[0].latest_message == ""
+        assert page.sessions[0].messaging["account_id"] == owner
+        assert page.sessions[0].messaging["account_label"] == "Native"
+        assert page.sessions[0].messaging["viewer_account_label"] == f"{viewer_name} · {owner[-6:]}"
+
+
+def test_primary_summary_rejects_unpublished_or_replaced_primary_archive(snapshot_store, monkeypatch):
+    history = snapshot_store.repository.path
+    sidecar = history.with_name(history.name + "-wal")
+    parameters = dict(account=_ACCOUNT, sort="newest", page=1)
+    sidecar.touch()
+    assert summary.read_primary_account_summary(snapshot_store.store, **parameters) is None
+    sidecar.unlink()
+    identity = summary._primary_account_summary_pin(snapshot_store.store)
+    changing = iter((identity, {**identity, "inode": identity["inode"] + 1}))
+    monkeypatch.setattr(summary, "_primary_account_summary_pin", lambda _root: next(changing))
+    assert summary.read_primary_account_summary(snapshot_store.store, **parameters) is None
+
+
 def test_worker_republishes_a_verified_shard_after_archive_changes(snapshot_store):
     root = snapshot_store.store
     # Give the worker's own connection the real source path, without preparing a
@@ -264,8 +339,9 @@ def test_worker_republishes_a_verified_shard_after_archive_changes(snapshot_stor
     ("chat_kind", "expected_kinds"),
     (("direct", {"direct"}), ("group", {"group"}), ("all", {"direct", "group"})),
 )
+@pytest.mark.parametrize("available", (True, False))
 def test_http_miss_waits_for_worker_and_never_falls_back_to_global_read(
-    session_app, monkeypatch, chat_kind, expected_kinds,
+    session_app, monkeypatch, chat_kind, expected_kinds, available,
 ):
     app, root = session_app
     worker = app.extensions[WECHAT_SUMMARY_EXTENSION]
@@ -292,8 +368,28 @@ def test_http_miss_waits_for_worker_and_never_falls_back_to_global_read(
     )
     client = app.test_client()
     try:
-        pending = BeautifulSoup(client.get(url).data, "html.parser").select_one("[data-wechat-read-pending]")
+        refresh_checks = []
+        def account_available(owner):
+            refresh_checks.append(owner)
+            return available
+
+        monkeypatch.setattr(app.extensions[WECHAT_REFRESH_EXTENSION], "account_available", account_available)
+        preview_document = BeautifulSoup(client.get(url).data, "html.parser")
+        pending = preview_document.select_one("[data-wechat-read-pending]")
         assert pending["data-state"] == "running"
+        assert pending["data-wechat-read-primary-preview"] == "true"
+        assert pending["data-wechat-read-account-preview"] == "true"
+        primary_preview = pending.select_one("[data-wechat-read-preview]")
+        assert primary_preview.select_one("[data-wechat-primary-archive-only]")
+        assert "last verified snapshot" not in primary_preview.get_text(" ", strip=True)
+        rows = primary_preview.select("tr[data-chat-session-id]")
+        assert rows and {row["data-wechat-account"] for row in rows} == {account}
+        assert {row["data-wechat-conversation-kind"] for row in rows} == expected_kinds
+        assert preview_document.select_one(".wechat-read-skeleton, [data-chat-message-id]") is None
+        button = preview_document.select_one("[data-wechat-account-refresh]")
+        assert button.has_attr("disabled") is (not available)
+        assert (button["title"] == "Refresh WeChat account") is available
+        assert refresh_checks == [account.removeprefix("account:")]
         assert client.get(pending["data-status-url"]).json["state"] == "running"
         with closing(sqlite3.connect(repository.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
             assert summary.snapshot.load_conversation_snapshot(
@@ -308,6 +404,8 @@ def test_http_miss_waits_for_worker_and_never_falls_back_to_global_read(
         assert client.get(pending["data-status-url"]).json["state"] == "succeeded"
         html = BeautifulSoup(client.get(url).data, "html.parser")
         assert html.select_one("[data-wechat-read-pending]") is None
+        assert html.select_one("[data-wechat-account-refresh]").has_attr("disabled") is (not available)
+        assert refresh_checks == [account.removeprefix("account:")] * 2
         rows = html.select("tr[data-chat-session-id]")
         assert rows and {row["data-wechat-account"] for row in rows} == {account}
         assert {row["data-wechat-conversation-kind"] for row in rows} == expected_kinds
@@ -337,6 +435,8 @@ def test_failed_account_view_keeps_only_the_authenticated_preview(session_app, m
         with closing(sqlite3.connect(contacts)) as connection, connection:
             connection.execute("CREATE TABLE replaced_registry_fixture (value TEXT)")
     monkeypatch.setattr(summary.snapshot, "_code_fingerprint", lambda: "reader-update")
+    if preview != "signed":
+        monkeypatch.setattr(summary, "_primary_partitions", lambda _connection: {})
 
     release = Event()
 
@@ -387,6 +487,65 @@ def test_failed_account_view_keeps_only_the_authenticated_preview(session_app, m
         wait_until_failed(retried["status_url"])
         _, after_retry = saved_view("failed")
         assert after_retry == previous
+    finally:
+        release.set()
+        app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("replace_during_wait", (False, True))
+def test_scoped_wait_retains_signed_preview_through_an_extended_rebuild(session_app, monkeypatch, replace_during_wait):
+    from app.web import local_resource_routes as routes
+
+    app, root = session_app
+    repository = WechatArchiveRepository(root)
+    with closing(sqlite3.connect(contact_registry_path(root))) as connection, connection:
+        initialize_contact_registry(connection)
+    identity = _file_identity(repository.path)
+    def publish():
+        with closing(sqlite3.connect(repository.path)) as connection:
+            assert summary.snapshot.load_conversation_snapshot(repository, connection, identity)
+        assert summary.publish_account_summaries(repository, identity)
+    publish()
+    version = ["reader-update"]
+    monkeypatch.setattr(summary.snapshot, "_code_fingerprint", lambda: version[0])
+    worker = app.extensions[WECHAT_SUMMARY_EXTENSION]
+    monkeypatch.setattr(type(worker), "active", property(lambda _: True))
+    monkeypatch.setattr(routes, "_ACCOUNT_SUMMARY_WAIT_SECONDS", 0)
+    deadline_passed, release = Event(), Event()
+    def worker_state():
+        if deadline_passed.is_set():
+            release.wait(3)
+        deadline_passed.set()
+        return "ready" if release.is_set() else "running"
+    monkeypatch.setattr(worker, "wait_for_publication", worker_state)
+    client = app.test_client()
+    params = {"view": "text", "source": "wechat", "session_view": 1, "account": "account:wxid_account_a"}
+    try:
+        html = BeautifulSoup(client.get("/browser", query_string=params).data, "html.parser")
+        panel = html.select_one("[data-wechat-read-account-preview]")
+        assert panel is not None and not panel.has_attr("data-wechat-read-primary-preview")
+        assert deadline_passed.wait(3)
+        assert client.get(panel["data-status-url"]).json["state"] == "running"
+        if replace_during_wait:
+            version[0] = "new-publication"
+        publish()
+        release.set()
+        deadline = time.monotonic() + 3
+        while client.get(panel["data-status-url"]).json["state"] == "running":
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        if replace_during_wait:
+            stale = client.get(panel["data-status-url"]).json
+            assert (stale["state"], stale["reason"]) == ("failed", "source_generation_changed")
+            replacement = client.post(stale["retry_url"]).json
+            assert replacement["task_id"] != stale["task_id"]
+            while client.get(replacement["status_url"]).json["state"] == "running":
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            assert client.get(replacement["status_url"]).json["state"] == "succeeded"
+        ready = BeautifulSoup(client.get("/browser", query_string=params).data, "html.parser")
+        assert not ready.select("[data-wechat-primary-archive-only], [data-wechat-read-pending]")
+        assert ready.select("[data-chat-session-id]")
     finally:
         release.set()
         app.extensions["runtime_shutdown"]()

@@ -1,12 +1,14 @@
 """Publish and read authenticated, account-scoped WeChat conversation summaries.
 
-Code version: v1.2.2-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from contextlib import closing
 import hashlib
 import hmac
+import json
 import math
+import os
 import sqlite3
 
 from .. import wechat_browser_snapshot as snapshot
@@ -15,8 +17,9 @@ from ..chat_history_browser import CHAT_HISTORY_PAGE_SIZE, ChatHistoryPage, Chat
 from ..wechat_archive import (
     WechatArchiveRepository, _HTML_COMPLETION_SUFFIX, _file_identity, _html_group_supplements,
 )
-from ..wechat_contacts import classify_wechat_identifier
-from ..wechat_display_names import WechatDisplayNames
+from ..wechat_contacts import canonical_contact_id, classify_wechat_identifier
+from ..wechat_browser_read import _state
+from ..wechat_display_names import WechatDisplayNames, display_names_path
 from ..wechat_mac_resources import WechatMacResourceResolver
 from ..wechat_secondary_completions import FILENAME as COMPLETIONS_FILENAME
 
@@ -24,6 +27,7 @@ from ..wechat_secondary_completions import FILENAME as COMPLETIONS_FILENAME
 SUMMARY_VERSION = 2
 MANIFEST = "direct-summary-manifest.snapshot"
 ACCOUNT_SUMMARY_KINDS = frozenset({"all", "direct", "group", "unclassified"})
+_MAX_PRIMARY_ACCOUNTS = 1_024
 _ASCII_NOCASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _KIND_LABELS = {"direct": "Private chat", "group": "Group chat", "unclassified": "Unclassified chat"}
 _PARTITION_FIELDS = (
@@ -152,7 +156,10 @@ def _group_supplements(repository, account, rows, manifest):
         return _html_group_supplements(connection, table, account)
 
 
-def _page(root, account, chat_kind, sort, page, rows, manifest, deltas, supplements, *, previous):
+def _page(
+    root, account, chat_kind, sort, page, rows, manifest, deltas, supplements,
+    *, previous, primary_only=False,
+):
     partitions = {
         row[4]: dict(zip(_PARTITION_FIELDS, row, strict=True)) for row in manifest["partitions"]
     }
@@ -182,8 +189,12 @@ def _page(root, account, chat_kind, sort, page, rows, manifest, deltas, suppleme
         for partition in partitions.values()
     ]
     display_names = WechatDisplayNames(root)
-    mac_resources = WechatMacResourceResolver(root)
-    projected, options = display_names.project_accounts(accounts)
+    mac_resources = None if primary_only else WechatMacResourceResolver(root)
+    projected, options = display_names.project_accounts(
+        manifest["account_options"] if primary_only else accounts,
+    )
+    if primary_only and account:
+        projected = tuple(row for row in projected if row["key"] == account)
     sessions = []
     for row in rows[(current - 1) * size : current * size]:
         raw = dict(zip(snapshot._COLUMNS, row, strict=True))
@@ -199,8 +210,9 @@ def _page(root, account, chat_kind, sort, page, rows, manifest, deltas, suppleme
         messaging.update(
             conversation_kind_label="Official account" if official else _KIND_LABELS.get(kind, "Unclassified chat"),
             viewer_account_label=display_names.account_label(messaging, verified_accounts=accounts),
-            mac_account_mapping=mac_resources.account_mapping(partition["account_id"] or ""),
         )
+        if mac_resources is not None:
+            messaging["mac_account_mapping"] = mac_resources.account_mapping(partition["account_id"] or "")
         if supplement := supplements.get(raw["id"]):
             messaging["html_supplement"] = supplement
         sessions.append(ChatHistorySession(
@@ -219,6 +231,7 @@ def _page(root, account, chat_kind, sort, page, rows, manifest, deltas, suppleme
             "message_count": 0 if previous else sum(map(count, rows)), "source_snapshots": {},
             "resource_index_status": manifest["resource_status"],
             "resource_index_accounts": tuple(resource_accounts) if resource_accounts is not None else None,
+            **({"primary_archive_only": True} if primary_only else {}),
         },
     )
 
@@ -227,6 +240,94 @@ def account_summary_pin(root):
     """Pin the exact archive publication without opening any message database."""
     repository = WechatArchiveRepository(root)
     return snapshot._pin(repository, _file_identity(repository.path))
+
+
+def account_summary_page_pin(root):
+    """Include current display names in the identity of a rendered account page."""
+    return json.dumps((account_summary_pin(root), _state(display_names_path(root))), sort_keys=True)
+
+
+def _primary_account_summary_pin(root):
+    """Pin only the published, local primary archive for a navigation read."""
+    history = WechatArchiveRepository(root).path
+    identity = events._identity(history)
+    if os.name == "nt":
+        identity["ctime_ns"] = snapshot.file_change_time(history)
+    return identity
+
+
+def _primary_partitions(connection):
+    """Read only bounded primary provenance for native account navigation."""
+    partitions = {}
+    for index, row in enumerate(connection.execute(
+        "SELECT account_key,account_label,identity_status,account_id,id,source_label,source_file "
+        "FROM main.partitions WHERE identity_status='Verified archive ID' "
+        "ORDER BY account_label COLLATE NOCASE,id LIMIT ?", (_MAX_PRIMARY_ACCOUNTS + 1,),
+    )):
+        if index == _MAX_PRIMARY_ACCOUNTS:
+            raise ValueError("The primary archive exceeds its account navigation budget.")
+        key, label, _, owner, partition_id = row[:5]
+        if not isinstance(owner, str) or not isinstance(label, str) or key != f"account:{owner}":
+            continue
+        try:
+            canonical_contact_id(owner, authority="native_account_owner")
+        except ValueError:
+            continue
+        if partition_id == "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest():
+            partitions[key] = row
+    return partitions
+
+
+def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct"):
+    """List one verified native account's archived conversations without overlays."""
+    if (
+        chat_kind not in ACCOUNT_SUMMARY_KINDS
+        or not isinstance(account, str)
+        or not account.startswith("account:")
+    ):
+        return None
+    history = WechatArchiveRepository(root).path
+    try:
+        pin = _primary_account_summary_pin(root)
+        with closing(sqlite3.connect(
+            history.resolve().as_uri() + "?mode=ro&immutable=1", uri=True,
+        )) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            partitions = _primary_partitions(connection)
+            partition = partitions.get(account)
+            if partition is None:
+                return None
+            kind_filter = "" if chat_kind == "all" else " AND kind=?"
+            native = partition[4]
+            scope = (native, account) if chat_kind == "all" else (native, account, chat_kind)
+            columns = ",".join(snapshot._COLUMNS[:-1])
+            rows, byte_count = [], 0
+            for raw in connection.execute(
+                f"SELECT {columns},'' FROM main.conversations WHERE partition_id=? AND account_key=?"
+                + kind_filter + " LIMIT ?", (*scope, snapshot.MAX_ROWS + 1),
+            ):
+                row = list(raw)
+                if not snapshot._valid_row(row):
+                    return None
+                byte_count += len(snapshot._json(row))
+                if len(rows) >= snapshot.MAX_ROWS or byte_count > snapshot.MAX_SNAPSHOT_BYTES:
+                    return None
+                rows.append(row)
+        manifest = {
+            "partitions": [partition], "resource_status": "absent", "resource_index_accounts": None,
+            "account_options": tuple(
+                dict(zip(_PARTITION_FIELDS[:5], row[:5], strict=True)) for row in partitions.values()
+            ),
+        }
+        result = _page(
+            root, account, chat_kind, sort, page, rows, manifest, {}, {},
+            previous=False, primary_only=True,
+        )
+        if _primary_account_summary_pin(root) == pin:
+            return result
+    except (OSError, ValueError, TypeError, RecursionError, sqlite3.DatabaseError):
+        pass
+    return None
 
 
 def read_account_summary(root, *, account, sort, page, chat_kind="direct", previous=False):

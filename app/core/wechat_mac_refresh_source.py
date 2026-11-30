@@ -1,6 +1,6 @@
 """Read configured Mac WeChat sources into authenticated memory-only snapshots.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ MAX_KEY_RECORDS = 512
 MAX_NAMES = 1_000_000
 _DATABASE = re.compile(r"db_storage/message/message_[0-9]+\.db")
 _DIRECTORY = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+_ACCOUNT_DIRECTORY_SUFFIX = re.compile(r"[0-9a-fA-F]{4}")
 _HEX_KEY = re.compile(r"[0-9a-fA-F]{64}")
 _GROUP_SUFFIXES = ("", "-wal", "-shm", "-journal")
 
@@ -62,6 +63,9 @@ class RefreshIssue(StrEnum):
     MESSAGE_BUDGET = "This conversation's new records exceed the per-refresh message size limit."
     DISK_SPACE = STORAGE_FAILURE_MESSAGE
     ARCHIVE_CHANGED = "The WeChat archive changed during refresh. Try again after it finishes updating."
+    ARCHIVE_VERIFICATION_REQUIRED = (
+        "The existing WeChat archive needs source verification before it can be refreshed."
+    )
     VIEW_UNAVAILABLE = "The refreshed conversation is temporarily unavailable. Reopen it and try again."
 
 
@@ -218,6 +222,24 @@ def read_stable(path, maximum, *, private=False):
     return raw
 
 
+def _valid_native_component(value):
+    return (
+        isinstance(value, str)
+        and value not in {".", ".."}
+        and _DIRECTORY.fullmatch(value) is not None
+    )
+
+
+def matches_native_account_directory(account_id, account_directory):
+    """Recognize the exact account directory or its standard macOS suffix."""
+    if not _valid_native_component(account_id) or not _valid_native_component(account_directory):
+        return False
+    base, _, suffix = account_directory.rpartition("_")
+    return account_directory == account_id or (
+        base == account_id and _ACCOUNT_DIRECTORY_SUFFIX.fullmatch(suffix) is not None
+    )
+
+
 class KeyRegistry:
     """Keep key discovery local, bounded and separate from browser-visible state."""
 
@@ -239,9 +261,11 @@ class KeyRegistry:
             )
         )
 
-    def references(self, account_id, *, load_keys=False):
-        if not isinstance(account_id, str) or _DIRECTORY.fullmatch(account_id) is None:
+    def references(self, account_id, *, load_keys=False, account_directory=None):
+        if not _valid_native_component(account_id):
             return []
+        if account_directory is not None and not _valid_native_component(account_directory):
+            raise RefreshError("A native message directory is invalid.")
         if not self.key_root.is_dir():
             return []
         _checked_path(self.key_root)
@@ -250,7 +274,7 @@ class KeyRegistry:
             raise RefreshError(
                 "The configured key registry exceeds its bounded file budget."
             )
-        references = {}
+        references, configured_keys = {}, {}
         records = 0
         for path in files:
             raw = read_stable(path, MAX_VAULT_BYTES, private=True)
@@ -263,19 +287,27 @@ class KeyRegistry:
                         "The configured key registry exceeds its row budget."
                     )
                 row = json.loads(line)
-                directory = (
-                    row.get("account_directory") if isinstance(row, dict) else None
-                )
-                relative = row.get("relative_path") if isinstance(row, dict) else None
-                if (
-                    not isinstance(directory, str)
-                    or directory != account_id
-                    and not directory.startswith(account_id + "_")
-                    or not isinstance(relative, str)
-                    or _DATABASE.fullmatch(relative) is None
+                if not isinstance(row, dict):
+                    continue
+                directory = row.get("account_directory")
+                relative = row.get("relative_path")
+                if account_directory is not None and directory != account_directory:
+                    continue
+                if not isinstance(relative, str) or _DATABASE.fullmatch(relative) is None:
+                    continue
+                if "archive_account_id" in row:
+                    declared_account = row["archive_account_id"]
+                    if declared_account != account_id and account_directory is None:
+                        continue
+                    if not matches_native_account_directory(declared_account, directory):
+                        raise RefreshError("A configured key lost its explicit account binding.")
+                    if declared_account != account_id:
+                        raise RefreshError("A configured key belongs to another archive account.")
+                elif not isinstance(directory, str) or (
+                    directory != account_id and not directory.startswith(account_id + "_")
                 ):
                     continue
-                if _DIRECTORY.fullmatch(directory) is None:
+                if not _valid_native_component(directory):
                     raise RefreshError("A configured account directory is invalid.")
                 expected = self.native_root / directory / relative
                 key = row.get("enc_key")
@@ -290,29 +322,72 @@ class KeyRegistry:
                     )
                 _checked_path(expected)
                 identity(expected)
-                reference = KeyReference(
+                normalized = key.lower()
+                if configured_keys.setdefault(expected, normalized) != normalized:
+                    raise RefreshError("Configured database keys conflict.")
+                references[expected] = KeyReference(
                     account_id,
                     directory,
                     relative,
                     expected,
                     bytes.fromhex(key) if load_keys else None,
                 )
-                previous = references.get(expected)
-                if previous is not None and load_keys and previous.key != reference.key:
-                    raise RefreshError("Configured database keys conflict.")
-                references[expected] = reference
         return list(references.values())
+
+    def message_databases(self, account_directory: str) -> tuple[Path, ...]:
+        """List resident message shards under one exact native account directory."""
+        if not _valid_native_component(account_directory):
+            raise RefreshError("A native message directory is invalid.")
+        directory = self.native_root / account_directory / "db_storage/message"
+        try:
+            _checked_path(directory)
+            entries = list(directory.iterdir())
+        except FileNotFoundError:
+            return ()
+        databases = []
+        for path in entries:
+            if _DATABASE.fullmatch("db_storage/message/" + path.name) is not None:
+                identity(path)
+                databases.append(path)
+        return tuple(sorted(databases))
 
     def missing_database_count(self, references):
         configured = {reference.database_path for reference in references}
-        missing = 0
-        for directory in {reference.database_path.parent for reference in references}:
-            _checked_path(directory)
-            for path in directory.glob("message_*.db"):
-                if _DATABASE.fullmatch("db_storage/message/" + path.name) is not None:
-                    identity(path)
-                    missing += path not in configured
-        return missing
+        return sum(
+            path not in configured
+            for directory in {reference.account_directory for reference in references}
+            for path in self.message_databases(directory)
+        )
+
+    def unconfigured_directory_database_count(self, account_ids, references):
+        """Count resident shards in matched directories without registry references.
+
+        Directory names are inventory hints. They grant no source ownership or
+        permission to use a shard in refresh or publication.
+        """
+        configured = {reference.account_directory for reference in references}
+        owners = set(account_ids)
+        try:
+            candidates = list(_checked_path(self.native_root).iterdir())
+        except (OSError, RefreshError):
+            return 0
+        count = 0
+        for entry in candidates:
+            name = entry.name
+            if name in configured:
+                continue
+            base, _, suffix = name.rpartition("_")
+            matches = int(name in owners) + int(
+                base in owners and _ACCOUNT_DIRECTORY_SUFFIX.fullmatch(suffix) is not None
+            )
+            if matches != 1:
+                continue
+            try:
+                count += len(self.message_databases(name))
+            except (OSError, RefreshError):
+                # A candidate may disappear or be non-resident on a live source.
+                continue
+        return count
 
 
 def read_database(reference, *, check_cancel=None):

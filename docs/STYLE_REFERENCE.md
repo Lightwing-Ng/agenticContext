@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.18-codex.0`
+Documentation version: `v1.38.19-codex.0`
 
 ## Authority
 
@@ -136,6 +136,9 @@ compact sidebar overlay hides both actions through the same visibility boundary.
 Refreshing reuses the shared waiting card and result notice. When new messages are
 added from an unfiltered conversation link without a page number, or from the
 unfiltered last page, the conversation opens at the end of the new last page.
+This also applies when another refresh has already saved the new messages since
+that page was displayed. On an unfiltered historical page, the completed refresh
+offers an Open latest messages link using the verified conversation's pagination.
 Message anchors and contact-return checkpoints take precedence.
 Other refreshes retain the exact URL and existing history checkpoints. The result
 notice stays pending until the verified conversation is displayed and lists gaps in

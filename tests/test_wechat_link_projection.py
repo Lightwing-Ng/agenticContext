@@ -1,6 +1,6 @@
 """Subtype-5 link labels retain direct source roles and native source pins.
 
-Code version: v1.0.1-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from copy import deepcopy
@@ -159,7 +159,7 @@ def test_bank_rejects_unbounded_or_conflicting_label_metadata(bank_archive, dama
         bank._validate_packet(packet, {OWNER})
 
 
-@pytest.mark.parametrize("code_version", ["v1.2.0-codex.0", "v1.2.1-codex.0"])
+@pytest.mark.parametrize("code_version", ["v1.2.0-codex.0", "v1.2.1-codex.0", "v1.5.2-codex.0"])
 def test_link_metadata_support_keeps_existing_schema_three_banks_readable(
     bank_archive, code_version
 ):
@@ -174,3 +174,42 @@ def test_link_metadata_support_keeps_existing_schema_three_banks_readable(
         metadata = bank._validate_bank(connection, bank_archive.history)
     assert metadata["schema_version"] == "3"
     assert metadata["code_version"] == code_version
+
+
+@pytest.mark.parametrize("url", ["https://b23.tv/abcd123", "https://www.bilibili.com/video/BV1234567890"])
+def test_verified_video_share_keeps_an_inert_source_title_through_refresh_and_presentation(bank_archive, url):
+    from app.core.wechat_resources import present_resource
+
+    payload = BODY.replace("<type>5</type>", "<type>4</type>").replace(
+        "https://example.invalid/private-article", url + "?token=private#private",
+    )
+    result = _project(payload, subtype=4)
+    resource = result["resource"]
+    assert resource["public_video_share"] == "bilibili" and resource["safe_title"] == "Literal & source title"
+    assert result["content_sha256"] == hashlib.sha256(payload.encode()).hexdigest()
+    assert not any("url" in key for key in resource) and "private" not in repr(resource)
+    packet = deepcopy(bank_archive.group)
+    packet["messages"].append(result)
+    fixtures._publish(bank_archive, packets=[packet], name="verified-video-share")
+    page = query_wechat_history(bank_archive.root, session=bank_archive.group_session, persist_event_cache=False)
+    item = next(item for item in page.items if item.messaging["provenance"].get("macos_recovery", {}).get("local_id") == 57)
+    resource = item.messaging["resource"]
+    assert resource["is_link"] and not resource["can_reveal"]
+    assert (resource["label"], resource["publisher_name"]) == ("Literal & source title", "Original publisher")
+    prior = {"kind": "app", "availability": "metadata_only", "app_subtype": "4",
+             "app_metadata_version": "1", "safe_title": "Previously visible title"}
+    prior_card = present_resource(prior, None)
+    assert prior_card["label"] == "Previously visible title" and not prior_card.get("is_link")
+
+
+@pytest.mark.parametrize("details", [
+    "<url>https://example.invalid/abcd</url>",
+    "<url>https://b23.tv/abcd</url><url>https://b23.tv/bcde</url>",
+    "<url>https://b23.tv/abcd</url><appattach><attachid>native-file</attachid></appattach>",
+    "<url>https://b23.tv/abcd</url><appattach><totallen>1000</totallen></appattach>",
+])
+def test_unverified_subtype_four_retains_its_normal_resource_rules(details):
+    payload = "<msg><appmsg><type>4</type><title>Title</title>" + details + "</appmsg></msg>"
+    metadata = _app_metadata(payload, False, False)
+    assert metadata["kind"] == "video" and "availability" not in metadata and "public_video_share" not in metadata
+    assert "public_video_share" not in _project(payload, subtype=4)["resource"]

@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.15.7-codex.0
+Code version: v1.17.3-codex.0
 """
 
 from __future__ import annotations
@@ -42,8 +42,8 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.15.7-codex.0"
-WRITER_VERSION = "v1.5.1-codex.0"
+CODE_VERSION = "v1.17.1-codex.0"
+WRITER_VERSION = "v1.6.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
 MAX_PACKET_MESSAGES = 100_000
@@ -86,6 +86,7 @@ _SIGNATURE_FIELDS = (
 _LINK_LABEL_FIELDS = ("safe_title", "publisher_name", "app_name")
 _APP_LABEL_FIELDS = (
     "safe_title",
+    "public_video_share",
     "app_name",
     "app_name_source",
     "publisher_name",
@@ -235,10 +236,8 @@ def _inputs(history):
     return result
 
 
-def _name_proof(value, expected_user=None, expected_row=None):
-    if not isinstance(value, dict) or set(value) != {"row", "row_sha256"}:
-        raise ValueError("Mac recovery requires an exact authenticated Name2Id row.")
-    row = value["row"]
+def _checked_name_row(row, expected_user=None, expected_row=None):
+    """Validate the exact native row shape, including a nullable session hint."""
     if (
         not isinstance(row, dict)
         or set(row) != {"rowid", "user_name", "is_session"}
@@ -246,13 +245,23 @@ def _name_proof(value, expected_user=None, expected_row=None):
         or row["rowid"] < 1
         or not isinstance(row["user_name"], str)
         or not row["user_name"]
-        or type(row["is_session"]) is not int
-        or value["row_sha256"] != _sha(row)
+        or row["is_session"] is not None and type(row["is_session"]) is not int
         or expected_user is not None
         and row["user_name"] != expected_user
         or expected_row is not None
         and row["rowid"] != expected_row
     ):
+        raise ValueError(
+            "A Mac sender or peer differs from its authenticated Name2Id row."
+        )
+    return row
+
+
+def _name_proof(value, expected_user=None, expected_row=None):
+    if not isinstance(value, dict) or set(value) != {"row", "row_sha256"}:
+        raise ValueError("Mac recovery requires an exact authenticated Name2Id row.")
+    row = _checked_name_row(value["row"], expected_user, expected_row)
+    if value["row_sha256"] != _sha(row):
         raise ValueError(
             "A Mac sender or peer differs from its authenticated Name2Id row."
         )
@@ -523,6 +532,11 @@ def _valid_resource_labels(resource, typ):
             )
         ):
             return False
+    if "public_video_share" in resource and (
+        resource["public_video_share"] != "bilibili" or resource.get("app_subtype") != "4"
+        or not _app_label(resource.get("safe_title"))
+    ):
+        return False
     versioned = "app_metadata_version" in resource
     if any(key in resource for key in _APP_LABEL_FIELDS if key != "safe_title"):
         if not versioned:
@@ -746,6 +760,7 @@ def _validate_packet(packet, accounts):
                 "kind",
                 "label",
                 "native_time",
+                "checksum_md5",
                 "app_subtype",
                 "app_metadata_version",
                 *_APP_LABEL_FIELDS,
@@ -757,6 +772,12 @@ def _validate_packet(packet, accounts):
             ):
                 raise ValueError("A Mac resource needs body-free typed metadata.")
             kind = resource.get("kind")
+            if "checksum_md5" in resource and (
+                typ not in {3, 43}
+                or not isinstance(resource["checksum_md5"], str)
+                or re.fullmatch(r"[0-9a-f]{32}", resource["checksum_md5"]) is None
+            ):
+                raise ValueError("A Mac media checksum must match its native resource type.")
             expected = _KINDS.get(typ, "unknown")
             if typ == 49 and "app_subtype" in resource and kind != "app":
                 expected = {2: "image", 3: "audio", 4: "video", 6: "file"}.get(
@@ -1315,13 +1336,72 @@ def _publication_candidate_file(path):
     return identity
 
 
+class FrozenMacBankInputs:
+    """Keep a private canonical bank's exact byte proof across one local refresh."""
+
+    def __init__(self, history, check_cancel=None):
+        self.history = Path(history).absolute()
+        self.bank = self.history.with_name("macos_recovery.sqlite3")
+        self.inputs = _inputs(self.history)
+        self.check_cancel = check_cancel
+        self.rebindings = []
+        self.digest = None
+        identity = self.inputs.get(self.bank.name)
+        if identity is not None and not _candidate_owner_problem(self.bank):
+            self.digest = self._file_digest(identity)
+
+    def _file_digest(self, expected):
+        if _publication_candidate_file(self.bank) != expected or self.bank.lstat().st_nlink != 1:
+            raise ValueError("The frozen Mac bank is no longer the same independently owned file.")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        digest = hashlib.sha256()
+        with os.fdopen(os.open(self.bank, flags), "rb") as stream:
+            descriptor = stream.fileno()
+
+            def verify_open_file():
+                opened = os.fstat(descriptor)
+                if (opened.st_nlink != 1 or not stat.S_ISREG(opened.st_mode)
+                        or _storage_identity(self.bank, opened, descriptor=descriptor) != expected):
+                    raise ValueError("The frozen Mac bank changed during its complete byte proof.")
+
+            verify_open_file()
+            for block in iter(lambda: stream.read(4 * 1024**2), b""):
+                if self.check_cancel is not None:
+                    self.check_cancel()
+                digest.update(block)
+            verify_open_file()
+        if _publication_candidate_file(self.bank) != expected or self.bank.lstat().st_nlink != 1:
+            raise ValueError("The frozen Mac bank changed during its complete byte proof.")
+        return digest.hexdigest()
+
+    def current(self, history, phase):
+        if Path(history).absolute() != self.history:
+            raise ValueError("The frozen inputs belong to a different archive.")
+        observed = _inputs(self.history)
+        if observed == self.inputs:
+            return observed
+        name = self.bank.name
+        before, after = self.inputs.get(name), observed.get(name)
+        if (self.digest is None or not before or not after
+                or set(before) != set(after) or before["ctime_ns"] == after["ctime_ns"]
+                or any(before[k] != after[k] for k in before if k != "ctime_ns")
+                or {**observed, name: before} != self.inputs
+                or self._file_digest(after) != self.digest or _inputs(self.history) != observed):
+            raise ValueError("A source archive changed during Mac recovery bank staging or publication.")
+        self.rebindings.append({"phase": phase, "basis": "canonical_bank_ctime_only_exact_file_sha256_v1",
+                                "before_identity": dict(before), "after_identity": dict(after),
+                                "file_sha256": self.digest})
+        self.inputs = observed
+        return observed
+
+
 def _candidate_storage_rebind(
     candidate, target, expected, file_sha256, *, history, guard, inputs,
-    phase, audit, allow_rebind=True, owner_only=False, check_cancel=None,
+    phase, audit, allow_rebind=True, owner_only=False, check_cancel=None, canonical_check=None,
 ):
     """Rebind only a closed candidate's ctime through an existing full byte proof."""
     _require_publication_guard(guard, history)
-    if _inputs(history) != inputs:
+    if not (canonical_check() if canonical_check else _inputs(history) == inputs):
         raise ValueError("Canonical inputs changed before reuse or publication.")
     current = _identity(candidate)
     if current == expected:
@@ -1340,7 +1420,8 @@ def _candidate_storage_rebind(
     _require_publication_guard(guard, history)
     if (
         digest != file_sha256 or rebound != current
-        or _inputs(history) != inputs or _baseline_copy_file(candidate, target) != rebound
+        or not (canonical_check() if canonical_check else _inputs(history) == inputs)
+        or _baseline_copy_file(candidate, target) != rebound
     ):
         raise ValueError("The candidate or canonical inputs changed during storage rebinding.")
     audit.append({
@@ -1535,7 +1616,7 @@ def _staging_output(candidate, history, baseline_copy, publication_guard, *, clo
 
 def _stage_message_table(repository, connection, history_identity, conversation_id):
     _conversations, messages, status = repository._timeline_tables(
-        connection, history_identity, conversation_id=conversation_id, strict=True
+        connection, history_identity, conversation_id=conversation_id, strict=True, include_ipad=False
     )
     if status not in {"ready", "absent"}:
         raise ValueError("The existing source timeline is incomplete before Mac bank staging.")
@@ -1688,10 +1769,26 @@ def _record_other_conversation_gap(output, session, source_key, locator_key, mes
     )
 
 
+def _repair_preserved_occurrence(output, occurrence, projected, source_key, *, metadata_only):
+    """Keep an incumbent projection if a proposed revision cannot preserve its proof."""
+    output.execute("SAVEPOINT preserved_occurrence_repair")
+    repaired = reparse.apply(
+        output, occurrence["canonical_id"], projected, source_key,
+        metadata_only=metadata_only,
+    )
+    if repaired is not None and not reparse.historical_occurrence(
+        output, occurrence, metadata_only=metadata_only,
+    ):
+        output.execute("ROLLBACK TO preserved_occurrence_repair")
+        repaired = None
+    output.execute("RELEASE preserved_occurrence_repair")
+    return repaired
+
+
 def stage_mac_recovery_bank(
     local_store_root, packets, candidate_path, *, account_ids, progress=None,
     baseline_copy=None, publication_guard=None, conversation_id=None,
-    scope_comparison=False, check_cancel=None, clone_baseline=False,
+    scope_comparison=False, check_cancel=None, clone_baseline=False, frozen_inputs=None,
 ):
     """Build a new indexed candidate from explicit authenticated per-peer packets."""
     from .wechat_archive import WechatArchiveRepository, _file_identity
@@ -1705,7 +1802,7 @@ def stage_mac_recovery_bank(
         )
     history = wechat_archive_path(local_store_root)
     history_uri = history.resolve().as_uri() + "?mode=ro&immutable=1"
-    inputs = _inputs(history)
+    inputs = frozen_inputs.current(history, "stage_start") if frozen_inputs else _inputs(history)
     candidate = Path(candidate_path).expanduser()
     target = mac_recovery_bank_path(local_store_root)
     if (
@@ -1856,6 +1953,7 @@ def stage_mac_recovery_bank(
                     if (
                         existing_occurrence["content_sha256"]
                         != message["content_sha256"]
+                        or existing_occurrence["server_id"] != message["server_id"]
                     ):
                         raise ValueError(
                             "One preserved Mac source row changed after its prior recovery."
@@ -1863,29 +1961,40 @@ def stage_mac_recovery_bank(
                     original_session = existing_occurrence["conversation_id"]
                     other_scope = original_session != session
                     if existing_occurrence["signature"] != signature:
+                        prior_message = json.loads(existing_occurrence["proof"])
+                        if any(
+                            prior_message[field] != message[field]
+                            for field in ("local_id", "local_type", "create_time", "real_sender_id")
+                        ):
+                            raise ValueError("One preserved Mac source row changed its native coordinates.")
                         if reparse.current_projection_replay(
                             output, existing_occurrence, packet, message, signature,
                             metadata_only=other_scope,
                         ):
                             report["existing"] += 1
                             continue
-                        repaired = reparse.apply(
-                            output,
-                            existing_occurrence["canonical_id"],
-                            projected,
-                            source_key,
+                        repaired = _repair_preserved_occurrence(
+                            output, existing_occurrence, projected, source_key,
                             metadata_only=other_scope,
                         )
-                        failed_repair = repaired is None and not other_scope
-                        lost_prior_proof = (
-                            repaired is not None and not reparse.historical_occurrence(
-                                output, existing_occurrence, metadata_only=other_scope,
+                        if repaired is None and not other_scope:
+                            output.execute(
+                                "INSERT OR IGNORE INTO gaps VALUES(?,?,?,?,?,?,?)",
+                                (
+                                    _identifier(
+                                        "mac-bank-source-projection-gap-v1",
+                                        locator_key, session, source_key, signature,
+                                    ),
+                                    session,
+                                    source_key,
+                                    message["local_id"],
+                                    message["server_id"],
+                                    "native_or_projection_conflict",
+                                    message["content_sha256"],
+                                ),
                             )
-                        )
-                        if failed_repair or lost_prior_proof:
-                            raise ValueError(
-                                "One preserved Mac source row changed outside its semantic revision history."
-                            )
+                            report["conflicts"] += 1
+                            continue
                         if repaired is not None:
                             if repaired == "reparsed":
                                 report["reparsed"] += 1
@@ -2186,7 +2295,9 @@ def stage_mac_recovery_bank(
         report["added_total"] = report["total"] - report["upgraded_total"]
     _publication_candidate_file(candidate)
     cancel()
-    if _inputs(history) != inputs:
+    if frozen_inputs is not None:
+        inputs = frozen_inputs.current(history, "stage_complete")
+    elif _inputs(history) != inputs:
         raise ValueError("A source archive changed during Mac recovery bank staging.")
     return {
         **report,
@@ -2317,6 +2428,8 @@ def _validate_bank(
             "v1.4.2-codex.0",
             "v1.4.3-codex.0",
             "v1.5.0-codex.0",
+            "v1.5.1-codex.0",
+            "v1.5.2-codex.0",
             VERSION,
         ),
         "4": (
@@ -2325,6 +2438,8 @@ def _validate_bank(
             "v1.4.2-codex.0",
             "v1.4.3-codex.0",
             "v1.5.0-codex.0",
+            "v1.5.1-codex.0",
+            "v1.5.2-codex.0",
             VERSION,
         ),
     }
@@ -2500,7 +2615,7 @@ def mac_recovery_publication_guard(local_store_root):
 
 def publish_mac_recovery_bank(
     local_store_root, candidate_path, receipt, *, before_replace=None,
-    publication_guard=None, reuse_validation=False, check_cancel=None,
+    publication_guard=None, reuse_validation=False, check_cancel=None, frozen_inputs=None,
 ):
     """Recheck staged inputs and optional cancellation before the atomic publication."""
     from . import wechat_macos_bank_validation_cache as proof_cache
@@ -2509,6 +2624,16 @@ def publish_mac_recovery_bank(
     candidate = Path(candidate_path)
     target = mac_recovery_bank_path(local_store_root)
     with _publication_scope(history, publication_guard) as active_guard:
+        receipt = dict(receipt)
+        if frozen_inputs is not None and receipt["input_identities"] != frozen_inputs.inputs:
+            raise ValueError("The staging receipt belongs to different frozen inputs.")
+
+        def canonical_check():
+            if frozen_inputs is None:
+                return _inputs(history) == receipt["input_identities"]
+            receipt["input_identities"] = frozen_inputs.current(history, "publication")
+            return True
+
         if str(candidate) != receipt["candidate_path"]:
             raise ValueError(
                 "The Mac recovery bank candidate differs from its staging receipt."
@@ -2520,7 +2645,7 @@ def publish_mac_recovery_bank(
             candidate, storage_target, receipt["candidate_identity"], receipt["candidate_sha256"],
             history=history, guard=active_guard, inputs=receipt["input_identities"],
             phase="publication_before_validation", audit=rebindings, owner_only=True,
-            check_cancel=check_cancel,
+            check_cancel=check_cancel, canonical_check=canonical_check,
         )
         _no_baseline_copy_handles(candidate)
         # A recorded rebind already verified the complete candidate under its new pin.
@@ -2530,7 +2655,7 @@ def publish_mac_recovery_bank(
             candidate, storage_target, candidate_identity, receipt["candidate_sha256"],
             history=history, guard=active_guard, inputs=receipt["input_identities"],
             phase="publication_before_validation", audit=rebindings, owner_only=True,
-            check_cancel=check_cancel,
+            check_cancel=check_cancel, canonical_check=canonical_check,
         )
         validation_pin = proof_cache.proof_pin(
             target, history, candidate_identity, receipt["input_identities"],
@@ -2557,13 +2682,14 @@ def publish_mac_recovery_bank(
             except _ParallelBankChanged:
                 if not allow_parallel:
                     raise
+                prior_inputs = receipt["input_identities"]
                 rebound = _candidate_storage_rebind(
                     candidate, storage_target, candidate_identity, receipt["candidate_sha256"],
                     history=history, guard=active_guard, inputs=receipt["input_identities"],
                     phase="publication_during_validation", audit=rebindings, owner_only=True,
-                    check_cancel=check_cancel,
+                    check_cancel=check_cancel, canonical_check=canonical_check,
                 )
-                if rebound == candidate_identity:
+                if rebound == candidate_identity and prior_inputs == receipt["input_identities"]:
                     raise
                 candidate_identity = rebound
         _publication_candidate_file(candidate)
@@ -2572,7 +2698,7 @@ def publish_mac_recovery_bank(
             candidate, storage_target, candidate_identity, receipt["candidate_sha256"],
             history=history, guard=active_guard, inputs=receipt["input_identities"],
             phase="publication_after_validation", audit=rebindings, owner_only=True,
-            check_cancel=check_cancel,
+            check_cancel=check_cancel, canonical_check=canonical_check,
         )
         if before_replace is not None:
             before_replace()
@@ -2582,13 +2708,16 @@ def publish_mac_recovery_bank(
             candidate, storage_target, candidate_identity, receipt["candidate_sha256"],
             history=history, guard=active_guard, inputs=receipt["input_identities"],
             phase="publication_before_replace", audit=rebindings, owner_only=True,
-            check_cancel=check_cancel,
+            check_cancel=check_cancel, canonical_check=canonical_check,
         )
+        if not canonical_check():
+            raise ValueError("Canonical inputs changed before reuse or publication.")
         if _publication_candidate_file(candidate) != candidate_identity:
             raise ValueError("The candidate changed immediately before publication.")
         os.replace(candidate, target)
+        verified_identity = None
         if reuse_validation:
-            _remember_published_bank(
+            verified_identity = _remember_published_bank(
                 history, target, candidate_identity, receipt, metadata, validation_pin,
             )
         return {
@@ -2596,7 +2725,9 @@ def publish_mac_recovery_bank(
             "bank_path": str(target),
             "bank_sha256": receipt["candidate_sha256"],
             "candidate_storage_rebindings": rebindings,
+            **({"canonical_bank_storage_rebindings": list(frozen_inputs.rebindings)} if frozen_inputs else {}),
             "published_candidate_identity": candidate_identity,
+            **({"verified_bank_identity": verified_identity} if verified_identity else {}),
         }
 
 
@@ -2616,6 +2747,9 @@ def verify_published_account_refresh(local_store_root, owner, receipt):
         != {name: value for name, value in previous.items() if name != path.name}
     ):
         raise ValueError("The published account refresh does not match its staging receipt.")
+    if (receipt.get("verified_bank_identity") != identity
+            and (_file_sha(path) != receipt["candidate_sha256"] or _inputs(history) != inputs)):
+        raise ValueError("The published account refresh differs from its verified candidate bytes.")
     # Reuse the complete validation pinned at publication when possible. A
     # changed file gets fresh verification through the ordinary bank validator.
     _validated_bank_metadata(path, history, identity, inputs)
@@ -2626,6 +2760,7 @@ def verify_published_account_refresh(local_store_root, owner, receipt):
             raise ValueError("The published bank has no source receipt for the selected account.")
     if _inputs(history) != inputs:
         raise ValueError("The published account refresh changed during readback.")
+    return identity
 
 
 def _validation_key(path, identity, inputs):
@@ -2669,6 +2804,7 @@ def _remember_published_bank(history, target, candidate_identity, receipt, metad
                     target.parent / "browser_cache", pin, metadata,
                     lambda: _inputs(history) == inputs and _validation_key(target, published, inputs) == key,
                 )
+        return published
     except (OSError, ValueError):
         # The atomic publication is already complete. A later reader can verify it normally.
         return
@@ -3020,11 +3156,17 @@ def attach_mac_recovery_bank(
                 "WHERE s.original_id=m.id AND s.conversation_id IN "
                 "(SELECT id FROM temp.macos_recovery_bank_scopes))"
             )
+        # A global lookup by message ID must not walk the entire bank for each
+        # batch of completion candidates. The verified scope set has a unique ID.
+        selected_scope = (
+            "b.conversation_id IN (SELECT id FROM temp.macos_recovery_bank_scopes)"
+            if conversation_id is not None else
+            "EXISTS(SELECT 1 FROM temp.macos_recovery_bank_scopes s WHERE s.id=b.conversation_id)"
+        )
         connection.execute(
             f"CREATE TEMP VIEW macos_recovery_bank_timeline_messages AS SELECT m.* FROM {message_table} m"
             + shadow_filter
-            + " UNION ALL "
-            "SELECT b.* FROM macos_recovery_bank.messages b WHERE b.conversation_id IN (SELECT id FROM temp.macos_recovery_bank_scopes)"
+            + " UNION ALL SELECT b.* FROM macos_recovery_bank.messages b WHERE " + selected_scope
         )
         connection.execute(
             f"CREATE TEMP TABLE macos_recovery_bank_input_conversations AS SELECT * FROM {conversation_table}"
