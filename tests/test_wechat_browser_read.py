@@ -1,6 +1,6 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from dataclasses import replace
@@ -818,35 +818,130 @@ def test_source_change_during_ready_proof_inventory_cannot_transfer_old_page(tmp
         service.shutdown()
 
 
-@pytest.mark.parametrize("member", ["", "-wal"])
-def test_video_evidence_changes_refresh_group_detail_and_preserve_direct_detail(tmp_path, member):
-    from app.core.wechat_archive import wechat_archive_path
-    from app.core.wechat_video_sender_cache import video_sender_cache_path
+@pytest.mark.parametrize("primary", [False, True], ids=["full", "primary_preview"])
+def test_group_video_evidence_changes_without_reloading_verified_messages(tmp_path, monkeypatch, primary):
+    import hashlib
+    import sqlite3
 
-    path = video_sender_cache_path(wechat_archive_path(tmp_path))
-    path.parent.mkdir(parents=True)
-    parameters = {"session": "selected", "chat_kind": "all"}
-    selected = {"kind": "group"}
+    from app.core import wechat_video_sender_cache as evidence
+    from app.core.chat_history_browser import ChatHistoryMessage
+    from app.core.wechat_archive import WechatTimelineProjectionError, wechat_archive_path
+    from app.core.wechat_contacts import WechatContactRepository
 
-    def load(_parameters):
-        return replace(_page(), current_session=SimpleNamespace(messaging=dict(selected)))
+    owner, room, sender = "wxid_reader", "123456@chatroom", "wxid_group_member"
+    label = "Room member"
+    origin = {
+        "kind": "group", "account_id": owner, "account_key": "account:" + owner,
+        "peer_id": room, "identity_status": "Verified archive ID",
+        "partition_id": "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest(),
+    }
+    video = ChatHistoryMessage(
+        "video", "wechat", "selected", "", "Group", "video", 1, "received", "Unknown sender",
+        "", "", (), "", "", "", messaging={
+            **origin, "direction": "received", "sender_id": "", "sender_identifier_namespace": "native_user_name",
+            "provenance": {"message_type": 43, "server_id": "1001", "unix_timestamp": 123},
+            "probable_video_sender": {"label": label},
+        },
+    )
+    text = replace(video, stable_id="text", messaging={"provenance": {"message_type": 1}})
+    original = replace(
+        _page(primary_archive_only=primary), items=(text, video), session_id="selected",
+        current_session=SimpleNamespace(stable_id="selected", messaging=origin),
+    )
+    entered, release = Event(), Event()
+    loads = []
 
-    service = WechatBrowserReadService(tmp_path, loader=load, validator=lambda _: None)
+    def load(_root, *, primary_wechat_archive=False, **parameters):
+        loads.append(primary_wechat_archive)
+        if primary and not primary_wechat_archive:
+            raise WechatTimelineProjectionError("stale")
+        entered.set()
+        assert release.wait(3)
+        return original
+
+    monkeypatch.setattr(WechatContactRepository, "query_observations", lambda *a, **k: {
+        "total_count": 1, "items": [{"kind": "room_display_name", "value": label}],
+    })
+    history = wechat_archive_path(tmp_path)
+    history.parent.mkdir(parents=True)
+    path = evidence.video_sender_cache_path(history)
+
+    def publish(selected_room, snapshot, *, conflict=False):
+        from contextlib import closing
+        with closing(evidence._open(path, create=True)) as db, db:
+            db.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?)",
+                       (owner, selected_room, "shard", snapshot, evidence._RULE))
+            db.execute("DELETE FROM videos WHERE owner=? AND room=?", (owner, selected_room))
+            db.executemany("INSERT INTO videos VALUES(?,?,?,?,?,?,?,?,?)", [
+                (owner, selected_room, "shard", 1, "1001", 123, sender, "", 1),
+                (owner, selected_room, "shard", 2, "1002", 124, sender, "wxid_other" if conflict else sender, 0),
+            ])
+
+    publish(room, "first")
+    service = WechatBrowserReadService(tmp_path, query_history=load, pin=lambda: "same verified archive")
+    params = {"session": "selected", "chat_kind": "all"}
     try:
-        for kind in ("group", "direct"):
-            selected["kind"] = kind
-            route = {**parameters, "session": kind}
-            _, task = service.acquire(route, wait=False)
-            assert _done(service, task["task_id"])["state"] == "succeeded"
-            first, _ = service.acquire(route)
-            assert first is not None
-            path.with_name(path.name + member).write_text(kind)
-            page, next_task = service.acquire(route, wait=False)
-            if kind == "group":
-                assert page is None and next_task["task_id"] != task["task_id"]
-                assert _done(service, next_task["task_id"])["state"] == "succeeded"
-            else:
-                assert page is first and next_task["task_id"] == task["task_id"]
+        _, job = service.acquire(params, wait=False)
+        assert entered.wait(3)
+        publish("987654@chatroom", "other")
+        release.set()
+        assert _done(service, job["task_id"])["state"] == "succeeded"
+        first, job1 = service.acquire(params)
+        assert first is original and job1["task_id"] == job["task_id"]
+
+        publish(room, "conflicting", conflict=True)
+        with monkeypatch.context() as guard:
+            guard.setattr(service, "_video_evidence_pin", lambda: pytest.fail("status inspected files"))
+            guard.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("status used SQLite"))
+            assert service.status(job["task_id"])["state"] == "succeeded"
+        removed, job2 = service.acquire(params)
+        assert job2["task_id"] == job["task_id"]
+        assert "probable_video_sender" not in removed.items[1].messaging
+        assert first.items[1].messaging["probable_video_sender"] == {"label": label}
+        assert removed.items[0] is text and removed.current_session is original.current_session
+
+        publish(room, "confirmed-again")
+        restored, job3 = service.acquire(params)
+        assert job3["task_id"] == job["task_id"]
+        assert restored.items[1].messaging["probable_video_sender"] == {"label": label}
+        assert "probable_video_sender" not in removed.items[1].messaging
+        assert restored.items[0] is text and restored.items[1].author_label == "Unknown sender"
+        with monkeypatch.context() as guard:
+            guard.setattr(evidence, "video_sender_candidates", lambda *a: pytest.fail("unchanged group reprojected"))
+            assert service.acquire(params)[0] is restored
+        # A second commit during the optional lookup must not preserve a superseded hint.
+        publish("987654@chatroom", "another")
+        read_candidates = evidence.video_sender_candidates
+
+        def publish_conflict_during_lookup(*args):
+            prior = read_candidates(*args)
+            publish(room, "during-lookup", conflict=True)
+            return prior
+
+        with monkeypatch.context() as guard:
+            guard.setattr(evidence, "video_sender_candidates", publish_conflict_during_lookup)
+            changing, public = service.acquire(params)
+        assert public["state"] == "succeeded" and public["task_id"] == job["task_id"]
+        assert "probable_video_sender" not in changing.items[1].messaging
+        assert restored.items[1].messaging["probable_video_sender"] == {"label": label}
+        assert loads == ([False, True] if primary else [False])
+    finally:
+        release.set()
+        service.shutdown()
+
+
+@pytest.mark.parametrize("session", ["", "direct"])
+def test_overview_and_direct_pages_do_not_read_video_evidence(tmp_path, monkeypatch, session):
+    expected = _page()
+    if session:
+        expected = replace(expected, current_session=SimpleNamespace(messaging={"kind": "direct"}))
+    service = WechatBrowserReadService(tmp_path, loader=lambda _: expected, pin=lambda: "fixed", validator=lambda _: None)
+    monkeypatch.setattr(service, "_video_evidence_pin", lambda: pytest.fail("unrelated view inspected videos"))
+    params = {"session": session, "chat_kind": "direct" if session else "all"}
+    try:
+        _, job = service.acquire(params, wait=False)
+        assert _done(service, job["task_id"])["state"] == "succeeded"
+        assert service.acquire(params)[0] is expected
     finally:
         service.shutdown()
 

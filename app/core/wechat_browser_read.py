@@ -1,6 +1,6 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from collections import OrderedDict, deque
@@ -215,12 +215,30 @@ class WechatBrowserReadService:
         from .wechat_video_sender_cache import video_sender_cache_path
 
         path = video_sender_cache_path(wechat_archive_path(self.root))
-        return _state(path), _state(path.with_name(path.name + "-wal"))
+        try:
+            return _state(path), _state(path.with_name(path.name + "-wal"))
+        except OSError:
+            return None
 
     @staticmethod
     def _uses_video_evidence(page):
         session = getattr(page, "current_session", None)
         return session is not None and (session.messaging or {}).get("kind") == "group"
+
+    def _refresh_video_hints(self, page, previous_pin):
+        if not self._uses_video_evidence(page):
+            return page, None
+        current = self._video_evidence_pin()
+        if current is not None and current == previous_pin:
+            return page, current
+        from .wechat_history_browser import refresh_video_sender_hints
+
+        if current is not None:
+            updated = refresh_video_sender_hints(self.root, page)
+            if current == self._video_evidence_pin():
+                return updated, current
+        # A moving or inaccessible sidecar cannot vouch for any previous hint.
+        return refresh_video_sender_hints(self.root, page, available=False), None
 
     def _validate(self, parameters):
         from .wechat_archive import WechatArchiveRepository, _file_identity
@@ -423,20 +441,27 @@ class WechatBrowserReadService:
                 return None, self._public(task)
         with self._condition:
             candidate = task.get("result")
+            previous_video_pin = task.get("video_pin")
+        projected, video_pin = self._refresh_video_hints(candidate, previous_video_pin)
+        projected_size = None
+        if projected is not candidate:
+            try:
+                projected_size = _result_size(projected)
+            except ValueError:
+                from .wechat_history_browser import refresh_video_sender_hints
+
+                projected = refresh_video_sender_hints(self.root, candidate, available=False)
+                video_pin = None
         current_proofs = self._view_proofs(parameters) if candidate is not None else None
         current_pin = self._pin() if candidate is not None else None
-        video_pin = self._video_evidence_pin() if self._uses_video_evidence(candidate) else None
         may_follow = candidate is not None and current_pin != task["pin"] and self._may_follow_source(parameters)
-        drift = False
+        drift = competing_video_update = False
         with self._condition:
             result = task.get("result")
-            if result is not candidate:
+            if candidate is None:
                 result = None
             if result is not None:
-                if (
-                    current_pin != task["pin"] or current_proofs != task["proofs"]
-                    or video_pin != task["video_pin"]
-                ):
+                if current_pin != task["pin"] or current_proofs != task["proofs"]:
                     self._discard(task)
                     task.update(state="failed", message="Saved records changed. Try loading this view again.")
                     if may_follow:
@@ -445,6 +470,17 @@ class WechatBrowserReadService:
                     result = None
                     drift = True
                 else:
+                    if result is candidate and task.get("video_pin") == previous_video_pin:
+                        if projected is candidate:
+                            task["video_pin"] = video_pin
+                        elif projected_size is not None:
+                            difference = projected_size - task["size"]
+                            if self._result_bytes + difference <= MAX_RESULT_BYTES:
+                                self._result_bytes += difference
+                                task.update(result=projected, size=projected_size, video_pin=video_pin)
+                        result = projected
+                    elif task["video_pin"] != video_pin:
+                        competing_video_update = True
                     ready_public = self._public(task)
                     if parameters.get("session"):
                         # The exact detail stays reusable under its source and proof pins.
@@ -457,6 +493,10 @@ class WechatBrowserReadService:
                 public = ready_public
         if drift and _restart:
             return self.acquire(parameters, wait=False, _restart=False, _consume=_consume)
+        if competing_video_update:
+            from .wechat_history_browser import refresh_video_sender_hints
+
+            result = refresh_video_sender_hints(self.root, result, available=False)
         return result, public
 
     def status(self, token):
@@ -525,12 +565,9 @@ class WechatBrowserReadService:
                 projection = metadata.get("event_projection", {})
                 if projection.get("status") in {"invalid", "stale"}:
                     raise ValueError("The saved message projection is not verified.")
+                page, video_pin = self._refresh_video_hints(page, video_pin)
                 size = _result_size(page)
                 proofs = self._view_proofs(parameters)
-                if not self._uses_video_evidence(page):
-                    video_pin = None
-                elif video_pin != self._video_evidence_pin():
-                    raise WechatReadSourceChanged
                 if list_proofs is not None and list_proofs != proofs:
                     raise ValueError("Conversation counts changed while building the saved list.")
                 if self._pin() != task["pin"]:
