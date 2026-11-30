@@ -1,6 +1,6 @@
 """Reuse verified native row comparisons after their archive publication verifies.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ from . import wechat_mac_refresh_source as native
 from . import wechat_macos_recovery_bank as bank
 from .wechat_ipad_supplement import FILENAME as IPAD_FILENAME
 from .wechat_mac_refresh_projection import (
-    MAX_ARCHIVE_ANCHOR_ROWS, MAX_LEARNED_WITNESSES, MAX_SPARSE_RETRY_IDS, _comparison_overlay_inputs, _table,
+    MAX_ARCHIVE_ANCHOR_ROWS, MAX_LEARNED_WITNESSES, MAX_SPARSE_RETRY_IDS,
+    WITNESS_FIELDS, _comparison_overlay_inputs, valid_witness_coordinate,
 )
 from .wechat_mac_refresh_source import RefreshIssue, RefreshNotice
 from .wechat_macos_recovery import has_authenticated_content_pages
@@ -33,7 +34,6 @@ _LIMIT = 100_000
 _DIRTY = ("conflicts", "variants", "reparsed", "upgraded")
 _BANK = "macos_recovery.sqlite3"
 _SHA = re.compile(r"[a-f0-9]{64}")
-_WITNESS_FIELDS = ("peer_id", "direction", "table", "local_id", "archive_message_id")
 
 
 def _inputs(history):
@@ -332,13 +332,8 @@ class AccountCheckpoints:
     def _valid_witnesses(witnesses, scope):
         if not isinstance(witnesses, list) or len(witnesses) > MAX_LEARNED_WITNESSES:
             return False
-        table = _table(scope.peer_id)
         return all(
-            isinstance(item, dict) and item.keys() == set(_WITNESS_FIELDS)
-            and item["peer_id"] == scope.peer_id and item["table"] == table
-            and item["direction"] in ("sent", "received")
-            and type(item["local_id"]) is int and 0 < item["local_id"] < 2**63
-            and isinstance(item["archive_message_id"], str) and _SHA.fullmatch(item["archive_message_id"])
+            valid_witness_coordinate(item, compact=True) and item["peer_id"] == scope.peer_id
             for item in witnesses
         )
 
@@ -383,7 +378,12 @@ class AccountCheckpoints:
     ):
         if not source_key or scope.session_id in self.ineligible:
             return
-        fields = [{key: item[key] for key in _WITNESS_FIELDS} for item in witnesses]
+        # Only newly verified six-field coordinates may be signed into the next receipt.
+        if any(not isinstance(item, dict) or not WITNESS_FIELDS.issubset(item) for item in witnesses):
+            return
+        fields = [{key: item[key] for key in WITNESS_FIELDS} for item in witnesses]
+        if not self._valid_witnesses(fields, scope):
+            return
         clean = None if excluded else [count, fields]
         sparse = None
         if self._sparse_plan(count, retry_ids, anchor_ids):

@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.8.0-codex.0
+Code version: v1.8.1-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -30,6 +30,7 @@ from .wechat_mac_refresh_projection import (
     iter_prepare_packets,
     native_projection_executor,
     prepare_source_context,
+    restore_legacy_witnesses,
 )
 from .wechat_mac_refresh_source import (
     KeyRegistry,
@@ -415,6 +416,20 @@ def iter_global_refresh_packets(
                     except sqlite3.Error:
                         native_count = None
                     prior = checkpoints.lookup(source_key, scope, native_count) if checkpoints else None
+                    if prior is not None and any("server_id" not in item for item in prior.witnesses):
+                        try:
+                            upgraded = restore_legacy_witnesses(
+                                local_store_root, scope, database, context, prior.witnesses, running,
+                            )
+                        except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
+                            raise
+                        except (OSError, ValueError, TypeError, sqlite3.Error):
+                            upgraded = None
+                        if upgraded is None:
+                            checkpoints.rechecks["scope_not_previously_complete"] += 1
+                            prior = None
+                        else:
+                            prior = replace(prior, witnesses=upgraded)
                     scope_plan.append((scope, native_count, prior))
                     if native_count is not None and native_count <= MAX_ARCHIVE_ANCHOR_ROWS:
                         status["part_rows_total"] += native_count if prior is None else len(prior.retry_ids)

@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.13.0-codex.0
+Code version: v1.13.1-codex.0
 """
 
 from __future__ import annotations
@@ -64,6 +64,8 @@ MAX_ARCHIVE_ANCHOR_ROWS = 1_000_000
 _ARCHIVE_CANCEL_ROWS = 32
 MAX_NATIVE_TABLES = 10_000
 MAX_LEARNED_WITNESSES = 32
+LEGACY_WITNESS_FIELDS = frozenset(("peer_id", "direction", "table", "local_id", "archive_message_id"))
+WITNESS_FIELDS = LEGACY_WITNESS_FIELDS | {"server_id"}
 MAX_SPARSE_RETRY_IDS = 65_536
 _SPARSE_QUERY_ROWS = 512
 _MAX_STORED_WITNESS_PROOF_BYTES = 1024**2
@@ -169,6 +171,9 @@ class SourceProjectionContext:
             return
         key = (anchor["peer_id"], anchor["direction"])
         if key in self.learned_witnesses:
+            previous = self.learned_witnesses[key]
+            if "peer_proof" in anchor and "peer_proof" not in previous:
+                self.learned_witnesses[key] = deepcopy(anchor)
             return
         if len(self.learned_witnesses) >= MAX_LEARNED_WITNESSES:
             if anchor["direction"] != "sent" or any(
@@ -433,9 +438,14 @@ def _indexed_local_rows(connection, select_row, ids, fixed_parameters=()):
         )
 
 
+def is_native_server_id(value):
+    return (isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+            and int(value) <= 2**63 - 1)
+
+
 def _server(value):
     value = str(value)
-    if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > 2**63 - 1:
+    if not is_native_server_id(value):
         raise RefreshError("A native event has no supported server identifier.")
     return value
 
@@ -876,6 +886,88 @@ def _stored_witnesses(local_store_root, scope, source, directory, check_cancel):
     return list(selected.values())
 
 
+def valid_witness_coordinate(item, *, compact=False):
+    if not isinstance(item, dict):
+        return False
+    fields = item.keys()
+    if fields != LEGACY_WITNESS_FIELDS and (
+        not WITNESS_FIELDS.issubset(fields) or compact and fields != WITNESS_FIELDS
+        or not is_native_server_id(item["server_id"])
+    ):
+        return False
+    return (
+        isinstance(item["peer_id"], str) and item["table"] == _table(item["peer_id"])
+        and item["direction"] in ("sent", "received")
+        and type(item["local_id"]) is int and 0 < item["local_id"] < 2**63
+        and isinstance(item["archive_message_id"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", item["archive_message_id"]) is not None
+    )
+
+
+def _verified_witness_anchor(native, history, owner, names, peer_rows, tables, coordinate, owner_row):
+    if not valid_witness_coordinate(coordinate):
+        return None
+    peer, table = coordinate["peer_id"], coordinate["table"]
+    if table not in tables or peer not in peer_rows:
+        return None
+    archived = history.execute(
+        "SELECT m.*,c.peer_id,c.partition_id,p.account_id,p.identity_status "
+        "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+        "JOIN partitions p ON p.id=c.partition_id WHERE m.id=?",
+        (coordinate["archive_message_id"],),
+    ).fetchone()
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    if (archived is None or archived["peer_id"] != peer or archived["account_id"] != owner
+            or archived["partition_id"] != partition or archived["identity_status"] != "Verified archive ID"):
+        return None
+    rows = _native_rows(native, table, local_id=coordinate["local_id"])
+    row = rows.fetchone()
+    if row is None or row["local_type"] != 1 or rows.fetchone() is not None:
+        return None
+    try:
+        bank._checked_name_row(peer_rows[peer], expected_user=peer)
+        message = _project_message(
+            row, owner, "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct",
+            names, peer_id=peer,
+        )
+    except (ValueError, WCDBBackendUnavailableError):
+        return None
+    if (message["direction"] != coordinate["direction"]
+            or "server_id" in coordinate and coordinate["server_id"] != message["server_id"]):
+        return None
+    if message["direction"] == "sent" and (
+        row["real_sender_id"] != owner_row["rowid"] or message["sender_proof"] != _name_proof(owner_row)
+    ):
+        return None
+    # The archive ID and native primary key must independently reproduce the same
+    # server ID, time, sender, direction and text, including for legacy coordinates.
+    return _archive_anchor(archived, row, message, peer, peer_rows[peer])
+
+
+def restore_legacy_witnesses(local_store_root, scope, database, context, witnesses, check_cancel):
+    """Upgrade five-field coordinates only after replaying their native and archive evidence."""
+    context.require_current(database, scope.account_id)
+    owner_row = _owner_row(context.names, scope.account_id)
+    uri = wechat_archive_path(local_store_root).resolve().as_uri() + "?mode=ro&immutable=1"
+    upgraded = []
+    with closing(sqlite3.connect(uri, uri=True)) as history:
+        history.row_factory = sqlite3.Row
+        for coordinate in witnesses:
+            check_cancel()
+            if "server_id" in coordinate:
+                upgraded.append(coordinate)
+                continue
+            anchor = _verified_witness_anchor(
+                database.connection, history, scope.account_id, context.names,
+                context.peer_rows, context.tables, coordinate, owner_row,
+            )
+            if anchor is None:
+                return None
+            upgraded.append({**coordinate, "server_id": anchor["server_id"]})
+    context.require_current(database, scope.account_id)
+    return upgraded
+
+
 def _global_binding(
     local_store_root,
     native,
@@ -902,76 +994,28 @@ def _global_binding(
             or len(learned_witnesses) > MAX_LEARNED_WITNESSES
         ):
             raise RefreshError("The learned source witness pool exceeds its budget.")
-        candidates = sorted(
-            [*learned_witnesses, *coordinates],
-            key=lambda value: value.get("direction") != "sent",
-        )
-        selected_coordinates = {}
-        for coordinate in candidates:
-            key = (
-                coordinate["table"],
-                coordinate["local_id"],
-                coordinate["archive_message_id"],
-            )
-            selected_coordinates.setdefault(key, coordinate)
-            if len(selected_coordinates) >= MAX_LEARNED_WITNESSES:
-                break
-        coordinates = list(selected_coordinates.values())
+        positions = {}
+        for coordinate in (*learned_witnesses, *coordinates):
+            if not valid_witness_coordinate(coordinate):
+                continue
+            key = (coordinate["table"], coordinate["local_id"], coordinate["archive_message_id"])
+            previous = positions.get(key)
+            # Native/bank anchors carry a peer proof. Receipts carry only coordinates.
+            if (previous is None or "peer_proof" in coordinate and "peer_proof" not in previous
+                    or "server_id" in coordinate and "server_id" not in previous):
+                positions[key] = coordinate
+        coordinates = sorted(positions.values(), key=lambda value: value["direction"] != "sent")
+        coordinates = coordinates[:MAX_LEARNED_WITNESSES]
     for coordinate in coordinates:
         check_cancel()
-        peer = coordinate["peer_id"]
-        table = _table(peer)
-        if table not in tables or peer not in peer_rows:
-            continue
-        archived = history.execute(
-            "SELECT m.*,c.peer_id,c.partition_id,p.account_id,p.identity_status "
-            "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
-            "JOIN partitions p ON p.id=c.partition_id WHERE m.id=?",
-            (coordinate["archive_message_id"],),
-        ).fetchone()
-        if (
-            archived is None
-            or archived["peer_id"] != peer
-            or archived["account_id"] != scope.account_id
-        ):
-            continue
-        partition = (
-            "ios-"
-            + hashlib.md5(scope.account_id.encode(), usedforsecurity=False).hexdigest()
+        anchor = _verified_witness_anchor(
+            native, history, scope.account_id, names, peer_rows, tables, coordinate, owner_row,
         )
-        if (
-            archived["partition_id"] != partition
-            or archived["identity_status"] != "Verified archive ID"
-        ):
+        if anchor is None:
             continue
-        rows = _native_rows(native, table, local_id=coordinate["local_id"])
-        row = rows.fetchone()
-        if row is None or row["local_type"] != 1:
-            continue
-        try:
-            bank._checked_name_row(peer_rows[peer], expected_user=peer)
-            message = _project_message(
-                row,
-                scope.account_id,
-                "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct",
-                names,
-                peer_id=peer,
-            )
-        except (ValueError, WCDBBackendUnavailableError):
-            continue
-        if message["server_id"] != coordinate["server_id"]:
-            continue
-        anchor = _archive_anchor(archived, row, message, peer, peer_rows[peer])
-        if anchor and (
-            message["direction"] != "sent"
-            or row["real_sender_id"] == owner_row["rowid"]
-            and message["sender_proof"] == owner_proof
-        ):
-            if not any(
-                item["peer_id"] == peer and item["direction"] == message["direction"]
-                for item in selected
-            ):
-                selected.append(anchor)
+        if not any(item["peer_id"] == anchor["peer_id"] and item["direction"] == anchor["direction"]
+                   for item in selected):
+            selected.append(anchor)
         if len({item["peer_id"] for item in selected}) >= 2 and any(
             item["direction"] == "sent" for item in selected
         ):
