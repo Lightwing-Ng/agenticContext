@@ -1,9 +1,11 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
+from dataclasses import replace
 from threading import Event, current_thread
+from types import SimpleNamespace
 import time
 
 import pytest
@@ -812,6 +814,39 @@ def test_source_change_during_ready_proof_inventory_cannot_transfer_old_page(tmp
         assert result is None
         assert replacement["task_id"] != job["task_id"]
         assert service.status(job["task_id"])["state"] == "failed"
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("member", ["", "-wal"])
+def test_video_evidence_changes_refresh_group_detail_and_preserve_direct_detail(tmp_path, member):
+    from app.core.wechat_archive import wechat_archive_path
+    from app.core.wechat_video_sender_cache import video_sender_cache_path
+
+    path = video_sender_cache_path(wechat_archive_path(tmp_path))
+    path.parent.mkdir(parents=True)
+    parameters = {"session": "selected", "chat_kind": "all"}
+    selected = {"kind": "group"}
+
+    def load(_parameters):
+        return replace(_page(), current_session=SimpleNamespace(messaging=dict(selected)))
+
+    service = WechatBrowserReadService(tmp_path, loader=load, validator=lambda _: None)
+    try:
+        for kind in ("group", "direct"):
+            selected["kind"] = kind
+            route = {**parameters, "session": kind}
+            _, task = service.acquire(route, wait=False)
+            assert _done(service, task["task_id"])["state"] == "succeeded"
+            first, _ = service.acquire(route)
+            assert first is not None
+            path.with_name(path.name + member).write_text(kind)
+            page, next_task = service.acquire(route, wait=False)
+            if kind == "group":
+                assert page is None and next_task["task_id"] != task["task_id"]
+                assert _done(service, next_task["task_id"])["state"] == "succeeded"
+            else:
+                assert page is first and next_task["task_id"] == task["task_id"]
     finally:
         service.shutdown()
 
