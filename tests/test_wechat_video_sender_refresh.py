@@ -1,10 +1,15 @@
 """Verify video evidence runs with the live scope and remains optional for publication.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
+from contextlib import closing
+from datetime import datetime
+import json
+import sqlite3
 from types import SimpleNamespace
 
+from bs4 import BeautifulSoup
 import pytest
 
 from app.core import wechat_global_refresh as preparation
@@ -12,14 +17,22 @@ from app.core import wechat_mac_refresh as refresh
 from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_macos_recovery_bank as bank
 from app.core import wechat_video_sender_cache
+from app.core.wechat_archive import _identifier, wechat_archive_path
+from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
 from app.core.wechat_mac_refresh_source import _source_receipt
 from tests import test_wechat_global_refresh as account
 from tests import test_wechat_mac_refresh as conversation
+from tests import test_wechat_resource_timeline as timeline
+from tests import test_wechat_session_csv
+from tests import test_wechat_video_media_evidence as media
+from tests.test_wechat_contacts import insert_contact, observe
+from tests.wechat_browser_markup import get_verified_browser_page
 
 
 mac_archive = conversation.mac_archive
 refresh_archive = conversation.refresh_archive
 group_refresh_archive = conversation.group_refresh_archive
+session_app = test_wechat_session_csv.session_app
 
 
 @pytest.mark.parametrize("account_refresh", (False, True), ids=("conversation", "account"))
@@ -125,3 +138,62 @@ def test_repeated_account_refresh_collects_and_reuses_video_hint(group_refresh_a
         assert scans == [session]
     finally:
         service.shutdown()
+
+
+def test_resource_reference_video_displays_evidence_without_changing_its_author(session_app):
+    app, root = session_app
+    owner = "wxid_account_a"
+    scope_row = timeline._session(root, owner=owner, kind="group")
+    session = "wechat:" + _identifier(scope_row["partition_id"], media.ROOM)
+    room = {**scope_row, "id": session, "peer_id": media.ROOM}
+    history = wechat_archive_path(root)
+    reference = list(timeline._reference(room, "Video", 25))
+    event_time = int(datetime.fromisoformat(reference[8]).timestamp())
+    reference[7] = event_time
+    proof = json.loads(reference[11])
+    proof.update(message_type=43, server_id="1002", unix_timestamp=event_time)
+    proof["resource_reference"].update(kind="video")
+    reference[11] = json.dumps(proof)
+    resource_path = timeline._sidecar(root, [(room, reference)])
+    with closing(sqlite3.connect(contact_registry_path(root))) as db, db:
+        initialize_contact_registry(db)
+        contact = insert_contact(db, media.PERSON)
+        observe(
+            db, contact, "source_sender_label", "Room member", owner=owner,
+            source=room["partition_id"], room=media.ROOM,
+        )
+
+    client = app.test_client()
+    filters = {
+        "view": "text", "source": "wechat", "account": "account:" + owner,
+        "chat_kind": "group", "session": session,
+    }
+
+    def card():
+        response = get_verified_browser_page(client, "/browser", query_string=filters)
+        message, = BeautifulSoup(response.data, "html.parser").select("article.wechat-message")
+        assert message["id"] == "wechat_message_" + reference[0]
+        return message
+
+    first = card()
+    assert first.select_one(".wechat-speaker").get_text(strip=True) == "Unknown sender"
+    assert first.select_one('[data-wechat-resource-kind="video"]')
+    scope = projection.ConversationScope(session, owner, media.ROOM, "group")
+    with media.video_shard(owner) as database:
+        media._row(database, 1, 1, event_time - 6, 3, media.PERSON + ":\nEarlier text")
+        media._row(database, 2, 43, event_time, 5, media._video(media.PERSON))
+        media._row(database, 3, 43, event_time + 2, 3, media._video(media.PERSON))
+        wechat_video_sender_cache.observe_video_source(
+            history, database, scope, context=projection.prepare_source_context(owner, database),
+        )
+    updated = card()
+    speaker = updated.select_one(".wechat-speaker")
+    assert speaker.name == "span" and speaker.get_text(strip=True) == "Probable sender · Room member"
+    assert updated.select_one('[data-wechat-resource-kind="video"]')
+    sender_field = updated.find("dt", string="Sender ID")
+    assert sender_field.find_next_sibling("dd").get_text(strip=True) == "Unavailable in source"
+    assert updated.find("dt", string="Sender evidence")
+    with closing(sqlite3.connect(resource_path)) as db:
+        assert db.execute(
+            "SELECT sender_id,sender_label FROM messages WHERE id=?", (reference[0],),
+        ).fetchone() == (None, "Unknown sender")

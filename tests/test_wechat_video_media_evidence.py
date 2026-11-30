@@ -1,8 +1,9 @@
 """Exercise scoped Mac video evidence without personal data or native keys.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
+from contextlib import contextmanager
 from dataclasses import replace
 import sqlite3
 from types import SimpleNamespace
@@ -22,29 +23,35 @@ ROOM = "100010001@chatroom"
 SCOPE = ConversationScope("synthetic-group", OWNER, ROOM, "group")
 
 
-@pytest.fixture
-def shard():
+@contextmanager
+def video_shard(owner=OWNER):
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE Name2Id(user_name TEXT,is_session INTEGER)")
     db.executemany("INSERT INTO Name2Id VALUES (?,?)", (
-        (OWNER, 1), (ROOM, 1), (PERSON, 0), (OTHER, 0), ("", 0)
+        (owner, 1), (ROOM, 1), (PERSON, 0), (OTHER, 0), ("", 0)
     ))
     db.execute(f'''CREATE TABLE "{_table(ROOM)}" (
         local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER,
         create_time INTEGER, real_sender_id INTEGER, message_content,
         WCDB_CT_message_content INTEGER
     )''')
-    reference = SimpleNamespace(account_id=OWNER, relative_path="db_storage/message/message_0.db")
+    reference = SimpleNamespace(account_id=owner, relative_path="db_storage/message/message_0.db")
     source = _source_receipt(reference, "a" * 64, "b" * 64, {
         "encrypted_pages_authenticated": True, "output_page_count": 3,
         "authenticated_output_page_count": 3, "lock_byte_page_count": 0,
     })
-    database = AuthenticatedDatabase(db, source, OWNER + "_abcd", False)
+    database = AuthenticatedDatabase(db, source, owner + "_abcd", False)
     try:
         yield database
     finally:
         database.close()
+
+
+@pytest.fixture
+def shard():
+    with video_shard() as database:
+        yield database
 
 
 def _video(account):
