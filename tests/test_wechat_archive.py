@@ -1,6 +1,6 @@
 """Account boundaries, source integrity, and human-chat rendering stay explicit.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from html import unescape
 from pathlib import Path
 import re
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -213,6 +214,96 @@ def test_primary_conversation_preserves_paging_and_exact_scope_without_overlays(
     assert query(store, primary_archive_only=True, session=native_sessions[foreign], account=account) is None
     assert query(store, primary_archive_only=True, session=session, chat_kind="group") is None
     assert query(store, primary_archive_only=True, account=account) is None
+
+
+@pytest.mark.parametrize("primary", [False, True])
+@pytest.mark.parametrize(
+    ("room_labels", "expected"),
+    [
+        (("Member A",), {"label": "Member A"}),
+        (("Member A", "Member B"), None),
+        (("wxid_video_candidate",), None),
+        ((), None),
+    ],
+)
+def test_video_sender_hint_reads_exact_events_and_keeps_author_unknown(
+    imported, monkeypatch, primary, room_labels, expected
+):
+    from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
+    from app.core.wechat_history_browser import query_wechat_history
+    from tests.test_wechat_contacts import insert_contact, observe
+
+    _, store, _ = imported
+    history = wechat_archive_path(store)
+    owner = "wxid_account_a"
+    room = "13579@chatroom"
+    candidate = "wxid_video_candidate"
+    server = "9223372036854775806"
+    epoch = 1_628_333_943
+    with closing(sqlite3.connect(history)) as connection, connection:
+        session, source = connection.execute(
+            "SELECT id,partition_id FROM conversations WHERE account_key=? AND kind='group'",
+            ("account:" + owner,),
+        ).fetchone()
+        connection.execute("UPDATE conversations SET peer_id=? WHERE id=?", (room, session))
+        connection.execute(
+            "UPDATE messages SET sender_id=NULL,sender_label='Unknown sender',text='Video',provenance=? "
+            "WHERE conversation_id=?",
+            (json.dumps({"message_type": 43, "server_id": server, "unix_timestamp": epoch}), session),
+        )
+    with closing(sqlite3.connect(contact_registry_path(store))) as connection, connection:
+        initialize_contact_registry(connection)
+        contact = insert_contact(connection, candidate)
+        for subject, group, label in (
+            (owner, "6789@chatroom", "Other room"),
+            ("wxid_account_b", room, "Other account"),
+        ):
+            observe(connection, contact, "source_sender_label", label, source=source, owner=subject, room=group)
+        for label in room_labels:
+            observe(connection, contact, "source_sender_label", label, source=source, owner=owner, room=room)
+    looked_up = []
+
+    def read(path, account, peer, events):
+        looked_up.append((path, account, peer, tuple(events)))
+        return {(server, epoch): candidate}
+
+    monkeypatch.setattr("app.core.wechat_video_sender_cache.video_sender_candidates", read)
+    page = query_wechat_history(store, session=session, primary_archive_only=primary)
+    assert looked_up == [(history, owner, room, ((server, epoch),))]
+    assert page.total_count == 1
+    item, = page.items
+    assert item.messaging.get("probable_video_sender") == expected
+    assert item.author_label == "Unknown sender"
+    assert not item.messaging["sender_id"]
+    assert item.messaging["show_sender_name"]
+
+
+@pytest.mark.parametrize("message_type", [43, 62])
+def test_optional_video_evidence_failure_preserves_unresolved_author(tmp_path, message_type):
+    from app.core.wechat_display_names import WechatDisplayNames
+    from app.core.wechat_history_browser import _project_probable_video_senders
+
+    owner = "wxid_account_a"
+    origin = {
+        "kind": "group", "peer_id": "13579@chatroom", "account_id": owner,
+        "account_key": "account:" + owner, "identity_status": "Verified archive ID",
+        "partition_id": "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest(),
+    }
+    metadata = {
+        **origin, "direction": "received", "sender_id": "", "sender_identifier_namespace": "native_user_name",
+        "provenance": {"message_type": message_type, "server_id": "1234", "unix_timestamp": 123},
+    }
+    item = SimpleNamespace(author_label="Unknown sender", messaging=metadata)
+    with (
+        patch("app.core.wechat_video_sender_cache.video_sender_candidates",
+              return_value={("1234", 123): "wxid_candidate"}) as reader,
+        patch("app.core.wechat_contacts.WechatContactRepository.query_observations",
+              side_effect=sqlite3.OperationalError("database is locked")) as contacts,
+    ):
+        _project_probable_video_senders(tmp_path, [item], origin, WechatDisplayNames(tmp_path), {})
+    assert "probable_video_sender" not in item.messaging
+    assert item.author_label == "Unknown sender"
+    assert reader.call_count == contacts.call_count == int(message_type == 43)
 
 
 def test_source_clocks_stay_naive_and_ids_keep_integer_precision(imported):

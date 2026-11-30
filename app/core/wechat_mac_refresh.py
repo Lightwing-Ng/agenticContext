@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.13.2-codex.0
+Code version: v1.14.0-codex.0
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from .wechat_mac_refresh_projection import (
     iter_prepare_packets,
     native_projection_executor,
     prepare_packet,
+    prepare_source_context,
     resolve_scope,
 )
 from .wechat_mac_refresh_status import (
@@ -106,6 +107,21 @@ def _conversation_part_packets(root, scope, database, native_count, counts, **op
         counts.update(examined)
         if packet is not None:
             yield packet
+
+
+def _observe_compared_video_source(history, database, scope, *, context, check_cancel):
+    """Keep optional video evidence independent of the archive publication."""
+    from .wechat_global_refresh import GlobalRefreshCancelled, GlobalRefreshInputChanged
+
+    try:
+        from .wechat_video_sender_cache import observe_video_source
+
+        observe_video_source(history, database, scope, context=context, check_cancel=check_cancel)
+    except (GlobalRefreshBusy, RefreshNotice, GlobalRefreshCancelled, GlobalRefreshInputChanged):
+        raise
+    except Exception as error:
+        check_cancel()
+        _LOGGER.warning("Optional group video evidence could not be updated (%s).", type(error).__name__)
 
 
 def _log_refresh_failure(error, phase):
@@ -554,9 +570,13 @@ class WechatMacRefreshService:
                         part_counts = Counter()
                         part_packets, part_bytes = [], 0
                         try:
+                            context = (
+                                prepare_source_context(scope.account_id, database)
+                                if scope.kind == "group" else None
+                            )
                             source_packets = _conversation_part_packets(
                                 self.root, scope, database, native_count, part_counts,
-                                check_cancel=self._check_running,
+                                context=context, check_cancel=self._check_running,
                                 comparison=comparison, projection_executor=executor,
                                 projection_in_flight=in_flight,
                                 on_excluded=count_exclusion,
@@ -583,6 +603,10 @@ class WechatMacRefreshService:
                                 part_rows_processed=0,
                             )
                             continue
+                        if context is not None:
+                            _observe_compared_video_source(
+                                history, database, scope, context=context, check_cancel=self._check_running,
+                            )
                         checked += part_counts["total"]
                         excluded += part_counts["excluded"]
                         exclusion_reasons.update(part_exclusions)
@@ -764,6 +788,7 @@ class WechatMacRefreshService:
             check_cancel=self._check_running, on_progress=update_coverage,
             checkpoints=checkpoints,
             on_excluded=exclusions.record if exclusions else None,
+            on_compared_group=_observe_compared_video_source,
         )) as packets:
             first = next(packets, None)
             if first is not None:

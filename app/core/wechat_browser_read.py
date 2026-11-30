@@ -1,6 +1,6 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.5.0-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from collections import OrderedDict, deque
@@ -210,6 +210,18 @@ class WechatBrowserReadService:
             raise ValueError("The saved-view proof directory changed during checking.")
         return parent[:3], member
 
+    def _video_evidence_pin(self):
+        from .wechat_archive import wechat_archive_path
+        from .wechat_video_sender_cache import video_sender_cache_path
+
+        path = video_sender_cache_path(wechat_archive_path(self.root))
+        return _state(path), _state(path.with_name(path.name + "-wal"))
+
+    @staticmethod
+    def _uses_video_evidence(page):
+        session = getattr(page, "current_session", None)
+        return session is not None and (session.messaging or {}).get("kind") == "group"
+
     def _validate(self, parameters):
         from .wechat_archive import WechatArchiveRepository, _file_identity
 
@@ -413,6 +425,7 @@ class WechatBrowserReadService:
             candidate = task.get("result")
         current_proofs = self._view_proofs(parameters) if candidate is not None else None
         current_pin = self._pin() if candidate is not None else None
+        video_pin = self._video_evidence_pin() if self._uses_video_evidence(candidate) else None
         may_follow = candidate is not None and current_pin != task["pin"] and self._may_follow_source(parameters)
         drift = False
         with self._condition:
@@ -420,7 +433,10 @@ class WechatBrowserReadService:
             if result is not candidate:
                 result = None
             if result is not None:
-                if current_pin != task["pin"] or current_proofs != task["proofs"]:
+                if (
+                    current_pin != task["pin"] or current_proofs != task["proofs"]
+                    or video_pin != task["video_pin"]
+                ):
                     self._discard(task)
                     task.update(state="failed", message="Saved records changed. Try loading this view again.")
                     if may_follow:
@@ -494,6 +510,10 @@ class WechatBrowserReadService:
                         raise RuntimeError("The saved-view reader is shutting down.")
                 # A conversation read may publish counts while a list page is built.
                 list_proofs = self._proofs() if not parameters.get("session") else None
+                video_pin = (
+                    self._video_evidence_pin() if parameters.get("session")
+                    and parameters.get("chat_kind") != "direct" else None
+                )
                 # Reuse the loader's strict connection instead of building and discarding its timeline.
                 if page is None:
                     page = self._load_conversation(parameters) if strict_timeline else loader(parameters)
@@ -507,6 +527,10 @@ class WechatBrowserReadService:
                     raise ValueError("The saved message projection is not verified.")
                 size = _result_size(page)
                 proofs = self._view_proofs(parameters)
+                if not self._uses_video_evidence(page):
+                    video_pin = None
+                elif video_pin != self._video_evidence_pin():
+                    raise WechatReadSourceChanged
                 if list_proofs is not None and list_proofs != proofs:
                     raise ValueError("Conversation counts changed while building the saved list.")
                 if self._pin() != task["pin"]:
@@ -520,7 +544,7 @@ class WechatBrowserReadService:
                         if previous is not task and previous.get("result") is not None:
                             self._expire_result(previous, "This saved view expired. Try loading it again.")
                     self._result_bytes += size
-                    task.update(result=page, size=size, proofs=proofs, finished=time.monotonic(),
+                    task.update(result=page, size=size, proofs=proofs, video_pin=video_pin, finished=time.monotonic(),
                                 state="succeeded", message="Saved records are ready.")
             except WechatReadSourceChanged:
                 may_follow = self._may_follow_source(task["parameters"])
