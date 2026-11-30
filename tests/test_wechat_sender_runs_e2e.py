@@ -38,7 +38,7 @@ LONG_TEXT = (
 )
 TEXTS = (
     "One.",
-    "[BrokenHeart][BrokenHeart][BrokenHeart]真的老了[UnknownFace]<b>literal</b>",
+    "[BrokenHeart][BrokenHeart][BrokenHeart]合成示例[UnknownFace]<b>literal</b>",
     "[Image]",
     "Four.",
     "A reply.",
