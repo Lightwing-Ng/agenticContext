@@ -1,6 +1,6 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -107,7 +107,7 @@ def completion_fixture(source_binding, witness, tmp_path):
         "last_time": quote_row["timestamp_value"],
         "latest_text": quote_row["text"],
     }
-    with sqlite3.connect(history) as connection:
+    with closing(sqlite3.connect(history)) as connection, connection:
         connection.execute(
             "CREATE TABLE source_snapshots(id INTEGER PRIMARY KEY,snapshot_id TEXT,"
             "source_id TEXT,metadata TEXT)"
@@ -151,7 +151,10 @@ def completion_fixture(source_binding, witness, tmp_path):
             ),
         )
     catalog = history.with_name("resource_references.sqlite3")
-    with sqlite3.connect(catalog) as connection, sqlite3.connect(history) as primary:
+    with (
+        closing(sqlite3.connect(catalog)) as connection, connection,
+        closing(sqlite3.connect(history)) as primary, primary,
+    ):
         connection.executescript(RESOURCE_SCHEMA)
         connection.execute(
             "INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",

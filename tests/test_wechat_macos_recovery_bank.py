@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -106,7 +106,7 @@ def bank_archive(mac_archive):
         message["sender_proof"] = _proof(
             message["real_sender_id"], sender, is_session=1 if sender == PEER else 0
         )
-    with sqlite3.connect(history) as connection:
+    with closing(sqlite3.connect(history)) as connection, connection:
         partition = connection.execute("SELECT id FROM partitions").fetchone()[0]
         group_session = "wechat:" + _identifier(partition, ROOM)
         anchors = []
