@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.68.1-codex.0`
+Documentation version: `v1.68.2-codex.0`
 
 ## Bounded native resource details
 
@@ -33,6 +33,14 @@ stale base-catalog inventory. Native shadow replacements can already contain a
 fully parsed reply, forward or text record; these are not resource-detail gaps.
 Existing valid details are retained, quarantined conflicts are excluded, and
 ambiguous or contradictory new witnesses are reported rather than selected.
+
+For a group text recovered from the iPhone full-text search index with no sender,
+pass its `--message-id`, the verified source conversation's `--donor-session`,
+and the registered `--donor-shard` to `scripts/capture_wechat_resource_details.py`.
+Repeat `--message-id` for additional targets in the group. Supply `--limit` and
+a private workstation `--output` to capture the evidence. The lookup checks
+the original server message ID, group, time, text and native sender mapping.
+The resulting manifest can be staged and reviewed through the same repair command.
 
 Review the stage counters before using the separate `publish` command with
 the report, an external rollback path, and a new result receipt. Publication

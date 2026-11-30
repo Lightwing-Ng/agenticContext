@@ -1,6 +1,6 @@
-"""Exercise capture selection and exact native app evidence.
+"""Exercise capture selection and exact native app and group text evidence.
 
-Code version: v1.1.1-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from collections import Counter
@@ -214,6 +214,99 @@ def test_capture_preserves_native_labels_and_rejects_retained_label_conflicts(na
         "kind": "app", "channels_description": "Different retained description",
     }, counts) is None
     assert counts == {"native_label_conflict": 1}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_exact_text_capture_requires_one_typed_native_event(native_app, indexed):
+    context, scope, witness = native_app
+    connection = context.database.connection
+    table = projection._table(scope.peer_id)
+    target = capture.ArchiveTextTarget({}, {}, witness["server_id"])
+    counts = Counter()
+    connection.execute(
+        f"UPDATE {table} SET local_type=1,message_content=? WHERE local_id=?",
+        (f"{_SENDER}:\nA verified group text", witness["local_id"]),
+    )
+    if indexed:
+        connection.execute(f"CREATE INDEX server_lookup ON {table}(server_id)")
+
+    def native_message():
+        matches, issue = capture._native_text_coordinates(connection, table, {target.server_id})
+        assert issue is None
+        return capture._native_text_message(context, scope, target, matches[target.server_id], counts)
+
+    event = native_message()
+    assert event["sender_id"] == _SENDER and event["sender_proof"] == witness["sender_proof"]
+    assert event["text"] == "A verified group text" and event["local_id"] == witness["local_id"]
+    connection.execute(
+        f"INSERT INTO {table} SELECT local_id+1,local_type,server_id,create_time,"
+        f"real_sender_id,message_content,WCDB_CT_message_content FROM {table}",
+    )
+    assert native_message() is None
+    assert counts.pop("ambiguous_native_event") == 1
+    connection.execute(f"DELETE FROM {table} WHERE local_id<>?", (witness["local_id"],))
+    connection.execute(f"UPDATE {table} SET local_type=49")
+    assert native_message() is None
+    assert counts.pop("native_coordinate_conflict") == 1
+    connection.execute(f"DELETE FROM {table}")
+    assert native_message() is None
+    assert counts == {"native_event_absent": 1}
+
+
+def test_unindexed_group_scans_coordinates_once_and_discards_truncated_matches(native_app, monkeypatch):
+    context, scope, witness = native_app
+    connection = context.database.connection
+    table = projection._table(scope.peer_id)
+    monkeypatch.setattr(projection, "MAX_ARCHIVE_ANCHOR_ROWS", 2)
+    first_server, first_local = witness["server_id"], witness["local_id"]
+    other_server = str(int(first_server) + 100)
+    connection.execute(f'INSERT INTO "{table}"(local_id,server_id) VALUES(?,?)', (first_local + 50, other_server))
+    commands = []
+    connection.set_trace_callback(commands.append)
+    requested = {first_server, other_server, "123"}
+    assert capture._native_text_coordinates(connection, table, requested) == ({
+        first_server: [first_local], other_server: [first_local + 50], "123": [],
+    }, None)
+    scans = [sql for sql in commands if sql.startswith("SELECT ")]
+    assert len(scans) == 1 and scans[0].startswith(f'SELECT server_id,local_id FROM "{table}" LIMIT ')
+    connection.execute(f'INSERT INTO "{table}"(local_id,server_id) VALUES(?,?)', (first_local + 51, first_server))
+    assert capture._native_text_coordinates(connection, table, requested) == ({}, "native_text_lookup_row_budget")
+    connection.execute(f"CREATE INDEX native_server ON {table}(server_id)")
+    matches, issue = capture._native_text_coordinates(connection, table, requested)
+    assert issue is None and set(matches[first_server]) == {first_local, first_local + 51}
+
+
+def test_unindexed_group_lookup_preserves_connection_cancellation(native_app):
+    context, scope, witness = native_app
+    connection = context.database.connection
+    connection.set_progress_handler(lambda: 1, 1)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        capture._native_text_coordinates(connection, projection._table(scope.peer_id), {witness["server_id"]})
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--donor-shard", "db_storage/message/message_0.db"],
+    ["--message-id", "0" * 64, "--donor-session", _SESSION],
+    ["--message-id", "0" * 64, "--donor-session", _SESSION, "--donor-shard", "../message_0.db"],
+    ["--donor-session", _SESSION, "--donor-shard", "db_storage/message/message_0.db"],
+])
+def test_cli_rejects_unbounded_or_unregistered_shard_names(tmp_path, arguments):
+    with pytest.raises(SystemExit) as rejected:
+        capture.main(["--local-store", str(tmp_path), *arguments])
+    assert rejected.value.code == 2
+
+
+def test_explicit_shard_requires_one_registered_directory(monkeypatch, tmp_path):
+    shard = "db_storage/message/message_0.db"
+    registry = SimpleNamespace(references=lambda *_args, **_kwargs: [
+        SimpleNamespace(account_directory=directory, relative_path=shard)
+        for directory in ("first", "second")
+    ])
+    monkeypatch.setattr(capture.native, "KeyRegistry", lambda: registry)
+    monkeypatch.setattr(capture.native, "read_database", lambda *_: pytest.fail("Ambiguous source opened"))
+    counts = Counter(selected=1)
+    assert capture._capture(tmp_path, None, {(_OWNER, None, shard): [object()]}, counts) == ([], [])
+    assert counts["configured_source_unavailable"] == counts["uncovered"] == 1
 
 
 @pytest.mark.parametrize(("column", "replacement"), [

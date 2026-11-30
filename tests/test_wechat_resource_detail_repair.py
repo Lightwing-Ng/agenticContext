@@ -1,6 +1,6 @@
 """Resource detail batches preserve originals, prior proofs, and publication boundaries.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from contextlib import closing
@@ -8,7 +8,9 @@ from copy import deepcopy
 from datetime import UTC, datetime
 import hashlib
 import json
+import os
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +21,8 @@ from app.core import wechat_resource_details as details
 from app.core.wechat_archive import WechatArchiveRepository, _file_identity, _identifier, _time_fields
 from app.core.wechat_contacts import initialize_contact_registry
 from app.core.wechat_history_browser import query_wechat_history
+from scripts import capture_wechat_resource_details as capture_cli
+from scripts import repair_wechat_resource_details as repair_cli
 from tests.test_wechat_contacts import bind, insert_contact, observe
 from tests import test_wechat_resource_details as evidence
 from tests import test_wechat_secondary_completions as completion_evidence
@@ -408,16 +412,7 @@ def test_cross_viewer_capture_requires_an_active_exact_completion_and_preserves_
     assert details.row_sha256(original) == details.row_sha256(row)
 
 
-@pytest.mark.parametrize(("indexed", "native_text", "text_match"), [
-    ("保留,文字,格式", "保留，文字，格式", "corroborated_fts_comma_width"),
-    ("保留,文字?", "保留，文字？", "corroborated_fts_punctuation_width"),
-])
-def test_manifest_can_fill_only_an_exact_ordinary_group_text_sender(
-    repair_fixture, tmp_path, indexed, native_text, text_match,
-):
-    f = repair_fixture
-    packet = deepcopy(f.packet)
-    packet["messages"] = [evidence.native._message(81, 1, raw=native_text)]
+def _add_fts_group_text_target(f, packet, indexed):
     witness = packet["messages"][0]
     owner = "wxid_second_viewer"
     partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
@@ -463,6 +458,21 @@ def test_manifest_can_fill_only_an_exact_ordinary_group_text_sender(
             "INSERT INTO messages VALUES(" + ",".join("?" for _ in details.COLUMNS) + ")",
             tuple(row[column] for column in details.COLUMNS),
         )
+    return row, target, proof, owner, partition
+
+
+@pytest.mark.parametrize(("indexed", "native_text", "text_match"), [
+    ("保留,文字,格式", "保留，文字，格式", "corroborated_fts_comma_width"),
+    ("保留,文字?", "保留，文字？", "corroborated_fts_punctuation_width"),
+])
+def test_manifest_can_fill_only_an_exact_ordinary_group_text_sender(
+    repair_fixture, tmp_path, indexed, native_text, text_match,
+):
+    f = repair_fixture
+    packet = deepcopy(f.packet)
+    packet["messages"] = [evidence.native._message(81, 1, raw=native_text)]
+    witness = packet["messages"][0]
+    row, target, proof, owner, partition = _add_fts_group_text_target(f, packet, indexed)
     manifest = {
         "target_sessions": {row["id"]: target},
         "expected_rows": {row["id"]: details.row_sha256(row)},
@@ -505,6 +515,114 @@ def test_manifest_can_fill_only_an_exact_ordinary_group_text_sender(
     repaired, = (item for item in result.items if item.stable_id == row["id"])
     assert repaired.author_label == witness["sender_id"]
     assert repaired.messaging["viewer_display_name"] == "Verified group label"
+
+
+def _register_fts_donor(f, packet, body, monkeypatch, *, indexed_server_id):
+    message, = packet["messages"]
+    source = packet["source"]
+    anchors = packet["account_binding"]["anchors"]
+    reference = SimpleNamespace(
+        account_directory=source["account_directory"], relative_path=source["database_relative_path"],
+    )
+    registry = SimpleNamespace(
+        references=lambda account, **kwargs: [reference] if account == packet["account_id"] else [],
+    )
+    monkeypatch.setattr(capture_cli.native, "KeyRegistry", lambda: registry)
+    monkeypatch.setattr(capture_cli.projection, "_stored_witnesses", lambda *args: anchors)
+    native_rows = []
+    with closing(sqlite3.connect(f.history)) as history:
+        for anchor in anchors:
+            anchor_text, = history.execute(
+                "SELECT text FROM messages WHERE id=?", (anchor["archive_message_id"],),
+            ).fetchone()
+            native_rows.append((anchor["table"], anchor, anchor_text))
+    native_rows.append((source["table"], message, body))
+
+    def read_synthetic_database(selected):
+        assert selected is reference
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE Name2Id(user_name TEXT, is_session INTEGER)")
+        names = [packet["account_binding"]["owner_proof"], packet["peer_proof"]]
+        for anchor in anchors:
+            names.extend((anchor["peer_proof"], anchor["sender_proof"]))
+        names.append(message["sender_proof"])
+        for name in {proof["row"]["rowid"]: proof["row"] for proof in names}.values():
+            connection.execute(
+                "INSERT INTO Name2Id(rowid,user_name,is_session) VALUES(:rowid,:user_name,:is_session)",
+                name,
+            )
+        for table in {table for table, _, _ in native_rows}:
+            connection.execute(
+                f'CREATE TABLE "{table}"(local_id INTEGER PRIMARY KEY, server_id INTEGER, '
+                'local_type INTEGER, create_time INTEGER, real_sender_id INTEGER, message_content TEXT)'
+            )
+            if indexed_server_id or table != source["table"]:
+                connection.execute(f'CREATE INDEX "{table}_server" ON "{table}"(server_id)')
+        for table, event, body in native_rows:
+            connection.execute(
+                f'INSERT INTO "{table}" VALUES(?,?,1,?,?,?)',
+                (event["local_id"], int(event["server_id"]), event["create_time"],
+                 event["real_sender_id"], body),
+            )
+        return capture_cli.native.AuthenticatedDatabase(
+            connection, dict(source), reference.account_directory, False,
+        )
+
+    monkeypatch.setattr(capture_cli.native, "read_database", read_synthetic_database)
+    return reference.relative_path
+
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="requires POSIX directory handles")
+@pytest.mark.parametrize("body_conflict", [False, True], ids=["matching-body", "different-body"])
+@pytest.mark.parametrize("indexed_server_id", [True, False], ids=["server-index", "no-server-index"])
+def test_cli_captures_primary_fts_group_text_for_indexed_staging(
+    repair_fixture, tmp_path, monkeypatch, body_conflict, indexed_server_id,
+):
+    f = repair_fixture
+    packet = deepcopy(f.packet)
+    native_text = "群内，原文？"
+    packet["messages"] = [evidence.native._message(81, 1, raw=native_text)]
+    row, session, _proof, owner, _partition = _add_fts_group_text_target(f, packet, "群内,原文?")
+    shard = _register_fts_donor(
+        f, packet, "不同，原文？" if body_conflict else native_text, monkeypatch,
+        indexed_server_id=indexed_server_id,
+    )
+    workstation = (tmp_path / "workstation").resolve()
+    workstation.mkdir(mode=0o700)
+    for command in (capture_cli, repair_cli):
+        monkeypatch.setattr(command, "WORKSTATIONS", workstation)
+    output = workstation / "capture.json"
+    before = _source_bytes(f)
+    assert capture_cli.main([
+        "--local-store", str(f.root), "--message-id", row["id"], "--target-account", owner,
+        "--target-session", session, "--donor-session", packet["session_id"],
+        "--donor-shard", shard, "--limit", "1", "--output", str(output),
+    ]) == 0
+    captured = json.loads(output.read_text())
+    if body_conflict:
+        assert captured["counts"]["native_text_evidence_conflict"] == 1
+        assert captured["manifest"] == captured["packets"] == []
+    else:
+        assert captured["manifest"] == [{
+            "message_id": row["id"], "original_row_sha256": details.row_sha256(row),
+            "target_conversation_id": session,
+        }]
+        donor, = captured["packets"]
+        assert donor["account_id"] == packet["account_id"] != owner
+        assert donor["account_binding"]["schema_version"] == 2
+        assert len(donor["account_binding"]["anchors"]) == 2
+        candidate = workstation / "candidate.sqlite3"
+        review = workstation / "stage.json"
+        assert repair_cli.main([
+            "stage", "--local-store", str(f.root), "--indexed", "--message-id", row["id"],
+            "--packet", str(output), "--candidate", str(candidate), "--report", str(review),
+        ]) == 0
+        report = json.loads(review.read_text())
+        assert report["counts"]["authors_filled"] == report["counts"]["added"] == 1
+        assert report["rejected"] == {}
+        assert report["published"] is False
+    assert _source_bytes(f) == before
 
 
 def test_changed_captured_upstream_is_skipped_without_losing_prior_repairs(
