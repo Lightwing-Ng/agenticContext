@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.47.3-codex.0
+# Code version: v1.49.0-codex.0
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from .wechat_forwarded import (
 )
 from .wechat_forwarded_clocks import WechatForwardedClocks
 from .wechat_forwarded_authors import WechatForwardedAuthors
+from .wechat_forwarded_original_authors import project_forwarded_original_authors
 from .wechat_forwarded_previews import WechatForwardedPreviews
 from .wechat_html_forwarded_resources import WechatHtmlForwardedResources
 from .wechat_mac_resources import WechatMacResourceResolver
@@ -1706,6 +1707,10 @@ def query_wechat_history(
     _resolve_native_forwarded_contacts(
         items, contact_repository, display_names, account_rows, source_snapshots,
         author_resolutions=forwarded_authors,
+    )
+    project_forwarded_original_authors(
+        local_store_root, items, contact_repository, display_names,
+        authenticate_mac=_macos_recovery_receipt,
     )
     project_native_quote_padding(items, display_names, account_rows, source_snapshots)
     resource_originals = []

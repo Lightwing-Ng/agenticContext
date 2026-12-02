@@ -1,6 +1,6 @@
 """Project pinned native child clocks without rewriting HTML source observations.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from __future__ import annotations
@@ -371,7 +371,7 @@ def _snapshot(connection, proof, context=None):
     return result
 
 
-def _native_identity(connection, row, proof, context=None):
+def _native_identity(connection, row, proof, context=None, *, manifest_relative_path=None):
     snapshot, metadata = _snapshot(connection, proof, context)
     partition = connection.execute(
         "SELECT * FROM partitions WHERE id=?", (snapshot["source_id"],)
@@ -380,7 +380,10 @@ def _native_identity(connection, row, proof, context=None):
     account_hash = hashlib.md5(owner.encode()).hexdigest() if owner else ""
     locator = proof.get("locator", {})
     record = proof.get("record_id")
-    relative = locator.get("database_relative_path") if isinstance(locator, dict) else None
+    relative = (
+        locator.get("database_relative_path", manifest_relative_path)
+        if isinstance(locator, dict) else None
+    )
     if (
         not partition or not owner
         or partition["id"] != "ios-" + account_hash
