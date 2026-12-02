@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.13.2-codex.0
+Code version: v1.15.0-codex.0
 """
 
 from __future__ import annotations
@@ -60,10 +60,13 @@ from .wechat_mac_refresh_source import (
     SourceAccountBindingUnavailable,
     read_database,
 )
-from .wechat_refresh_receipts import WechatRefreshReceipts, interrupted_status
+from .wechat_refresh_receipts import (
+    MAX_REFRESH_TASKS as MAX_TASKS,
+    WechatRefreshReceipts,
+    interrupted_status,
+)
 
 
-MAX_TASKS = 32
 MAX_PACKET_BYTES = 128 * 1024**2
 FREE_SPACE_RESERVE = 512 * 1024**2
 RECEIPT_CHECKPOINT_INTERVAL = 10
@@ -242,13 +245,19 @@ class WechatMacRefreshService:
         with self._guard:
             if self._shutdown.is_set():
                 raise RefreshNotice(RefreshIssue.INTERRUPTED)
-            if self._active is not None:
-                active = self._tasks[self._active]
-                if active["scope"] == scope:
-                    return deepcopy(active["public"])
+            active = self._tasks.get(self._active)
+            live = {
+                token: task["slot"] for token, task in self._tasks.items()
+                if token == self._active or task["public"]["state"] == "running"
+            }
+            for token in live:
+                task = self._tasks[token]
+                if task["scope"] == scope and task["public"]["state"] == "running":
+                    return deepcopy(task["public"])
+            if len(live) >= MAX_TASKS:
                 raise RefreshNotice(RefreshIssue.BUSY)
-            while len(self._tasks) >= MAX_TASKS:
-                self._tasks.pop(next(iter(self._tasks)))
+            if len(self._tasks) >= MAX_TASKS:
+                self._tasks.pop(next(token for token in self._tasks if token not in live))
             token = secrets.token_urlsafe(24)
             public = {
                 "task_id": token,
@@ -258,7 +267,7 @@ class WechatMacRefreshService:
                 "total": 0,
                 "partial": False,
                 "checked": 0,
-                "phase": "preparing",
+                "phase": "queued" if active else "preparing",
                 "parts_total": 0,
                 "parts_completed": 0,
                 "part_current": 0,
@@ -278,20 +287,29 @@ class WechatMacRefreshService:
                 daemon=True,
                 name="wechat-refresh",
             )
-            lease = None
+            lease = active["lease"] if active else None
+            slot = 0
             if self._receipts is not None:
-                lease = self._receipts.claim(token)
-                if lease is None:
-                    raise RefreshNotice(RefreshIssue.BUSY)
+                if active:
+                    slot = self._receipts.reserve_queued(lease, token, live)
+                else:
+                    lease = self._receipts.claim(token)
+                    if lease is None:
+                        raise RefreshNotice(RefreshIssue.BUSY)
                 try:
                     self._receipts.write(token, public, publication_possible=False)
                 except BaseException:
-                    lease.close()
+                    if active:
+                        self._receipts.set_slot(lease, slot)
+                    else:
+                        lease.close()
                     raise
             self._tasks[token] = {
-                "scope": scope, "public": public, "thread": thread, "lease": lease,
+                "scope": scope, "public": public, "thread": thread, "lease": lease, "slot": slot,
                 "publication_possible": False, "checkpoint_at": time.monotonic(),
             }
+            if active:
+                return dict(public)
             self._active = token
             try:
                 thread.start()
@@ -314,13 +332,17 @@ class WechatMacRefreshService:
 
     def shutdown(self, *, wait=True, timeout=5.0):
         """Stop accepting work; workers check cancellation before publication."""
-        self._shutdown.set()
         with self._guard:
-            threads = [task["thread"] for task in self._tasks.values()]
-        if wait:
-            deadline = time.monotonic() + max(0, float(timeout))
-            for thread in threads:
-                thread.join(max(0, deadline - time.monotonic()))
+            self._shutdown.set()
+            active = self._tasks.get(self._active)
+            for token, task in self._tasks.items():
+                if task["public"]["state"] == "running" and task["public"]["phase"] == "queued":
+                    self._update(
+                        token, state="interrupted", partial=True, message=RefreshIssue.INTERRUPTED.value,
+                    )
+                    self._release_slot(task)
+        if wait and active is not None:
+            active["thread"].join(max(0, float(timeout)))
 
     def _update(self, token, *, publication_possible=False, **values):
         with self._guard:
@@ -344,6 +366,7 @@ class WechatMacRefreshService:
                 if (
                     first_publication_checkpoint
                     or state["state"] != "running"
+                    or phase_changed and previous["phase"] == "queued"
                     or phase_changed and (
                         state["phase"] in {"saving", "verifying"}
                         or now - task["checkpoint_at"] >= RECEIPT_CHECKPOINT_INTERVAL
@@ -679,12 +702,41 @@ class WechatMacRefreshService:
                 message=message,
             )
         finally:
-            with self._guard:
-                lease = self._tasks[token]["lease"]
-                if lease is not None:
-                    lease.close()
-                if self._active == token:
-                    self._active = None
+            self._dispatch_next(token)
+
+    def _release_slot(self, task):
+        if task["lease"] is not None:
+            try:
+                self._receipts.set_slot(task["lease"], task["slot"])
+            except OSError as error:
+                # The terminal receipt already determines the result. Cleanup must
+                # still release the dispatcher or run its remaining accepted jobs.
+                _LOGGER.warning("Could not clear a refresh lease marker (code=%s).", error.errno)
+
+    def _dispatch_next(self, completed):
+        """Finish the current scope's readback before capturing the next baseline."""
+        with self._guard:
+            task = self._tasks[completed]
+            lease = task["lease"]
+            self._release_slot(task)
+            for token, task in self._tasks.items():
+                state = task["public"]
+                if state["state"] != "running" or state["phase"] != "queued":
+                    continue
+                self._active = token
+                self._update(token, phase="preparing")
+                try:
+                    task["thread"].start()
+                except Exception:
+                    self._update(
+                        token, state="failed", partial=True, message=RefreshIssue.WORKER_START_FAILED.value,
+                    )
+                    self._release_slot(task)
+                    continue
+                return
+            self._active = None
+            if lease is not None:
+                lease.close()
 
     def _run_account(self, token, owner):
         from .wechat_account_checkpoints import AccountCheckpoints

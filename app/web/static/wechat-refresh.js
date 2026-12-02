@@ -1,4 +1,4 @@
-/* Code version: v1.16.0-codex.0 */
+/* Code version: v1.17.0-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -11,7 +11,7 @@
     const resultKey = "agenticContextWechatRefreshV1";
     const pendingKey = "agenticContextWechatPendingRefreshV1";
     const contactReturnKey = "agenticContextWechatContactReturnV1";
-    // Keep this browser's status watch bounded independently of the worker.
+    // The active refresh gets its full status watch after leaving the queue.
     const statusLifetime = 2 * 60 * 60 * 1_000;
     const statusOutageLimit = 30_000;
     const refreshStatusPath = /^\/api\/browser\/wechat\/refresh\/[A-Za-z0-9_-]{24,128}$/;
@@ -349,6 +349,12 @@
     }
 
     function progressCopy(snapshot, account, { showSourceCounts = true, listSource = false } = {}) {
+        if (snapshot.phase === "queued") {
+            return {
+                copy: "This refresh is queued. It will start automatically after earlier refreshes finish saving.",
+                details: [],
+            };
+        }
         const total = count(snapshot.parts_total);
         const current = count(snapshot.part_current);
         const completed = count(snapshot.parts_completed);
@@ -451,7 +457,7 @@
 
     async function waitForRefresh(statusUrl, expiresAt, onProgress) {
         let outageStart;
-        while (statusUrl && Date.now() < expiresAt) {
+        while (statusUrl && (expiresAt === null || Date.now() < expiresAt)) {
             await wait(1_000);
             const controller = new AbortController();
             const timeout = window.setTimeout(() => controller.abort(), 10_000);
@@ -472,6 +478,10 @@
                     }
                     if (snapshot.state === "running") {
                         outageStart = undefined;
+                        if ((snapshot.phase === "queued") !== (expiresAt === null)) {
+                            expiresAt = snapshot.phase === "queued" ? null : Date.now() + statusLifetime;
+                            savePendingRefresh(statusUrl, expiresAt);
+                        }
                         onProgress(snapshot);
                         continue;
                     }
@@ -563,7 +573,7 @@
                 if (result.state === "running") {
                     showProgress(result);
                     const statusUrl = refreshStatusUrl(result.status_url);
-                    const expiresAt = Date.now() + statusLifetime;
+                    const expiresAt = result.phase === "queued" ? null : Date.now() + statusLifetime;
                     if (statusUrl) savePendingRefresh(statusUrl, expiresAt);
                     result = await waitForRefresh(statusUrl, expiresAt, showProgress);
                 }

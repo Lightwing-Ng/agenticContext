@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.7.2-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from __future__ import annotations
@@ -253,6 +253,42 @@ def test_refresh_failure_restores_the_action_and_shows_a_shared_error_notice(
         banner.hover()
         banner.get_by_role("button", name="Close refresh result", exact=True).click()
         expect(banner).to_be_hidden()
+    finally:
+        context.close()
+
+
+def test_queued_refresh_waits_across_reload_and_starts_without_resubmitting(
+    disposable_browser, wechat_server, refresh_keys,
+):
+    context, page = _open_chat(disposable_browser, wechat_server)
+    snapshot = {"state": "running", "phase": "queued"}
+    starts = []
+    try:
+        refresh = page.locator("[data-wechat-conversation-refresh]")
+        endpoint = urljoin(wechat_server, refresh.get_attribute("data-wechat-refresh-url"))
+        def start(route):
+            starts.append(route.request.method)
+            route.fulfill(status=202, json={**snapshot, "status_url": _STATUS_URL})
+
+        page.route(endpoint, start)
+        page.route("**" + _STATUS_URL, lambda route: route.fulfill(json=dict(snapshot)))
+        page.route("**/api/cache/activity", lambda route: route.fulfill(json={"tasks": []}))
+        page.clock.install()
+        refresh.click()
+        modal = page.get_by_role("dialog", name="Refreshing chat history")
+        copy = modal.locator("#cache_wait_modal_copy")
+        queued = "This refresh is queued. It will start automatically after earlier refreshes finish saving."
+        expect(copy).to_have_text(queued)
+        expect(modal.get_by_role("listitem")).to_have_count(0)
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+        page.clock.fast_forward(3 * 60 * 60 * 1_000)
+        page.reload(wait_until="domcontentloaded")
+        expect(copy).to_have_text(queued)
+        snapshot.update(phase="reading", parts_total=2, part_current=1)
+        expect(copy).to_have_text("Reading chat sources.")
+        expect(modal.get_by_role("progressbar")).to_be_visible()
+        expect(refresh).to_be_disabled()
+        assert starts == ["POST"]
     finally:
         context.close()
 

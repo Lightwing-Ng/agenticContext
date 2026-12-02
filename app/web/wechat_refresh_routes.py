@@ -1,6 +1,6 @@
 """Expose account-scoped local WeChat refresh jobs without exposing credentials.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -69,12 +69,13 @@ def _start_refresh(start, identifier, scope):
     token = started.get("task_id") if isinstance(started, dict) else None
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return _response({"error": "The refresh could not be started."}, 503)
-    return _response(
-        {"state": "running", "status_url": url_for(
-            "local_resources.browser_wechat_refresh_status", token=token,
-        )},
-        202,
-    )
+    result = {
+        "state": "running",
+        "status_url": url_for("local_resources.browser_wechat_refresh_status", token=token),
+    }
+    if started.get("phase") == "queued":
+        result["phase"] = "queued"
+    return _response(result, 202)
 
 
 def selected_refresh_account(account_key, messaging):

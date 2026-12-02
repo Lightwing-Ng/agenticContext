@@ -1,13 +1,14 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.6.0-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from __future__ import annotations
 
 
 PHASES = frozenset(
-    {"preparing", "members", "reading", "archive", "comparing", "checking", "saving", "verifying", "complete"}
+    {"queued", "preparing", "members", "reading", "archive", "comparing", "checking",
+     "saving", "verifying", "complete"}
 )
 COUNTERS = (
     "parts_total",
