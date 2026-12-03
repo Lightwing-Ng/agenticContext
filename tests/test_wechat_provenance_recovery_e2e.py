@@ -1,6 +1,6 @@
 """Expanded source metadata closes back to its compact, selectable message.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ def test_passive_metadata_restores_compact_geometry_and_reuses_quote_divider(
         _settle(page, details)
         summary.click()
         _assert_restored(page, card, details, baseline)
-        expect(text).to_have_text("Two.")
+        expect(text).to_have_text(sender_fixtures.TEXTS[1])
         assert fixture.history.read_bytes() == fixture.original
 
         quote = quoted_reply_server

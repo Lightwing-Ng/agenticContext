@@ -1,6 +1,6 @@
 """An account repeat skips only completed, input-identical native chat comparisons.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from contextlib import closing
@@ -301,6 +301,7 @@ def test_signed_repeat_accepts_a_proven_lock_byte_page_and_rechecks_a_changed_in
     root, _history, session, records = refresh_archive
     scope = projection.resolve_scope(root, session)
     registry = fixtures.Registry(tmp_path)
+    monkeypatch.setattr(service, "sys", SimpleNamespace(version_info=(3, 14)))
     path = registry.values[0].database_path
     page_size = checkpoints.cipher.PAGE_SIZE
     pages = checkpoints.cipher.LOCK_BYTE_PAGE_NUMBER + 1
