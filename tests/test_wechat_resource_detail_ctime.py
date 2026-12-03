@@ -1,6 +1,6 @@
 """Resource repairs rebind only fully proved canonical-bank ctime changes.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from copy import deepcopy
@@ -125,13 +125,24 @@ def test_late_change_during_full_rehash_cannot_create_a_rebind(published_bank, m
     assert proof.audit == []
 
 
-def test_old_report_without_a_full_bank_proof_keeps_strict_identity(published_bank):
+@pytest.mark.parametrize("change", ("recorded_ctime", "file_mtime"))
+def test_old_report_without_a_full_bank_proof_keeps_strict_identity(published_bank, monkeypatch, change):
     f = published_bank
     repository = WechatArchiveRepository(f.root)
     report = {"input_identities": repair._inputs(repository)}
     repair._RepairInputProof(repository, report=report)
-    _ctime_only(_path(f))
-    with pytest.raises(ValueError):
+    path = _path(f)
+    if change == "recorded_ctime":
+        # Legacy reports use stat ctime, which is creation time on Windows.
+        # Exercise a changed recorded pin independently of native ChangeTime.
+        observed = deepcopy(report["input_identities"])
+        observed[str(path.absolute())]["ctime_ns"] += 1
+        monkeypatch.setattr(repair, "_inputs", lambda _repository: deepcopy(observed))
+    else:
+        state = path.stat()
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+    assert repair._inputs(repository) != report["input_identities"]
+    with pytest.raises(ValueError, match="input changed before its full-file verification"):
         repair._RepairInputProof(repository, report=report)
 
 
