@@ -1,4 +1,4 @@
-/* Code version: v1.17.0-codex.0 */
+/* Code version: v1.18.0-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -22,8 +22,15 @@
     const wait = (milliseconds) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
     const memberSnapshotMessages = {
         saved: "Member snapshot saved.",
+        partial: "Some member snapshots were saved; others could not be saved.",
         unavailable: "Local member list unavailable.",
         failed: "Member snapshot could not be saved.",
+    };
+    const accountMemberSnapshotMessages = {
+        ...memberSnapshotMessages,
+        saved: "Member snapshots saved.",
+        unavailable: "Local member lists unavailable.",
+        failed: "Member snapshots could not be saved.",
     };
     const excludedReasonCopy = {
         row_missing_zstd_dictionary: "required an unavailable compression dictionary",
@@ -370,7 +377,7 @@
         const source = position ? `source ${position}` : "available chat sources";
         const phases = {
             preparing: account ? "Preparing chat sources for this account." : "Preparing available chat sources.",
-            members: "Saving the local group member snapshot.",
+            members: account ? "Saving local group member snapshots." : "Saving the local group member snapshot.",
             reading: `Reading ${listSource ? "chat sources" : source}.`,
             archive: "Preparing the saved conversation for comparison.",
             comparing: listSource ? "Comparing stored records. New messages are counted after saving."
@@ -452,8 +459,9 @@
 
     function memberSnapshotMessage(snapshot) {
         const status = snapshot.member_snapshot;
-        return typeof status === "string" && Object.hasOwn(memberSnapshotMessages, status)
-            ? memberSnapshotMessages[status]
+        const messages = snapshot.account ? accountMemberSnapshotMessages : memberSnapshotMessages;
+        return typeof status === "string" && Object.hasOwn(messages, status)
+            ? messages[status]
             : "";
     }
 

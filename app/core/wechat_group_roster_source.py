@@ -1,8 +1,9 @@
 """Read a cross-checked member set from an authenticated local contact database.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -13,7 +14,9 @@ from .wechat_contacts import classify_wechat_identifier
 from .wechat_identity import MAX_ROOM_MEMBERS, _fields, _selected_blobs, _text
 
 
+# Keep the snapshot proof format compatible with the existing repository.
 VERSION = "v1.1.0-codex.0"
+MAX_ROSTER_GROUPS = 100_000
 _CONTACT_DATABASE = "db_storage/contact/contact.db"
 _SAFE_TAILS = frozenset({
     "none", "uncommitted_frames", "zero_preallocation", "stale_salt_tail",
@@ -126,8 +129,7 @@ def _room_members(blob):
     return members
 
 
-def _read_members(database, account_id, peer_id):
-    connection = database.connection
+def _validate_schema(connection):
     for table, columns in _SCHEMA.items():
         ordinary = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -139,6 +141,10 @@ def _read_members(database, account_id, peer_id):
             })
         ):
             raise native.RefreshError("The native contact schema is unsupported.")
+
+
+def _read_members(database, account_id, peer_id):
+    connection = database.connection
     rooms = connection.execute(
         "SELECT id,owner,ext_buffer FROM chat_room WHERE username=?", (peer_id,)
     ).fetchall()
@@ -196,10 +202,8 @@ def _read_members(database, account_id, peer_id):
     }
 
 
-def capture_group_roster(account_id, peer_id, *, registry=None, check_cancel=None):
-    """Capture a complete committed local roster with retained source boundaries."""
-    if classify_wechat_identifier(peer_id)["kind"] != "group":
-        raise native.RefreshError("A roster needs an exact native group.")
+@contextmanager
+def _contact_database(account_id, registry, check_cancel):
     reference = _contact_reference(
         account_id, registry or native.KeyRegistry(), load_key=True,
     )
@@ -214,29 +218,77 @@ def capture_group_roster(account_id, peer_id, *, registry=None, check_cancel=Non
         ):
             raise native.RefreshError("The contact database authentication is incomplete.")
         try:
-            members, member_proof = _read_members(database, account_id, peer_id)
+            _validate_schema(database.connection)
         except sqlite3.DatabaseError:
             raise native.RefreshError("The native contact schema is unsupported.") from None
-        return {
-            "account_id": account_id,
-            "peer_id": peer_id,
-            "observed_at": datetime.now(UTC).isoformat(),
-            "members": members,
-            "member_count": len(members),
-            "complete": True,
-            "source": {
-                **database.source,
-                "adapter_version": VERSION,
-                "account_directory": reference.account_directory,
-                "table": "chat_room",
-                "database_relative_path": _CONTACT_DATABASE,
-                "completeness_scope": "committed_local_roster",
-                "member_set_cross_checked": True,
-                "roster_count": len(members),
-                "wal_tail_complete": not database.partial,
-                "wal_tail_status": database.wal_tail_status,
-                **member_proof,
-            },
-        }
+        yield database
     finally:
         database.close()
+
+
+def _capture_snapshot(database, account_id, peer_id, observed_at):
+    try:
+        members, member_proof = _read_members(database, account_id, peer_id)
+    except sqlite3.DatabaseError:
+        raise native.RefreshError("The native contact schema is unsupported.") from None
+    return {
+        "account_id": account_id,
+        "peer_id": peer_id,
+        "observed_at": observed_at,
+        "members": members,
+        "member_count": len(members),
+        "complete": True,
+        "source": {
+            **database.source,
+            "adapter_version": VERSION,
+            "account_directory": database.account_directory,
+            "table": "chat_room",
+            "database_relative_path": _CONTACT_DATABASE,
+            "completeness_scope": "committed_local_roster",
+            "member_set_cross_checked": True,
+            "roster_count": len(members),
+            "wal_tail_complete": not database.partial,
+            "wal_tail_status": database.wal_tail_status,
+            **member_proof,
+        },
+    }
+
+
+def capture_group_roster(account_id, peer_id, *, registry=None, check_cancel=None):
+    """Capture a complete committed local roster with retained source boundaries."""
+    if classify_wechat_identifier(peer_id)["kind"] != "group":
+        raise native.RefreshError("A roster needs an exact native group.")
+    with _contact_database(account_id, registry, check_cancel) as database:
+        return _capture_snapshot(database, account_id, peer_id, datetime.now(UTC).isoformat())
+
+
+def iter_account_group_rosters(account_id, peer_ids, *, registry=None, check_cancel=None):
+    """Reuse one authenticated source; yield complete active rosters or failed peers.
+
+    Historical groups absent from the active local contact list are skipped. An
+    absent group never supplies an empty roster or evidence that members left.
+    """
+    selected = set()
+    for peer in peer_ids:
+        if classify_wechat_identifier(peer)["kind"] != "group":
+            raise native.RefreshError("A roster needs an exact native group.")
+        selected.add(peer)
+        if len(selected) > MAX_ROSTER_GROUPS:
+            raise native.RefreshError("The selected group roster scope exceeds its budget.")
+    if not selected:
+        return
+    with _contact_database(account_id, registry, check_cancel) as database:
+        observed_at = datetime.now(UTC).isoformat()
+        active = {
+            row["username"] for row in database.connection.execute(
+                "SELECT username FROM contact WHERE is_in_chat_room=1 AND delete_flag=0",
+            ) if row["username"] in selected
+        }
+        for peer in sorted(active):
+            if check_cancel is not None:
+                check_cancel()
+            try:
+                snapshot = _capture_snapshot(database, account_id, peer, observed_at)
+            except native.RefreshError:
+                snapshot = None
+            yield peer, snapshot

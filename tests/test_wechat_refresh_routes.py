@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.2.5-codex.0
+Code version: v1.2.6-codex.0
 """
 
 from types import SimpleNamespace
@@ -97,6 +97,19 @@ def test_account_refresh_accepts_one_account_and_returns_the_existing_opaque_sta
     service.start_account = Mock(side_effect=LookupError("private path"))
     response = client.post(ACCOUNT_ENDPOINT, json={"account_id": "wxid_unknown"})
     assert response.status_code == 404 and b"private path" not in response.data
+
+
+@pytest.mark.parametrize("outcome", ("saved", "partial", "unavailable", "failed"))
+def test_member_snapshot_outcome_remains_independent_of_successful_message_refresh(refresh_client, outcome):
+    client, service, _calls = refresh_client
+    service.status = lambda _token: {
+        "state": "succeeded", "added": 0, "total": 0, "member_snapshot": outcome,
+    }
+    response = client.get("/api/browser/wechat/refresh/" + TOKEN)
+    assert response.status_code == 200
+    assert response.json == {
+        "state": "succeeded", "added": 0, "total": 0, "member_snapshot": outcome, "partial": False,
+    }
 
 
 @pytest.mark.parametrize("payload", [

@@ -1,6 +1,6 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.6.1-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ def safe_progress(value, *, require_phase=False):
         result["partial"] = value["partial"]
     if "member_snapshot" in value:
         status = value["member_snapshot"]
-        if status not in ("saved", "unavailable", "failed"):
+        if status not in ("saved", "partial", "unavailable", "failed"):
             raise ValueError("Refresh progress has an unsupported member snapshot result.")
         result["member_snapshot"] = status
     total = result.get("parts_total")

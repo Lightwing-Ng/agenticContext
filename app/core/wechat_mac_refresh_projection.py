@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.13.1-codex.0
+Code version: v1.13.2-codex.0
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from . import wechat_macos_recovery_bank as bank
 from .compute_resources import discover_compute_resources
 from .wechat_archive import WechatArchiveRepository, _file_identity, wechat_archive_path
 from .wechat_group_membership import native_membership_fields
+from .wechat_macos_recovery import has_authenticated_content_pages
 from .wechat_mac_refresh_source import (
     MAX_NAMES,
     RefreshError,
@@ -1119,6 +1120,11 @@ def prepare_packet(
                     "unix_timestamp": row["create_time"] if type(row["create_time"]) is int else None,
                     "native_type": row["local_type"] if type(row["local_type"]) is int else None,
                     "source_complete": not database.partial and source.get("integrity_check") == "ok",
+                    "source_authenticated": (
+                        source.get("integrity_check") == "ok"
+                        and has_authenticated_content_pages(source)
+                    ),
+                    "source_proof": source,
                     "main_sha256": source.get("main_sha256"),
                     "wal_sha256": source.get("wal_sha256"),
                     "reason": reason,

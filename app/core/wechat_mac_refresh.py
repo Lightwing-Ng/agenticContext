@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.13.3-codex.0
+Code version: v1.14.0-codex.0
 """
 
 from __future__ import annotations
@@ -472,6 +472,53 @@ class WechatMacRefreshService:
         else:
             self._update(token, member_snapshot="saved")
 
+    def _capture_account_member_snapshots(self, token, owner, inventory):
+        from .wechat_group_roster_source import iter_account_group_rosters, roster_source_available
+
+        self._check_running()
+        peers = {scope.peer_id for scope in inventory.scopes if scope.kind == "group"}
+        saved = failed = 0
+        try:
+            if any(scope.account_id != owner for scope in inventory.scopes):
+                raise RefreshError("The member snapshot crossed its selected account.")
+            if not peers or not roster_source_available(owner, registry=self.registry):
+                self._update(token, member_snapshot="unavailable")
+                return
+            self._update(token, phase="members")
+            repository = WechatGroupRosterRepository(self.root)
+            seen = set()
+            with closing(iter_account_group_rosters(
+                owner, peers, registry=self.registry, check_cancel=self._check_running,
+            )) as snapshots:
+                for peer, snapshot in snapshots:
+                    self._check_running()
+                    if bank._identity(inventory.history_path) != inventory.history_identity:
+                        raise RefreshError("The member snapshot archive scope changed.")
+                    if (
+                        peer not in peers or peer in seen or not isinstance(snapshot, dict)
+                        or snapshot.get("account_id") != owner or snapshot.get("peer_id") != peer
+                    ):
+                        failed += 1
+                        continue
+                    seen.add(peer)
+                    try:
+                        self._update(token, publication_possible=True)
+                        self._check_running()
+                        repository.save(snapshot)
+                    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                        self._check_running()
+                        failed += 1
+                    else:
+                        saved += 1
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+            self._check_running()
+            failed += 1
+        if failed:
+            status = "partial" if saved else "failed"
+        else:
+            status = "saved" if saved else "unavailable"
+        self._update(token, member_snapshot=status)
+
     def _run(self, token, scope):
         try:
             if sys.version_info[:2] < (3, 14):
@@ -807,6 +854,7 @@ class WechatMacRefreshService:
                 published_identity, self._check_running, published_sha256=receipt.get("candidate_sha256"),
             )
             exclusions.commit(published_identity, coverage, self._check_running)
+        self._capture_account_member_snapshots(token, owner, inventory)
         partial = bool(
             self.status(token)["partial"] or receipt.get("conflicts")
             or receipt.get("variants")
