@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.2.0-codex.0`
+Documentation version: `v1.2.1-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -62,8 +62,11 @@ Explicit policies use index version 2 and a distinct review-report version. Lega
 entries retain their original projection algorithm and hashes. Deploy a reader
 that supports version 2 before publishing such a candidate: an old reader rejects
 the new index, and an old publisher rejects its versioned review report. Staging
-and publication both recheck the current input identities; a changed archive
-requires a new review rather than publishing a stale candidate.
+and publication both recheck the current input identities. A canonical bank whose
+only changed identity field is ctime may be rebound only after its complete file
+SHA-256 matches the proof captured before staging. The report and publication
+receipt preserve the uninterrupted identity audit. Other input changes require a
+new review, and any source change after installation rolls back the candidate.
 
 ## Existing local configuration
 

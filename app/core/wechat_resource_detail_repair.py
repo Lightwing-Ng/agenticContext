@@ -1,6 +1,6 @@
 """Review and atomically publish bounded native resource-detail batches.
 
-Code version: v1.5.0-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from collections import Counter, defaultdict
@@ -36,6 +36,126 @@ INDEX_POLICY_REPORT_VERSION = "v1.1.0-codex.0"
 MAX_PACKETS = 128
 MAX_EVENTS = 100_000
 MAX_INDEX_PACKETS = 1024
+
+
+def _only_ctime_changed(before, after):
+    return (
+        isinstance(before, dict) and isinstance(after, dict)
+        and set(before) == set(after) and "ctime_ns" in before
+        and before["ctime_ns"] != after["ctime_ns"]
+        and all(before[key] == after[key] for key in before if key != "ctime_ns")
+    )
+
+
+def _bank_pin_matches(native, outer):
+    if native is None:
+        return outer is None
+    fields = {"dev": "dev", "ino": "inode", "size": "size", "mtime_ns": "mtime_ns"}
+    if os.name != "nt":
+        fields["ctime_ns"] = "ctime_ns"
+    return isinstance(outer, dict) and all(native.get(key) == outer.get(other) for key, other in fields.items())
+
+
+class _RepairInputProof:
+    """Allow only a fully rehashed canonical bank's ctime to cross a capture boundary."""
+
+    def __init__(self, repository, *, report=None):
+        self.repository = repository
+        self.path = repository.path.with_name("macos_recovery.sqlite3")
+        self.key = str(self.path.absolute())
+        self.audit = deepcopy(report.get("canonical_bank_storage_rebindings", [])) if report else []
+        if not isinstance(self.audit, list) or any(not isinstance(entry, dict) for entry in self.audit):
+            raise ValueError("Invalid canonical bank storage rebind audit.")
+        self.seen = 0
+        proof = report.get("canonical_bank_proof") if report else None
+        if self.audit and proof is None:
+            raise ValueError("A bank rebind audit requires its captured full-file proof.")
+        self.pins = deepcopy(report["input_identities"]) if report else _inputs(repository)
+        observed = _inputs(repository)
+        if observed != self.pins and (
+            proof is None or not _only_ctime_changed(self.pins.get(self.key), observed.get(self.key))
+            or {**observed, self.key: self.pins.get(self.key)} != self.pins
+        ):
+            raise ValueError("A resource repair input changed before its full-file verification.")
+        self.frozen = bank.FrozenMacBankInputs(repository.path) if report is None or proof is not None else None
+        if proof is not None:
+            if (
+                not isinstance(proof, dict) or set(proof) != {"file_sha256", "input_identities"}
+                or not isinstance(proof["file_sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", proof["file_sha256"]) is None
+                or proof["file_sha256"] != self.frozen.digest
+                or not isinstance(proof["input_identities"], dict)
+            ):
+                raise ValueError("The canonical bank lost its captured full-file proof.")
+            saved, current = proof["input_identities"], self.frozen.inputs
+            before, after = saved.get(self.path.name), current.get(self.path.name)
+            previous = None
+            for entry in self.audit:
+                if (
+                    set(entry) != {"phase", "basis", "before_identity", "after_identity", "file_sha256"}
+                    or not isinstance(entry["phase"], str) or not 1 <= len(entry["phase"]) <= 128
+                    or entry["basis"] != "canonical_bank_ctime_only_exact_file_sha256_v1"
+                    or entry["file_sha256"] != self.frozen.digest
+                    or not _only_ctime_changed(entry["before_identity"], entry["after_identity"])
+                    or previous is not None and entry["before_identity"] != previous
+                ):
+                    raise ValueError("The captured bank rebind audit lost its uninterrupted byte proof.")
+                previous = entry["after_identity"]
+            if previous is not None and previous != before:
+                raise ValueError("The captured bank rebind audit differs from its final storage pin.")
+            if (
+                not _bank_pin_matches(before, self.pins.get(self.key))
+                or {**current, self.path.name: before} != saved
+                or before != after and not _only_ctime_changed(before, after)
+            ):
+                raise ValueError("The canonical bank differs from its captured storage identity.")
+            if before != after:
+                self.audit.append({
+                    "phase": "detail_publication_initial", "basis": "canonical_bank_ctime_only_exact_file_sha256_v1",
+                    "before_identity": deepcopy(before), "after_identity": deepcopy(after),
+                    "file_sha256": self.frozen.digest,
+                })
+        self.current("detail_publication_initial" if report else "detail_stage_initial")
+
+    def current(self, phase, *, allow_rebind=True, published_key=None):
+        observed = _inputs(self.repository)
+        expected = {key: value for key, value in self.pins.items() if key != published_key}
+        actual = {key: value for key, value in observed.items() if key != published_key}
+        if actual != expected:
+            before, after = expected.get(self.key), actual.get(self.key)
+            if (
+                not allow_rebind or self.frozen is None or self.frozen.digest is None
+                or not _only_ctime_changed(before, after)
+                or {**actual, self.key: before} != expected
+            ):
+                raise ValueError("A resource repair input changed outside a proven bank ctime rebind.")
+        if self.frozen is not None:
+            if not allow_rebind and bank._inputs(self.repository.path) != self.frozen.inputs:
+                raise ValueError("A frozen source changed after the final publication proof.")
+            self.frozen.current(self.repository.path, phase)
+            if not _bank_pin_matches(self.frozen.inputs.get(self.path.name), observed.get(self.key)):
+                raise ValueError("The canonical bank proof does not match the complete resource input pin.")
+        if _inputs(self.repository) != observed:
+            raise ValueError("A resource repair input changed during its full-file verification.")
+        if self.frozen is not None:
+            if bank._inputs(self.repository.path) != self.frozen.inputs:
+                raise ValueError("A frozen source changed after its full-file verification.")
+            self.audit.extend(deepcopy(self.frozen.rebindings[self.seen:]))
+            self.seen = len(self.frozen.rebindings)
+        if self.key in observed:
+            self.pins[self.key] = observed[self.key]
+        return deepcopy(self.pins)
+
+    def evidence(self):
+        if self.frozen is None or self.frozen.digest is None:
+            return {}
+        return {
+            "canonical_bank_proof": {
+                "file_sha256": self.frozen.digest,
+                "input_identities": deepcopy(self.frozen.inputs),
+            },
+            "canonical_bank_storage_rebindings": deepcopy(self.audit),
+        }
 
 
 def _sha(raw):
@@ -200,7 +320,8 @@ def stage_resource_detail_repair(
         or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in selected)
     ):
         raise ValueError("Select a bounded nonempty resource repair scope.")
-    pins = _inputs(repository)
+    inputs = _RepairInputProof(repository)
+    pins = inputs.pins
     retained, prior_identity = load_registry(repository.path)
     json_ids = {entry["message_id"] for entry in retained}
     index_pin = detail_index.index_identity(index_path)
@@ -481,7 +602,8 @@ def stage_resource_detail_repair(
                     rejected["captured_target_absent"] += len(missing)
     if checked_existing != existing.keys():
         raise ValueError("The repair did not preserve every prior detail scope.")
-    if _inputs(repository) != pins or registry_identity(repository.path) != prior_identity:
+    pins = inputs.current("detail_stage_complete")
+    if registry_identity(repository.path) != prior_identity:
         raise ValueError("A resource repair input changed during staging.")
     if indexed:
         detail_index.write_index(candidate, (
@@ -494,6 +616,7 @@ def stage_resource_detail_repair(
         _write_private_bytes(candidate, encoded)
         digest = _sha(encoded)
         report_version = VERSION
+    pins = inputs.current("detail_stage_candidate_complete")
     return {
         "version": report_version, "published": False, "candidate": str(candidate),
         "candidate_sha256": digest, "candidate_bytes": candidate.stat().st_size,
@@ -504,6 +627,7 @@ def stage_resource_detail_repair(
         **({"indexed": True, "prior_index_identity": index_pin} if indexed else {}),
         **({"incomplete_scopes": incomplete_scopes} if incomplete_scopes else {}),
         **({"policy": policy} if policy is not None else {}),
+        **inputs.evidence(),
     }
 
 
@@ -530,13 +654,14 @@ def publish_resource_detail_repair(local_store_root, report, *, rollback_path):
     if _sha(raw) != report["candidate_sha256"]:
         raise ValueError("The reviewed resource detail candidate changed.")
     with global_refresh_guard(local_store_root):
-        if (
-            _inputs(repository) != report["input_identities"]
-            or registry_identity(repository.path) != report["prior_registry_identity"]
-        ):
+        inputs = _RepairInputProof(repository, report=report)
+        if registry_identity(repository.path) != report["prior_registry_identity"]:
             raise ValueError("Resource detail publication inputs changed.")
         if report["changed"] is False:
-            return {**report, "published": False, "unchanged": True}
+            return {
+                **report, "published": False, "unchanged": True,
+                "publication_input_identities": inputs.pins, **inputs.evidence(),
+            }
         prior = target.read_bytes() if target.exists() else None
         if prior is not None:
             _write_private_bytes(rollback, prior)
@@ -545,18 +670,13 @@ def publish_resource_detail_repair(local_store_root, report, *, rollback_path):
         installed = False
         try:
             _write_private_bytes(temporary, raw, descriptor=descriptor)
-            if _inputs(repository) != report["input_identities"]:
-                raise ValueError("A source changed before resource detail publication.")
+            inputs.current("detail_publication_before_replace")
             os.replace(temporary, target)
             installed = True
             if target.read_bytes() != raw:
                 raise ValueError("Resource detail readback differs from its candidate.")
-            after = _inputs(repository)
             key = str(target.resolve())
-            if {k: v for k, v in after.items() if k != key} != {
-                k: v for k, v in report["input_identities"].items() if k != key
-            }:
-                raise ValueError("An original source changed during detail publication.")
+            inputs.current("detail_publication_readback", allow_rebind=False, published_key=key)
             sync_completion_directory(target.parent)
         except BaseException:
             if installed and target.is_file() and target.read_bytes() == raw:
@@ -573,6 +693,7 @@ def publish_resource_detail_repair(local_store_root, report, *, rollback_path):
         **deepcopy(report), "published": True, "unchanged": False,
         "target": str(target), "target_identity": registry_identity(repository.path),
         "rollback": str(rollback) if prior is not None else None,
+        "publication_input_identities": inputs.pins, **inputs.evidence(),
     }
 
 
@@ -593,20 +714,24 @@ def _publish_indexed_resource_details(repository, local_store_root, candidate, t
         raise ValueError("The resource detail report version differs from its candidate index.")
     rebased_key = str(target.absolute())
     prior = report["prior_index_identity"]
-    expected_inputs = report["input_identities"]
+    inputs = None
 
-    def unchanged():
+    def unchanged(phase):
+        inputs.current(phase)
         return (
-            _inputs(repository) == expected_inputs
-            and detail_index.index_identity(target) == prior
+            detail_index.index_identity(target) == prior
             and detail_index.index_identity(candidate) == before
         )
 
     with global_refresh_guard(local_store_root):
-        if not unchanged():
+        inputs = _RepairInputProof(repository, report=report)
+        if not unchanged("detail_index_publication_initial"):
             raise ValueError("Resource detail index inputs changed before publication.")
         if report["changed"] is False:
-            return {**report, "published": False, "unchanged": True}
+            return {
+                **report, "published": False, "unchanged": True,
+                "publication_input_identities": inputs.pins, **inputs.evidence(),
+            }
         if prior is not None:
             _copy_private_index(target, rollback)
             if detail_index.file_sha256(rollback) != detail_index.file_sha256(target):
@@ -614,18 +739,14 @@ def _publish_indexed_resource_details(repository, local_store_root, candidate, t
         with tempfile.TemporaryDirectory(prefix=".resource-detail-index-", dir=target.parent) as directory:
             staged = Path(directory) / target.name
             _copy_private_index(candidate, staged)
-            if detail_index.file_sha256(staged) != expected_digest or not unchanged():
+            if detail_index.file_sha256(staged) != expected_digest or not unchanged("detail_index_before_replace"):
                 raise ValueError("Resource detail index changed while preparing publication.")
             os.replace(staged, target)
             try:
                 final_pin = detail_index.index_identity(target)
-                final_inputs = _inputs(repository)
-                if (
-                    detail_index.file_sha256(target) != expected_digest
-                    or {k: v for k, v in final_inputs.items() if k != rebased_key}
-                    != {k: v for k, v in expected_inputs.items() if k != rebased_key}
-                ):
+                if detail_index.file_sha256(target) != expected_digest:
                     raise ValueError("Published resource detail index failed source readback.")
+                inputs.current("detail_index_readback", allow_rebind=False, published_key=rebased_key)
                 sync_completion_directory(target.parent)
             except BaseException:
                 if detail_index.file_sha256(target) == expected_digest:
@@ -640,4 +761,5 @@ def _publish_indexed_resource_details(repository, local_store_root, candidate, t
         **deepcopy(report), "published": True, "unchanged": False,
         "target": str(target), "target_identity": final_pin,
         "rollback": str(rollback) if prior is not None else None,
+        "publication_input_identities": inputs.pins, **inputs.evidence(),
     }
