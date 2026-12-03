@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.7.2-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from __future__ import annotations
@@ -389,9 +389,9 @@ def test_refresh_reloads_the_same_scope_and_preserves_contact_history_for_one_no
         assert page.url == original_url
         banner = page.locator("[data-wechat-refresh-banner]")
         expect(banner).to_be_visible()
-        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history refresh finished with exceptions")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history refresh completed with gaps")
         expect(banner.locator("[data-wechat-refresh-copy]")).to_have_text(
-            summary + " Some sources could not be refreshed."
+            summary + " Some source records still need verification."
         )
         state = page.evaluate("window.history.state")
         assert state["unrelated"] == {"value": "preserved"}
@@ -402,6 +402,61 @@ def test_refresh_reloads_the_same_scope_and_preserves_contact_history_for_one_no
         page.reload(wait_until="networkidle")
         expect(page.locator("[data-wechat-refresh-banner]")).to_be_hidden()
         assert page.url == original_url
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("conflict_snapshot", "classification"),
+    [
+        pytest.param(
+            {"known_conflicts": 3_835},
+            "3,835 conflicts were already recorded; 0 were newly recorded.",
+            id="repeated-conflicts",
+        ),
+        pytest.param(
+            {"known_conflicts": 3_834},
+            "3,834 conflicts were already recorded; 1 was newly recorded.",
+            id="one-new-conflict",
+        ),
+        pytest.param(
+            {"known_conflicts": 0},
+            "0 conflicts were already recorded; 3,835 were newly recorded.",
+            id="new-conflicts",
+        ),
+        pytest.param({}, None, id="legacy-result-without-classification"),
+        pytest.param({"known_conflicts": 3_836}, None, id="invalid-classification"),
+    ],
+)
+def test_refresh_conflicts_retain_saved_messages_and_do_not_claim_source_failure(
+    disposable_browser, wechat_server, refresh_keys, conflict_snapshot, classification,
+):
+    context, page = _open_chat(disposable_browser, wechat_server, width=390)
+    try:
+        refresh = page.get_by_role("button", name="Refresh chat history", exact=True)
+        page.route("**/api/browser/wechat/refresh", lambda route: route.fulfill(json={
+            "state": "succeeded", "partial": True, "conflicts": 3_835,
+            "added": 0, "total": 5_678, **conflict_snapshot,
+        }))
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            refresh.click(no_wait_after=True)
+        banner = page.locator("[data-wechat-refresh-banner]")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text(
+            "Chat history refresh completed with gaps"
+        )
+        lines = [
+            "3,835 source records conflicted with saved messages. Saved messages were kept.",
+        ]
+        if classification:
+            lines.append(classification)
+        lines.extend([
+            "No new messages were added.",
+            "The conversation contains 5,678 messages.",
+        ])
+        expect(banner.get_by_role("listitem")).to_have_text(lines)
+        assert "error" not in banner.get_attribute("class").split()
+        assert "Some source" not in banner.inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     finally:
         context.close()
 
@@ -421,7 +476,7 @@ def test_refresh_result_places_each_metric_on_a_separate_responsive_line(
                 "Restored 6 message placeholders.",
                 "Repaired details for 4 messages.",
                 "The conversation now contains 5,678 messages.",
-                "Some sources could not be refreshed.",
+                "Some source records still need verification.",
             ]
             if has_changes
             else ["No new messages found.", "The conversation contains 5,678 messages."]
@@ -569,7 +624,7 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         )
         details = (
             "12,345 source records checked in total. 64 candidate records selected for verification. "
-            "1 source could not be verified. 2 additional sources need verified keys."
+            "1 source could not be verified. 2 additional account sources need verified keys."
         )
         expect(row).to_contain_text("Validating possible changes.")
         expect(row).to_contain_text(details)
@@ -593,7 +648,7 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
             "12,345 source records checked in total.",
             "64 candidate records selected for verification.",
             "1 source could not be verified.",
-            "2 additional sources need verified keys.",
+            "2 additional account sources need verified keys.",
         ])
         expect(modal.get_by_role("progressbar")).to_have_count(0)
         expect(refresh).to_be_disabled()

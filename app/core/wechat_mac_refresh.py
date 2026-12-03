@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.13.2-codex.0
+Code version: v1.13.3-codex.0
 """
 
 from __future__ import annotations
@@ -269,6 +269,7 @@ class WechatMacRefreshService:
                 "upgraded": 0,
                 "reparsed": 0,
                 "conflicts": 0,
+                "known_conflicts": 0,
             }
             if isinstance(scope, _AccountScope):
                 public.update(part_rows_total=0, part_rows_processed=0)
@@ -623,6 +624,7 @@ class WechatMacRefreshService:
                     upgraded=receipt["upgraded"],
                     reparsed=receipt.get("reparsed", 0),
                     conflicts=receipt["conflicts"],
+                    known_conflicts=receipt["known_conflicts"],
                 )
             self._check_running()
             self._update(token, phase="verifying")
@@ -818,6 +820,7 @@ class WechatMacRefreshService:
             upgraded=receipt.get("upgraded", 0),
             reparsed=receipt.get("reparsed", 0),
             conflicts=receipt.get("conflicts", 0),
+            known_conflicts=receipt.get("known_conflicts", 0),
             # The transport reserves total for conversation history results.
             total=0,
             partial=partial,

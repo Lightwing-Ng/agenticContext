@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.5-codex.0
 """
 
 from types import SimpleNamespace
@@ -131,7 +131,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         "excluded": 2,
         "upgraded": 0,
         "reparsed": 0,
-        "conflicts": 0,
+        "conflicts": 12,
+        "known_conflicts": 11,
     }
     service.status = lambda _token: {
         "state": "running",
@@ -162,6 +163,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         {"checked": True},
         {"candidates": -1},
         {"checked": 2**53},
+        {"conflicts": 1, "known_conflicts": 2},
+        {"conflicts": 1, "known_conflicts": True},
         {"parts_total": 2, "part_current": 3},
         {"part_rows_total": 10, "part_rows_processed": 11},
         {"part_rows_total": "10", "part_rows_processed": 5},

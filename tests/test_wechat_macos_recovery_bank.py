@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -641,8 +641,9 @@ def test_cross_source_server_conflicts_remain_classified_gaps_without_changing_a
     receipt = _publish(fixture, packets=[changed], name="cross-source-conflict")
     assert receipt["added"] == 0
     assert receipt["conflicts"] == 1
+    assert receipt["known_conflicts"] == 0
     assert receipt["occurrences_added"] == 6
-    with sqlite3.connect(fixture.bank_path) as connection:
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
         gaps = connection.execute(
             "SELECT conversation_id,local_id,server_id,reason,content_sha256 FROM gaps"
         ).fetchall()
@@ -655,6 +656,13 @@ def test_cross_source_server_conflicts_remain_classified_gaps_without_changing_a
             message["content_sha256"],
         )
     ]
+    replay = _publish(fixture, packets=[changed], name="repeated-cross-source-conflict")
+    assert replay["conflicts"] == replay["known_conflicts"] == 1
+    assert replay["added"] == replay["occurrences_added"] == 0
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
+        assert connection.execute(
+            "SELECT conversation_id,local_id,server_id,reason,content_sha256 FROM gaps"
+        ).fetchall() == gaps
     group = _detail(fixture, fixture.group_session)
     assert group["count"] == 9
     assert fixture.group["messages"][0]["text"] in [
@@ -720,6 +728,10 @@ def test_native_event_remains_in_its_original_conversation_across_archive_source
 
     receipt = _publish(fixture, packets=[alternate], name="overlapping-archive-source")
     assert receipt["added"] == receipt["occurrences_added"] == receipt["conflicts"] == 1
+    assert receipt["known_conflicts"] == 0
+    replay = _publish(fixture, packets=[alternate], name="repeated-overlapping-archive-source")
+    assert replay["conflicts"] == replay["known_conflicts"] == 1
+    assert replay["added"] == replay["occurrences_added"] == 0
     with closing(sqlite3.connect(fixture.bank_path)) as connection:
         assert connection.execute(
             "SELECT * FROM messages WHERE id=?", (original_message[0],),

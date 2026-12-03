@@ -1,6 +1,6 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ COUNTERS = (
     "upgraded",
     "reparsed",
     "conflicts",
+    "known_conflicts",
 )
 PROGRESS_FIELDS = frozenset({
     "phase", "partial", "member_snapshot", "excluded_reasons",
@@ -110,6 +111,8 @@ def safe_progress(value, *, require_phase=False):
             if type(counter) is not int or not 0 <= counter <= MAX_COUNTER:
                 raise ValueError("Refresh progress has an invalid counter.")
             result[field] = counter
+    if "known_conflicts" in result and result["known_conflicts"] > result.get("conflicts", 0):
+        raise ValueError("Refresh progress has inconsistent known conflict totals.")
     if "excluded_reasons" in value:
         reasons = value["excluded_reasons"]
         if (

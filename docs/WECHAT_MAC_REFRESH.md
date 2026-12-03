@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.0.0-codex.0`
+Documentation version: `v1.0.1-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -12,6 +12,17 @@ Duplicate activation reuses that job; another conversation waits until it finish
 The existing centered waiting card reports progress, followed by a result notice.
 Success reloads the exact current URL and retains unrelated history state. Partial
 source coverage is explicit and does not establish complete account recovery.
+
+A successful refresh with unresolved coverage uses the result title `Chat history
+refresh completed with gaps` (or the account equivalent). It remains distinct from
+a failed or interrupted job. `conflicts` counts conflicting source records encountered
+during this comparison; `known_conflicts` counts those whose exact gap was already
+recorded. Their difference is newly recorded conflicts, not lost or overwritten
+messages. Replaying the same source keeps saved messages and gap identities intact.
+Older receipts without `known_conflicts` retain an unspecified conflict breakdown.
+Missing-key counts refer to additional account sources; they do not prove that each
+unread source contains the selected conversation. Repeating a refresh with unchanged
+sources and verification inputs does not resolve these gaps.
 
 ## Existing local configuration
 
