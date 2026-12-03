@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage or publish reviewed native resource details without rewriting archives.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 import argparse
@@ -91,6 +91,10 @@ def main(argv=None):
     stage.add_argument("--report", type=Path, required=True)
     stage.add_argument("--message-id", action="append")
     stage.add_argument("--indexed", action="store_true", help="Stage a bounded SQLite details index.")
+    stage.add_argument(
+        "--policy", choices=("native_literal_over_corroborated_fts_v1",),
+        help="Explicitly prefer authenticated native text over a matching corroborated search-index row.",
+    )
     publish = commands.add_parser("publish", help="Publish an unchanged reviewed candidate.")
     publish.add_argument("--local-store", type=Path, required=True)
     publish.add_argument("--report", type=Path, required=True)
@@ -139,7 +143,7 @@ def main(argv=None):
         report = stage_resource_detail_repair(
             args.local_store, candidate, packets, message_ids=args.message_id,
             expected_rows=expected_rows, target_sessions=target_sessions or None,
-            indexed=args.indexed,
+            indexed=args.indexed, policy=args.policy,
         )
         _write(destination, report)
     else:
