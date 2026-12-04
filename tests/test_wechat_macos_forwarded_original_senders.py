@@ -1,8 +1,9 @@
 """Forwarded names require an intact packet of same-account original messages.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
+from contextlib import closing
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -11,7 +12,11 @@ import sqlite3
 import pytest
 
 from app.core.wechat_archive import _identifier, _time_fields
+from app.core.wechat_contact_embedded import _readonly
 from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
+from app.core.wechat_forwarded_clocks import _ProjectionContext
+from app.core.wechat_forwarded_original_authors import _sequence
+from app.core import wechat_history_browser as browser
 from app.core.wechat_history_browser import query_wechat_history
 from tests import test_wechat_macos_recovery_bank as bank
 from tests.test_wechat_contacts import bind, insert_contact, observe
@@ -141,3 +146,25 @@ def test_rendered_forward_authors_follow_the_original_packet(bank_archive, case)
     for child in children:
         assert child.messaging["provenance"]["embedded_forwarded_component"]["source_sender_id"] == ""
     assert before == [path.read_bytes() for path in protected]
+
+
+@pytest.mark.parametrize("case", ["other-owner", None, 7, "html-" + "a" * 32, "ios-invalid"])
+def test_original_packet_requires_the_exact_parent_account(bank_archive, monkeypatch, case):
+    _packet(bank_archive, None)
+    monkeypatch.setattr(browser, "project_forwarded_original_authors", lambda *a, **k: None)
+    page = query_wechat_history(bank_archive.root, session=bank_archive.group_session, persist_event_cache=False)
+    parent = next(item for item in page.items if item.messaging.get("forwarded_record"))
+    record = parent.messaging["forwarded_record"]
+    receipt = browser._macos_recovery_receipt(parent)
+    assert receipt is not None
+    with closing(_readonly(bank_archive.history)) as connection:
+        context = _ProjectionContext(connection)
+        assert len(_sequence(context, parent, record, lambda item: receipt)) == len(BODIES)
+        if case == "other-owner":
+            # A separately authenticated envelope must not borrow another
+            # account's valid native partition, even when every message matches.
+            parent.messaging.update(account_id="wxid_other_owner", account_key="account:wxid_other_owner")
+            receipt = {**receipt, "account_id": "wxid_other_owner"}
+        else:
+            parent.messaging["partition_id"] = case
+        assert _sequence(context, parent, record, lambda item: receipt) == []
