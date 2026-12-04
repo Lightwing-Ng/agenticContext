@@ -1,6 +1,6 @@
 """Recover forwarded child authors from a complete same-account original sequence.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from collections import defaultdict
@@ -105,10 +105,11 @@ def _sequence(context, item, record, authenticate_mac):
     if len(parts) != len(children):
         return []
     owner = item.messaging["account_id"]
-    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    partition = item.messaging.get("partition_id")
     if (
         item.messaging.get("account_key") != "account:" + owner
-        or item.messaging.get("partition_id") != partition
+        or not isinstance(partition, str)
+        or not re.fullmatch(r"ios-[0-9a-f]{32}", partition)
     ):
         return []
     receipt = authenticate_mac(item)
@@ -137,8 +138,11 @@ def _sequence(context, item, record, authenticate_mac):
         ):
             return []
         original = _original(context, partition, conversation, part, child)
+        # Native source verification checks the legacy directory digest. Bind
+        # the account itself by its exact ID, not by that compatibility digest.
         if (
-            original["server_id"] in seen_servers
+            original["account_id"] != owner
+            or original["server_id"] in seen_servers
             or epoch == previous_epoch and original["ordinal"] <= previous_ordinal
         ):
             return []
