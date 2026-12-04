@@ -1,4 +1,4 @@
-{# Code version: v1.49.0-codex.0 #}
+{# Code version: v1.49.1-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -108,15 +108,19 @@
     {% endif %}
     <hr class="wechat-quote-separator" aria-hidden="true">
     {% endif %}
+    {% set speaker_label = context.viewer_display_name or message.author_label %}
+    {% set contact = context.contact or {} %}
+    {% set probable_label = context.probable_video_sender.label if context.probable_video_sender
+        and not context.sender_id and (not speaker_label or speaker_label == 'Unknown sender')
+        and contact.identity_status != 'verified' else '' %}
     <details class="ui-collapse wechat-provenance">
         <summary aria-label="Source details">
             <span class="browser-chat-message-header wechat-message-header">
-                {% set contact = context.contact|default({}) %}
-                {% set contact_url = wechat_contact_analysis_url(contact, key) if wechat_contact_analysis_url is defined and (contact or {}).get('registry_persisted', true) else '' %}
+                {% set contact_url = wechat_contact_analysis_url(contact, key) if not probable_label and wechat_contact_analysis_url is defined and contact.get('registry_persisted', true) else '' %}
                 {% set speaker_tag = 'a' if contact_url else 'span' %}
                 <{{ speaker_tag }} class="wechat-speaker{% if contact_url %} wechat-contact-link{% endif %}" id="wechat_sender_{{ key }}"{% if contact_url %} href="{{ contact_url }}" data-wechat-contact-link title="Analyze contact"
                     data-wait-navigation data-wait-title="Loading messages"
-                    data-wait-copy="Collecting messages across source accounts."{% endif %}>{{ display_name(context.viewer_display_name or message.author_label) }}</{{ speaker_tag }}>
+                    data-wait-copy="Collecting messages across source accounts."{% endif %}>{% if probable_label %}Probable sender · {{ display_name(probable_label) }}{% else %}{{ display_name(speaker_label) }}{% endif %}</{{ speaker_tag }}>
                 {% if context.timestamp_label %}<time id="wechat_time_{{ key }}" datetime="{{ message.last_seen_at }}" title="{{ context.time_basis }}">{{ wechat_timestamp(message.last_seen_at, context.timestamp_label, context.time_basis|default('', true)) }}</time>{% endif %}
             </span>
         </summary>
@@ -159,6 +163,9 @@
                 {% set original = context.provenance.native_forwarded_author_recovery %}
                 <dt>Sender evidence</dt><dd>All entries matched messages in the original group.</dd>
                 <dt>Original message</dt><dd><a href="{{ url_for('local_resources.wechat_message_source', message_id=original.original_message_id) }}">View original message</a></dd>
+                {% endif %}
+                {% if probable_label %}
+                <dt>Sender evidence</dt><dd>The account in the video metadata matches the known sender of a nearby message. This message has no native sender ID.</dd>
                 {% endif %}
                 {% set sender_recovery = context.provenance.native_resource_sender_resolution|default({}) %}
                 {% if sender_recovery.status|default('') == 'missing_dictionary' %}

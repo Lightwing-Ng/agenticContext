@@ -1,8 +1,9 @@
 """Source-level account evidence authorizes only existing, exactly bound scopes.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
 import hashlib
@@ -54,7 +55,7 @@ def source_binding(bank_archive):
     fixture = bank_archive
     for packet in fixture.packets:
         _stamp_senders(packet)
-    with sqlite3.connect(fixture.history) as connection:
+    with closing(sqlite3.connect(fixture.history)) as connection, connection:
         connection.row_factory = sqlite3.Row
         for row in connection.execute(
             "SELECT id,timestamp_value,provenance FROM messages"

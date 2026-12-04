@@ -1,6 +1,6 @@
 """Verify deferred native snapshot projection and retained duplicate witnesses.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import json
@@ -36,7 +36,7 @@ def fixture_source(tmp_path, raws, *, mtype=1):
 def test_compact_scan_retains_conflicting_occurrences_and_restores_their_exact_text(tmp_path):
     owner, peer, table, raw, entry, source = fixture_source(tmp_path, ["old detail", "richer detail"])
     hashed = tmp_path / "observations.sqlite3"
-    target = sqlite3.connect(hashed)
+    target = sqlite3.connect(hashed.as_uri(), uri=True)
     target.create_function("body_hash", 1, ipad.body_hash)
     target.executescript("""
         CREATE TABLE observations(shard_id,peer,server_id,epoch,type,direction,native_rowid,raw_sha256);

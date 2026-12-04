@@ -1,6 +1,6 @@
 """Contact identity metadata remains inside the existing compact disclosure.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from copy import deepcopy
@@ -8,6 +8,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
+from bs4 import BeautifulSoup
 from jinja2 import Environment, FileSystemLoader
 import pytest
 
@@ -120,3 +121,51 @@ def test_contact_fields_are_escaped_and_do_not_add_a_closed_card_row(status, nam
 
     assert "Unselected raw receipt" not in rendered
     assert context["provenance"] == preserved_provenance
+
+
+@pytest.mark.parametrize(
+    ("candidate", "sender_id", "author", "viewer", "expected"),
+    [
+        ("Member <A>", None, "Unknown sender", None, "Probable sender · Member <A>"),
+        (None, None, "Unknown sender", None, "Unknown sender"),
+        ("Member <A>", "member_b", "Member B", "Verified name", "Verified name"),
+        ("Member <A>", None, "Source name", None, "Source name"),
+    ],
+)
+def test_video_sender_evidence_is_labeled_and_never_overrides_known_names(
+    candidate, sender_id, author, viewer, expected
+):
+    templates = Path(__file__).resolve().parents[1] / "app" / "web" / "templates"
+    environment = Environment(loader=FileSystemLoader(templates), autoescape=True)
+    environment.filters["wechat_source_clock"] = format_wechat_source_clock
+    module = environment.get_template("_wechat_browser.html").make_module({
+        "text_page": SimpleNamespace(messaging={}, session_detail=False, sessions=[]),
+        "wechat_contact_analysis_url": lambda contact, _key: "/verified" if contact else "",
+    })
+    context = {
+        "direction": "received",
+        "sender_id": sender_id,
+        "viewer_display_name": viewer,
+        "contact": {"identity_status": "verified"} if sender_id else {},
+        "resource": {"kind": "video", "label": "Video", "status": "metadata_only"},
+        "provenance": {"message_type": 43},
+    }
+    if candidate:
+        context["probable_video_sender"] = {"label": candidate}
+    message = SimpleNamespace(
+        messaging=context, stable_id="video", author_label=author, content_text="Video"
+    )
+    card = BeautifulSoup(str(module.message_row(message)), "html.parser").article
+    speaker = card.find(id=card["aria-labelledby"])
+    assert speaker.get_text(strip=True) == expected
+    assert speaker.name == ("a" if sender_id else "span")
+    assert card.find(attrs={"data-wechat-resource-kind": "video"})
+    evidence = card.find("dt", string="Sender evidence")
+    if expected.startswith("Probable sender"):
+        assert "video metadata" in evidence.find_next_sibling("dd").get_text()
+        assert card.find("dt", string="Sender ID").find_next_sibling("dd").get_text() == (
+            "Unavailable in source"
+        )
+        assert not speaker.find(True)
+    else:
+        assert evidence is None

@@ -1,8 +1,9 @@
 """Authenticated Mac recovery preserves source boundaries and original archive bytes.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
@@ -39,7 +40,7 @@ def mac_archive(tmp_path):
     partition = "ios-" + hashlib.md5(OWNER.encode(), usedforsecurity=False).hexdigest()
     session = "wechat:" + _identifier(partition, PEER)
     anchors = []
-    with sqlite3.connect(history) as connection:
+    with closing(sqlite3.connect(history)) as connection, connection:
         connection.executescript(_SCHEMA)
         connection.execute(
             "INSERT INTO partitions VALUES(?,?,?,?,?,?,?,?)",

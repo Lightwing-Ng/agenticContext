@@ -1,17 +1,19 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.49.0-codex.0
+# Code version: v1.49.1-codex.0
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 from html import unescape
 from html.parser import HTMLParser
 import json
 import re
+import sqlite3
 
-from .wechat_archive import WechatArchiveRepository
+from .wechat_archive import WechatArchiveRepository, wechat_archive_path
 from .wechat_contacts import (
     WechatContactRepository,
     canonical_contact_id,
@@ -903,6 +905,125 @@ def _present_payment_records(items):
                 pending.extend(record.get("items", ()))
 
 
+def _group_roster_names(origin, display_names):
+    roster = (
+        origin.get("group_roster", {}).get("current")
+        if origin and display_names.account_owner(origin) else None
+    )
+    return {
+        (roster["account_id"], roster["peer_id"], member["username"]): member["display_name"].strip()
+        for member in roster["members"]
+    } if roster else {}
+
+
+def _probable_video_labels(root, items, origin, display_names, roster_names):
+    """Return optional display labels indexed by the position on this exact page."""
+    if not origin or origin.get("kind") != "group":
+        return {}
+    owner = display_names.account_owner(origin)
+    if not owner:
+        return {}
+    from .wechat_mac_refresh_projection import is_native_server_id
+    from .wechat_video_sender_cache import video_sender_candidates
+
+    peer = origin["peer_id"]
+    pending = {}
+    for index, item in enumerate(items):
+        ctx = item.messaging or {}
+        proof = ctx.get("provenance") or {}
+        server = proof.get("server_id")
+        event = (str(server) if type(server) is int else server, proof.get("unix_timestamp"))
+        if (
+            ctx.get("direction") == "received" and not ctx.get("sender_id")
+            and ctx.get("account_id") == owner and ctx.get("peer_id") == peer
+            and ctx.get("partition_id") == origin["partition_id"]
+            and not ctx.get("is_system_notice") and not ctx.get("exchange_presentation_authority")
+            and ctx.get("sender_identifier_namespace") == "native_user_name"
+            and item.author_label in ("", "Unknown sender")
+            and ctx.get("viewer_display_name") in (None, "", "Unknown sender")
+            and (ctx.get("contact") or {}).get("identity_status") != "verified"
+            and proof.get("message_type") == 43
+            and is_native_server_id(event[0]) and type(event[1]) is int and event[1] > 0
+        ):
+            pending.setdefault(event, []).append(index)
+    if not pending:
+        return {}
+    candidates = video_sender_candidates(wechat_archive_path(root), owner, peer, pending)
+    contacts = WechatContactRepository(root)
+    labels = {}
+
+    def readable(value, sender):
+        return (
+            isinstance(value, str) and bool(value.strip()) and value != sender
+            and value != "Unknown sender"
+            and classify_wechat_identifier(value)["category"] not in {
+                "wxid_username", "synthetic_placeholder", "opaque_hash", "room_username",
+            }
+        )
+
+    for sender in set(candidates.values()):
+        if classify_wechat_identifier(sender)["category"] not in {"wxid_username", "legacy_username_candidate"}:
+            continue
+        label = roster_names.get((owner, peer, sender))
+        if readable(label, sender):
+            labels[sender] = label
+            continue
+        try:
+            observed = contacts.query_observations(
+                canonical_contact_id(sender, authority="native_message_sender"), page_size=256,
+                source_id=origin["partition_id"], owner_account_id=owner, room_id=peer,
+            )
+        except (OSError, sqlite3.DatabaseError):
+            continue
+        if len(observed["items"]) != observed["total_count"]:
+            continue
+        for kind in ("room_display_name", "source_sender_label", "nickname"):
+            names = {
+                row["value"] for row in observed["items"]
+                if row["kind"] == kind and readable(row["value"], sender)
+            }
+            if names:
+                if len(names) == 1:
+                    labels[sender] = names.pop()
+                break
+    return {
+        index: {"label": labels[sender]}
+        for event, sender in candidates.items() if sender in labels
+        for index in pending[event]
+    }
+
+
+def _project_probable_video_senders(root, items, origin, display_names, roster_names):
+    for index, hint in _probable_video_labels(root, items, origin, display_names, roster_names).items():
+        items[index].messaging["probable_video_sender"] = hint
+
+
+def refresh_video_sender_hints(root, page, *, available=True):
+    """Refresh optional labels on a verified page, copying only rows whose label changes."""
+    hints = {}
+    if available and page.items:
+        origin = page.current_session.messaging
+        try:
+            names = WechatDisplayNames(root)
+            hints = _probable_video_labels(root, page.items, origin, names, _group_roster_names(origin, names))
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    changed = {}
+    for index, item in enumerate(page.items):
+        metadata = item.messaging or {}
+        hint = hints.get(index)
+        if hint != metadata.get("probable_video_sender"):
+            metadata = dict(metadata)
+            if hint is None:
+                metadata.pop("probable_video_sender")
+            else:
+                metadata["probable_video_sender"] = hint
+            changed[index] = replace(item, messaging=metadata)
+    if not changed:
+        return page
+    return replace(page, items=tuple(changed.get(i, item) for i, item in enumerate(page.items)))
+
+
 def _mark_sender_runs(items, *, filtered=False):
     """Show a native sender once at the start of each adjacent, page-local run."""
 
@@ -1098,7 +1219,8 @@ def _primary_conversation_page(root, result, *, filtered):
         "identity_status": origin["identity_status"], "account_id": origin["account_id"],
         "partition_id": origin["partition_id"],
     }
-    projected, options = WechatDisplayNames(root).project_accounts((account,))
+    display_names = WechatDisplayNames(root)
+    projected, options = display_names.project_accounts((account,))
     origin["viewer_account_label"] = projected[0]["viewer_name"]
     items = []
     for row in result["messages"]:
@@ -1131,6 +1253,7 @@ def _primary_conversation_page(root, result, *, filtered):
                 "is_system_notice": proof.get("text_extraction_kind") == "system_text",
             },
         ))
+    _project_probable_video_senders(root, items, origin, display_names, {})
     _mark_sender_runs(items, filtered=filtered)
     return ChatHistoryPage(
         items=tuple(items), total_count=result["count"], conversation_count=1,
@@ -1321,14 +1444,7 @@ def query_wechat_history(
         )
 
     current = conversation(result["current"]) if result["current"] else None
-    roster = (
-        current.messaging.get("group_roster", {}).get("current")
-        if current and display_names.account_owner(current.messaging) else None
-    )
-    roster_names = {
-        (roster["account_id"], roster["peer_id"], member["username"]): member["display_name"].strip()
-        for member in roster["members"]
-    } if roster else {}
+    roster_names = _group_roster_names(current.messaging if current else None, display_names)
     source_snapshots = result.get("source_snapshots", {})
     context_evidence = WechatContextEvidence(local_store_root).project(
         result["messages"]
@@ -1803,6 +1919,10 @@ def query_wechat_history(
 
     for item in items:
         apply_frozen_presentation(item)
+    if current:
+        _project_probable_video_senders(
+            local_store_root, items, current.messaging, display_names, roster_names,
+        )
     _mark_sender_runs(items, filtered=bool(str(query or "").strip()))
     return ChatHistoryPage(
         items=tuple(items),
