@@ -328,6 +328,7 @@ def test_signed_repeat_accepts_a_proven_lock_byte_page_and_rechecks_a_changed_in
         return db
 
     monkeypatch.setattr(preparation, "read_database", read)
+    monkeypatch.setattr(service, "sys", SimpleNamespace(version_info=(3, 14)))
     first = _launch(root, registry)
     assert (first["state"], first["checked"], first["added"]) == ("succeeded", len(records), 2)
     repeat = _launch(root, registry)

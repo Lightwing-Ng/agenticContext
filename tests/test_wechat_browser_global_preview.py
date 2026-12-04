@@ -1,6 +1,6 @@
 """Keep conversation navigation browsable while saved views are verified.
 
-Code version: v1.0.6-codex.0
+Code version: v1.0.7-codex.0
 """
 
 from contextlib import closing
@@ -17,6 +17,7 @@ from app.core import wechat_browser_snapshot
 from app.core.wechat_contacts import initialize_contact_registry
 from app.core.wechat_secondary_completions import FILENAME
 from tests import test_wechat_session_csv
+from tests.wechat_browser_markup import get_verified_browser_page
 
 
 session_app = test_wechat_session_csv.session_app
@@ -45,14 +46,8 @@ def test_scoped_list_reads_primary_rows_after_summary_verification_fails(
     client = app.test_client()
     filters = {"view": "text", "source": "wechat", "session_view": 1, "account": account}
     try:
-        deadline = time.monotonic() + 3
-        while True:
-            response = client.get("/browser", query_string=filters)
-            assert response.status_code == 200
-            document = BeautifulSoup(response.data, "html.parser")
-            if document.select_one("[data-wechat-primary-archive-only]") or time.monotonic() > deadline:
-                break
-            time.sleep(0.01)
+        response = get_verified_browser_page(client, "/browser", query_string=filters)
+        document = BeautifulSoup(response.data, "html.parser")
         assert document.select_one("[data-wechat-primary-archive-only]")
         assert "Primary archive messages" in document.get_text(" ", strip=True)
         rows = document.select("[data-chat-session-id]")

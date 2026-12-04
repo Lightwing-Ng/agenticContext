@@ -1,10 +1,11 @@
 """Private, generation-bound native exclusion coordinates on the normal refresh path.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
 from hashlib import sha256
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +75,8 @@ def test_normal_refresh_retries_are_deduplicated_without_republishing_old_coordi
         assert "real_sender_id" not in journal.path.read_text()
         assert str(tmp_path) not in journal.path.read_text()
         assert owner_only_problem(journal.path) == ""
+        if os.name != "nt":
+            assert journal.path.stat().st_mode & 0o777 == 0o600
         assert all(label not in state for label in ("snapshot_id", "table", "server_id", "session_id"))
         assert sum(len(g["rows"]) for g in loaded["groups"].values()) == (1 if run < 2 else 2)
         assert loaded["complete_coordinates"] is True

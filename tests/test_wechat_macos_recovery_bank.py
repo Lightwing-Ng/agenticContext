@@ -106,7 +106,7 @@ def bank_archive(mac_archive):
         message["sender_proof"] = _proof(
             message["real_sender_id"], sender, is_session=1 if sender == PEER else 0
         )
-    with sqlite3.connect(history) as connection:
+    with closing(sqlite3.connect(history)) as connection, connection:
         partition = connection.execute("SELECT id FROM partitions").fetchone()[0]
         group_session = "wechat:" + _identifier(partition, ROOM)
         anchors = []

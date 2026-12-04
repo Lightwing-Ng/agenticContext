@@ -1,6 +1,6 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -107,7 +107,7 @@ def completion_fixture(source_binding, witness, tmp_path):
         "last_time": quote_row["timestamp_value"],
         "latest_text": quote_row["text"],
     }
-    with sqlite3.connect(history) as connection:
+    with closing(sqlite3.connect(history)) as connection, connection:
         connection.execute(
             "CREATE TABLE source_snapshots(id INTEGER PRIMARY KEY,snapshot_id TEXT,"
             "source_id TEXT,metadata TEXT)"
@@ -151,7 +151,10 @@ def completion_fixture(source_binding, witness, tmp_path):
             ),
         )
     catalog = history.with_name("resource_references.sqlite3")
-    with sqlite3.connect(catalog) as connection, sqlite3.connect(history) as primary:
+    with (
+        closing(sqlite3.connect(catalog)) as connection, connection,
+        closing(sqlite3.connect(history)) as primary, primary,
+    ):
         connection.executescript(RESOURCE_SCHEMA)
         connection.execute(
             "INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1495,24 +1498,56 @@ def test_overlapping_full_completion_reads_share_one_exact_validation(
     assert calls == [1]
 
 
-def test_relocation_signer_drift_discards_a_verified_completion_result(completion_fixture, monkeypatch):
+def _published_relocation(fixture):
     from tests.test_wechat_archive_relocation import _proof, _replace_with_exact_copy
 
-    fixture = completion_fixture
     _publish(fixture, _stage(fixture))
     history = fixture["history"]
     target = completions.completion_path(fixture["root"])
     previous = {path: completions._identity(path) for path in (history, fixture["catalog"], target)}
     _replace_with_exact_copy(history)
     _proof(history, previous)
-    pins = completions._pins(history)
+    return history, target, completions._pins(history)
+
+
+@pytest.mark.parametrize("distinct_change_clock", (False, True), ids=("native", "distinct-change-clock"))
+def test_relocation_signer_drift_discards_a_verified_completion_result(
+    completion_fixture, monkeypatch, distinct_change_clock
+):
+    if distinct_change_clock:
+        # Windows completion catalogs store stat creation time; signed relocations
+        # use FILE_BASIC_INFO.ChangeTime. Exercise distinct clocks on every host.
+        storage_identity = completions.bank._storage_identity
+
+        def change_clock(path, state, *, descriptor=None):
+            pin = storage_identity(path, state, descriptor=descriptor)
+            if path.name in {"history.sqlite3", "resource_references.sqlite3"}:
+                pin["ctime_ns"] += 1
+            return pin
+
+        monkeypatch.setattr(completions.bank, "_storage_identity", change_clock)
+
+    history, target, pins = _published_relocation(completion_fixture)
     with closing(completions._readonly(target)) as derived:
+        if distinct_change_clock:
+            from app.core import wechat_archive_relocation as relocation
+
+            canonical = {name: completions.bank._identity(history.with_name(name)) for name in pins}
+            previous = completions._metadata(derived)
+            assert canonical[history.name]["ctime_ns"] != pins[history.name]["ctime_ns"]
+            assert not relocation.matches(history, completions.FILENAME, previous, pins)
+            assert relocation.matches(history, completions.FILENAME, previous, canonical)
         assert completions._matches_read_pins(derived, history, pins)
+        stale = deepcopy(pins)
+        stale[history.name]["ctime_ns"] -= 1
+        assert not completions._matches_read_pins(derived, history, stale)
 
     validation = completions._validate_entries
+    signer_changed = Event()
 
     def change_signer(*args, **kwargs):
         result = validation(*args, **kwargs)
+        signer_changed.set()
         key = history.parent / "browser_cache" / "signing.key"
         key.write_bytes(bytes(value ^ 255 for value in key.read_bytes()))
         return result
@@ -1522,7 +1557,38 @@ def test_relocation_signer_drift_discards_a_verified_completion_result(completio
         assert completions.attach_secondary_message_completions(
             connection, history, "main.conversations", "main.messages",
         )[2] == "invalid"
+    assert signer_changed.is_set()
     assert completions._validation_cache_key(target, completions._identity(target), pins) not in completions._CACHE
+
+
+@pytest.mark.parametrize("changed_file", ("history.sqlite3", "resource_references.sqlite3", completions.FILENAME))
+def test_relocation_change_time_drift_rejects_stable_creation_pins(
+    completion_fixture, monkeypatch, changed_file
+):
+    from app.core import wechat_archive_relocation as relocation
+
+    history, target, pins = _published_relocation(completion_fixture)
+    changed = Event()
+    storage_identity = completions.bank._storage_identity
+    verify_receipt = relocation.matches
+
+    def storage_pin(path, state, *, descriptor=None):
+        pin = storage_identity(path, state, descriptor=descriptor)
+        if changed.is_set() and path.name == changed_file:
+            pin["ctime_ns"] += 1
+        return pin
+
+    def advance_change_clock_after_verification(*args):
+        accepted = verify_receipt(*args)
+        assert accepted
+        changed.set()
+        return accepted
+
+    monkeypatch.setattr(completions.bank, "_storage_identity", storage_pin)
+    monkeypatch.setattr(relocation, "matches", advance_change_clock_after_verification)
+    with closing(completions._readonly(target)) as derived:
+        assert not completions._matches_read_pins(derived, history, pins)
+    assert changed.is_set() and completions._pins(history) == pins
 
 
 def test_an_external_post_rename_replacement_cannot_seed_verified_cache(
