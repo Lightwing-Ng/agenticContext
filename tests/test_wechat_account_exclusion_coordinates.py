@@ -1,9 +1,10 @@
 """Private, generation-bound native exclusion coordinates on the normal refresh path.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from hashlib import sha256
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from app.core import wechat_global_refresh as preparation
 from app.core import wechat_mac_refresh as service
 from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_mac_refresh_worker as worker
+from app.core.owner_only_files import owner_only_problem
 from app.core.wechat_refresh_receipts import WechatRefreshReceipts
 from tests import test_wechat_account_checkpoints as repeats
 from tests import test_wechat_global_refresh as fixtures
@@ -70,7 +72,9 @@ def test_normal_refresh_retries_are_deduplicated_without_republishing_old_coordi
         assert "Private synthetic body" not in journal.path.read_text()
         assert "real_sender_id" not in journal.path.read_text()
         assert str(tmp_path) not in journal.path.read_text()
-        assert journal.path.stat().st_mode & 0o777 == 0o600
+        assert owner_only_problem(journal.path) == ""
+        if os.name != "nt":
+            assert journal.path.stat().st_mode & 0o777 == 0o600
         assert all(label not in state for label in ("snapshot_id", "table", "server_id", "session_id"))
         assert sum(len(g["rows"]) for g in loaded["groups"].values()) == (1 if run < 2 else 2)
         assert loaded["complete_coordinates"] is (run < 3)

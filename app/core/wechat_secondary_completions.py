@@ -1,6 +1,6 @@
 """Stage and read evidence-checked message completions in one derived SQL catalog.
 
-Code version: v1.3.2-codex.0
+Code version: v1.3.3-codex.0
 
 Original history, resource catalogs, account boundaries, and recovery-bank pins
 remain unchanged. Strategies produce either exact resource-row replacements or
@@ -211,7 +211,28 @@ def _matches_read_pins(connection, history_path, pins):
     from .wechat_archive_relocation import matches
 
     previous = _metadata(connection)
-    return previous == pins or matches(history_path, FILENAME, previous, pins)
+    if previous == pins:
+        return True
+    # Windows completion catalogs retain stat creation time. A signed relocation
+    # binds the current files by NTFS change time. Verify each clock in its own
+    # representation and reject changes to the caller's snapshot during the read.
+    try:
+        if _pins(history_path) != pins:
+            return False
+        catalog_path = history_path.with_name(FILENAME)
+        catalog_pin = bank._identity(catalog_path)
+        signed_current = {name: bank._identity(history_path.with_name(name)) for name in pins}
+        return (
+            matches(history_path, FILENAME, previous, signed_current)
+            and _pins(history_path) == pins
+            and bank._identity(catalog_path) == catalog_pin
+            and all(
+                bank._identity(history_path.with_name(name)) == pin
+                for name, pin in signed_current.items()
+            )
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def _completion_relocation_identity(history_path):

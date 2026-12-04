@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.8.1-codex.0
+Code version: v1.9.0-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -233,10 +233,14 @@ def iter_global_refresh_packets(
     check_cancel=None,
     on_progress=None,
     on_excluded=None,
+    on_compared_group=None,
     scope_sources=None,
     checkpoints=None,
 ):
     """Yield validated candidate packets while keeping one decrypted shard resident.
+
+    The live service may observe a successfully compared or reused group before
+    closing its source. Read-only preparation leaves this callback unset.
 
     Progress exposes checked, candidates, excluded, processed_scopes,
     processed_scope_sources, skipped_scopes, skipped_sources, completed_sources,
@@ -437,6 +441,13 @@ def iter_global_refresh_packets(
                 credited_rows = {}
                 credited_exclusions = {}
 
+                def finish_scope(scope):
+                    if on_compared_group is not None and scope.kind == "group":
+                        on_compared_group(history, database, scope, context=context, check_cancel=running)
+                    status["processed_scope_sources"] += 1
+                    processed.add(scope.session_id)
+                    status["processed_scopes"] = len(processed)
+
                 def process_scope(
                     scope, native_count, prior=None, *, retry=False, reported_sparse_ids=None,
                 ):
@@ -611,9 +622,7 @@ def iter_global_refresh_packets(
                             anchor_ids=anchors, excluded=bool(attempt_exclusions),
                             has_candidates=bool(candidate_rows),
                         )
-                    status["processed_scope_sources"] += 1
-                    processed.add(scope.session_id)
-                    status["processed_scopes"] = len(processed)
+                    finish_scope(scope)
                     if retry:
                         status["recovered_scope_sources"] += 1
                     progress("comparing")
@@ -642,12 +651,10 @@ def iter_global_refresh_packets(
                             checkpoints.reused(scope, native_count, complete=True)
                             checkpoints.remember(source_key, scope, native_count, prior.witnesses)
                             reused.add(scope.session_id)
-                            processed.add(scope.session_id)
                             status["reused_scopes"] = len(reused)
                             status["reused_scope_sources"] += 1
                             status["reused_rows"] += native_count
-                            status["processed_scope_sources"] += 1
-                            status["processed_scopes"] = len(processed)
+                            finish_scope(scope)
                             continue
                         deferred = yield from process_scope(scope, native_count, prior)
                         if deferred:

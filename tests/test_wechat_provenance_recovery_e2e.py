@@ -1,6 +1,6 @@
 """Expanded source metadata closes back to its compact, selectable message.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -77,7 +77,8 @@ def test_passive_metadata_restores_compact_geometry_and_reuses_quote_divider(
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     try:
-        card = card_fixtures._open(page, fixture).nth(1)
+        message_index = 1
+        card = card_fixtures._open(page, fixture).nth(message_index)
         details = card.locator(":scope > .wechat-provenance")
         summary = details.locator(":scope > summary")
         text = card.locator(":scope > .wechat-message-text")
@@ -116,7 +117,8 @@ def test_passive_metadata_restores_compact_geometry_and_reuses_quote_divider(
         _settle(page, details)
         summary.click()
         _assert_restored(page, card, details, baseline)
-        expect(text).to_have_text("Two.")
+        assert text.text_content() == sender_fixtures.TEXTS[message_index]
+        expect(text.locator("b")).to_have_count(0)
         assert fixture.history.read_bytes() == fixture.original
 
         quote = quoted_reply_server

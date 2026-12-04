@@ -1,6 +1,6 @@
 """Retain the native rich card and the original deep link after another device refreshes.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from contextlib import closing
@@ -113,14 +113,19 @@ def paired_cards(bank_archive):
     return device, rows, counterparts
 
 
+def _timeline_reader(path):
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    connection.row_factory = sqlite3.Row
+    return closing(connection)
+
+
 def test_whole_and_scoped_reads_keep_one_exact_rich_observation_and_both_links(
     paired_cards,
 ):
     device, mac, tablet_rows = paired_cards
     repository = archive.WechatArchiveRepository(device.root)
     for selected in (None, device.group_session):
-        with closing(sqlite3.connect(device.history)) as connection:
-            connection.row_factory = sqlite3.Row
+        with _timeline_reader(device.history) as connection:
             conversations, timeline, status = repository._timeline_tables(
                 connection,
                 archive._file_identity(device.history),
@@ -210,8 +215,7 @@ def test_partial_identity_or_conflicting_subtype_keeps_observations_separate(
             )
         source.commit()
     repository = archive.WechatArchiveRepository(device.root)
-    with closing(sqlite3.connect(device.history)) as connection:
-        connection.row_factory = sqlite3.Row
+    with _timeline_reader(device.history) as connection:
         _, timeline, _ = repository._timeline_tables(
             connection,
             archive._file_identity(device.history),
@@ -262,8 +266,7 @@ def test_two_ipad_identities_on_same_server_cannot_pick_an_arbitrary_winner(
     with closing(sqlite3.connect(device.history.with_name(ipad.FILENAME))) as source:
         tablet.insert(source, "messages", duplicate)
         source.commit()
-    with closing(sqlite3.connect(device.history)) as connection:
-        connection.row_factory = sqlite3.Row
+    with _timeline_reader(device.history) as connection:
         _, timeline, _ = archive.WechatArchiveRepository(device.root)._timeline_tables(
             connection,
             archive._file_identity(device.history),
