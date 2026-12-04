@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.17.3-codex.0
+Code version: v1.17.4-codex.0
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.17.1-codex.0"
+CODE_VERSION = "v1.17.4-codex.0"
 WRITER_VERSION = "v1.6.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -1754,8 +1754,8 @@ def _clone_verified_bank(history, target, candidate, inputs, cancel):
 
 
 def _record_other_conversation_gap(output, session, source_key, locator_key, message):
-    """Retain a competing scope's evidence without changing the event's owner."""
-    output.execute(
+    """Retain competing scope evidence and report whether the gap was newly recorded."""
+    inserted = output.execute(
         "INSERT OR IGNORE INTO gaps VALUES(?,?,?,?,?,?,?)",
         (
             _identifier("mac-bank-source-scope-gap-v1", locator_key, session),
@@ -1767,6 +1767,7 @@ def _record_other_conversation_gap(output, session, source_key, locator_key, mes
             message["content_sha256"],
         ),
     )
+    return inserted.rowcount == 1
 
 
 def _repair_preserved_occurrence(output, occurrence, projected, source_key, *, metadata_only):
@@ -1825,6 +1826,7 @@ def stage_mac_recovery_bank(
         "occurrences_added": 0,
         "variants": 0,
         "conflicts": 0,
+        "known_conflicts": 0,
         "scopes": 0,
     }
     processed_scopes, source_scopes, types = set(), set(), Counter()
@@ -1978,7 +1980,7 @@ def stage_mac_recovery_bank(
                             metadata_only=other_scope,
                         )
                         if repaired is None and not other_scope:
-                            output.execute(
+                            inserted = output.execute(
                                 "INSERT OR IGNORE INTO gaps VALUES(?,?,?,?,?,?,?)",
                                 (
                                     _identifier(
@@ -1994,6 +1996,7 @@ def stage_mac_recovery_bank(
                                 ),
                             )
                             report["conflicts"] += 1
+                            report["known_conflicts"] += int(inserted.rowcount == 0)
                             continue
                         if repaired is not None:
                             if repaired == "reparsed":
@@ -2013,10 +2016,11 @@ def stage_mac_recovery_bank(
                             report["existing"] += 1
                             continue
                     if other_scope:
-                        _record_other_conversation_gap(
+                        recorded = _record_other_conversation_gap(
                             output, session, source_key, locator_key, message,
                         )
                         report["conflicts"] += 1
+                        report["known_conflicts"] += int(not recorded)
                     else:
                         report["existing"] += 1
                     continue
@@ -2090,10 +2094,11 @@ def stage_mac_recovery_bank(
                     "AND m.conversation_id<>?",
                     (packet["account_id"], packet["peer_id"], message["server_id"], session),
                 ).fetchone() is not None:
-                    _record_other_conversation_gap(
+                    recorded = _record_other_conversation_gap(
                         output, session, source_key, locator_key, message,
                     )
                     report["conflicts"] += 1
+                    report["known_conflicts"] += int(not recorded)
                     continue
                 if upgrade is not None:
                     projected[0] = upgrade["original_id"]
@@ -2158,7 +2163,7 @@ def stage_mac_recovery_bank(
                     continue
                 if conflict:
                     reason = "native_or_projection_conflict"
-                    output.execute(
+                    inserted = output.execute(
                         "INSERT OR IGNORE INTO gaps VALUES(?,?,?,?,?,?,?)",
                         (
                             locator_key,
@@ -2171,6 +2176,7 @@ def stage_mac_recovery_bank(
                         ),
                     )
                     report["conflicts"] += 1
+                    report["known_conflicts"] += int(inserted.rowcount == 0)
                     continue
                 if matches:
                     canonical_id, _signature, store = matches[0]

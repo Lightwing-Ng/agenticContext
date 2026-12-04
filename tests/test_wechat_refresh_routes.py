@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.2.4-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from types import SimpleNamespace
@@ -99,6 +99,41 @@ def test_account_refresh_accepts_one_account_and_returns_the_existing_opaque_sta
     assert response.status_code == 404 and b"private path" not in response.data
 
 
+@pytest.mark.parametrize("outcome", ("saved", "partial", "unavailable", "failed"))
+def test_member_snapshot_outcome_remains_independent_of_successful_message_refresh(refresh_client, outcome):
+    client, service, _calls = refresh_client
+    service.status = lambda _token: {
+        "state": "succeeded", "added": 0, "total": 0, "member_snapshot": outcome,
+    }
+    response = client.get("/api/browser/wechat/refresh/" + TOKEN)
+    assert response.status_code == 200
+    assert response.json == {
+        "state": "succeeded", "added": 0, "total": 0, "member_snapshot": outcome, "partial": False,
+    }
+
+
+@pytest.mark.parametrize(("endpoint", "payload", "method"), [
+    (ACCOUNT_ENDPOINT, {"account_id": ACCOUNT}, "start_account"),
+    ("/api/browser/wechat/refresh", {"session_id": SESSION}, "start"),
+])
+def test_queued_refresh_reports_its_phase_on_acceptance_and_polling(
+    refresh_client, endpoint, payload, method,
+):
+    client, service, _ = refresh_client
+    setattr(service, method, Mock(return_value={
+        "task_id": TOKEN, "phase": "queued", "other_scope": "private",
+    }))
+    accepted = client.post(endpoint, json=payload)
+    assert accepted.status_code == 202
+    assert accepted.json == {
+        "state": "running", "phase": "queued", "status_url": "/api/browser/wechat/refresh/" + TOKEN,
+    }
+    service.status = lambda _token: {"state": "running", "phase": "queued", "added": 0}
+    current = client.get(accepted.json["status_url"])
+    assert current.status_code == 200
+    assert current.json == {"state": "running", "phase": "queued", "partial": False, "added": 0}
+
+
 @pytest.mark.parametrize("payload", [
     {"account_id": ""},
     {"account_id": "../keyfile"},
@@ -131,7 +166,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         "excluded": 2,
         "upgraded": 0,
         "reparsed": 0,
-        "conflicts": 0,
+        "conflicts": 12,
+        "known_conflicts": 11,
     }
     service.status = lambda _token: {
         "state": "running",
@@ -162,6 +198,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         {"checked": True},
         {"candidates": -1},
         {"checked": 2**53},
+        {"conflicts": 1, "known_conflicts": 2},
+        {"conflicts": 1, "known_conflicts": True},
         {"parts_total": 2, "part_current": 3},
         {"part_rows_total": 10, "part_rows_processed": 11},
         {"part_rows_total": "10", "part_rows_processed": 5},

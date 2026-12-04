@@ -1,8 +1,9 @@
 """Private, generation-bound native exclusion coordinates on the normal refresh path.
 
-Code version: v1.0.3-codex.0
+Code version: v1.1.2-codex.0
 """
 
+from contextlib import closing
 from hashlib import sha256
 import os
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ def test_normal_refresh_retries_are_deduplicated_without_republishing_old_coordi
     def read(reference, **_options):
         db = fixtures.refresh_fixtures._database(scope, records)
         db.partial = partial
+        db.wal_tail_status = "stale_salt_tail" if partial else "none"
         db.source.update(
             source_id="macos-refresh-" + _hash(OWNER + "\0" + reference.relative_path)[:32],
             snapshot_id="committed-" + _hash(db.source["main_sha256"] + wal), wal_sha256=wal,
@@ -77,17 +79,13 @@ def test_normal_refresh_retries_are_deduplicated_without_republishing_old_coordi
             assert journal.path.stat().st_mode & 0o777 == 0o600
         assert all(label not in state for label in ("snapshot_id", "table", "server_id", "session_id"))
         assert sum(len(g["rows"]) for g in loaded["groups"].values()) == (1 if run < 2 else 2)
-        assert loaded["complete_coordinates"] is (run < 3)
-        if partial:
-            with pytest.raises(ValueError, match="incomplete coordinates"):
-                journal.retry_scope_sources(token, reason=REASON, session_id=session)
-        else:
-            assert journal.retry_scope_sources(token, reason=REASON, session_id=session) == frozenset({
-                (OWNER, registry.values[0].relative_path, session),
-            })
-        if not partial:
-            group, = (group for group in loaded["groups"].values() if group["proof"][4] == wal)
-            assert group["rows"]["3"] == [run + 1, REASON, "103", records[2]["create_time"], records[2]["local_type"]]
+        assert loaded["complete_coordinates"] is True
+        assert state["partial"] is True
+        assert journal.retry_scope_sources(token, reason=REASON, session_id=session) == frozenset({
+            (OWNER, registry.values[0].relative_path, session),
+        })
+        group, = (group for group in loaded["groups"].values() if group["proof"][4] == wal)
+        assert group["rows"]["3"] == [run + 1, REASON, "103", records[2]["create_time"], records[2]["local_type"]]
         if previous:
             with pytest.raises(ValueError, match="receipt"):
                 journal.retry_scope_sources(previous, reason=REASON, session_id=session)
@@ -125,6 +123,73 @@ def test_compatibility_worker_uses_only_public_receipt_digest(
     assert received == [_hash(state["task_id"])]
 
 
+@pytest.mark.parametrize("proof_change", (
+    "none", "lock_byte", "missing_flag", "missing_proof", "incomplete_pages",
+    "bad_integrity", "unknown_field", "different_snapshot", "different_source",
+    "unproven_lock_byte",
+))
+def test_partial_source_coordinates_require_a_bound_authenticated_committed_proof(
+    refresh_archive, tmp_path, proof_change,
+):
+    root, _history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    registry = fixtures.Registry(tmp_path)
+    inventory = preparation.inventory_global_refresh(root, registry, account_id=OWNER)
+    checkpoint = checkpoints.AccountCheckpoints.open(inventory, OWNER)
+    journal = exclusions.AccountExclusionCoordinates(checkpoint, inventory, "0" * 64)
+    path = registry.values[0].relative_path
+    records[2]["real_sender_id"] = 999
+    events = []
+    with closing(fixtures.refresh_fixtures._database(scope, records[2:3])) as database:
+        database.partial = True
+        database.wal_tail_status = "stale_salt_tail"
+        database.source.update(
+            source_id="macos-refresh-" + _hash(OWNER + "\0" + path)[:32],
+            snapshot_id="committed-" + _hash(
+                database.source["main_sha256"] + database.source["wal_sha256"],
+            ),
+            database_relative_path=path,
+        )
+        if proof_change in {"lock_byte", "unproven_lock_byte"}:
+            pages = checkpoints.cipher.LOCK_BYTE_PAGE_NUMBER
+            database.source.update(
+                authenticated_pages=False, authenticated_content_pages=True,
+                lock_byte_page_count=1, page_count=pages, authenticated_page_count=pages - 1,
+            )
+        projection.prepare_packet(root, scope, database, on_excluded=events.append)
+    event, = events
+    assert event["source_complete"] is False
+    assert event["source_authenticated"] is True
+    # Neither a claimed complete source nor the authentication flag replaces
+    # validation of the exact source proof and committed input coordinates.
+    event["source_complete"] = True
+    if proof_change == "missing_flag":
+        del event["source_authenticated"]
+    elif proof_change == "missing_proof":
+        del event["source_proof"]
+    elif proof_change == "incomplete_pages":
+        event["source_proof"]["authenticated_page_count"] = 0
+    elif proof_change == "bad_integrity":
+        event["source_proof"]["integrity_check"] = "failed"
+    elif proof_change == "unknown_field":
+        event["source_proof"]["unverified_extra"] = True
+    elif proof_change == "different_snapshot":
+        event["source_proof"]["snapshot_id"] = "committed-" + "0" * 64
+    elif proof_change == "different_source":
+        event["source_proof"]["main_sha256"] = "0" * 64
+    elif proof_change == "unproven_lock_byte":
+        del event["source_proof"]["authenticated_content_pages"]
+    journal.record(event)
+    accepted = proof_change in {"none", "lock_byte"}
+    assert journal.rows == int(accepted)
+    assert journal.unlocated == int(not accepted)
+    coverage = {"phase": "complete", "checked": 1, "excluded": 1, "reason_codes": {REASON: 1}}
+    assert journal.commit(None, coverage, lambda: None)
+    saved, _ = journal._read()
+    assert saved["complete_coordinates"] is accepted
+    assert len(saved["groups"]) == int(accepted)
+
+
 def test_coordinate_limit_counts_unsupported_identifiers_and_preserves_prior_rows(
     refresh_archive, tmp_path, monkeypatch,
 ):
@@ -144,7 +209,13 @@ def test_coordinate_limit_counts_unsupported_identifiers_and_preserves_prior_row
         "session_id": session, "table": projection._table(scope.peer_id), "local_id": 1,
         "unix_timestamp": records[0]["create_time"], "server_id": None, "native_type": 1,
         "source_complete": True,
+        "source_authenticated": True,
     }
+    row["source_proof"] = {
+        key: row[key] for key in (
+            "source_id", "snapshot_id", "main_sha256", "wal_sha256", "database_relative_path", "table",
+        )
+    } | {"integrity_check": "ok", "authenticated_pages": True, "page_count": 1, "authenticated_page_count": 1}
     monkeypatch.setattr(exclusions, "MAX_ROWS", 1)
     journal.record(row)
     journal.record(row)

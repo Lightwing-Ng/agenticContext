@@ -1,6 +1,6 @@
 """Compatible workers keep secret data out of argv and cooperate with cancellation.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from io import BytesIO, StringIO
@@ -153,6 +153,8 @@ def test_reader_thread_allocation_failure_cancels_and_reaps_the_owned_child(
         {**SUCCESS, "added": -1},
         {**SUCCESS, "total": True},
         {**SUCCESS, "state": "running"},
+        {**SUCCESS, "conflicts": 2, "known_conflicts": 3},
+        {**SUCCESS, "conflicts": 2, "known_conflicts": True},
     ],
 )
 def test_worker_status_contract_rejects_unsafe_fields(value):
@@ -317,10 +319,13 @@ def test_progress_reaches_parent_before_child_finishes(tmp_path, monkeypatch):
         "candidates": 4,
         "excluded": 3,
         "excluded_reasons": {"row_missing_zstd_dictionary": 2, "row_wcdb_decode_failure": 1},
+        "conflicts": 5,
+        "known_conflicts": 4,
     }
     finished = {
         **SUCCESS, "checked": 1200, "partial": True, "excluded": progress["excluded"],
         "excluded_reasons": progress["excluded_reasons"],
+        "conflicts": progress["conflicts"], "known_conflicts": progress["known_conflicts"],
     }
     observed, results, failures = [], [], []
 
@@ -455,6 +460,8 @@ def test_child_emits_changed_safe_progress_frames_and_member_snapshot_result(
         {"phase": "reading", "excluded": 1, "excluded_reasons": {"row_wcdb_decode_failure": True}},
         {"phase": "reading", "excluded": 2, "excluded_reasons": {"row_wcdb_decode_failure": 1}},
         {"phase": "reading", "checked": 1, "excluded": 2, "excluded_reasons": {"row_wcdb_decode_failure": 2}},
+        {"phase": "checking", "conflicts": 2, "known_conflicts": 3},
+        {"phase": "checking", "known_conflicts": 1},
     ],
 )
 def test_unsafe_progress_is_never_delivered_and_cancels_owned_worker(

@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.9.3-codex.0
+Code version: v1.9.5-codex.0
 """
 
 from __future__ import annotations
@@ -363,7 +363,7 @@ def test_account_refresh_from_pending_view_posts_only_account_and_keeps_the_url(
             route.fulfill(json={
                 "state": "succeeded", "partial": True,
                 "parts_completed": 7, "parts_total": 7, "checked": 21_000,
-                "added": 1_234, "conflicts": 230, "excluded": 34,
+                "added": 1_234, "conflicts": 230, "known_conflicts": 229, "excluded": 34,
                 "excluded_reasons": {"row_missing_authenticated_sender": 34},
             })
 
@@ -373,16 +373,48 @@ def test_account_refresh_from_pending_view_posts_only_account_and_keeps_the_url(
         assert page.url == opened.original_url
         assert requests == [("POST", {"account_id": "wxid_account_a"})]
         banner = page.locator("[data-wechat-refresh-banner]")
-        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("WeChat account refresh finished with exceptions")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("WeChat account refresh completed with gaps")
         expect(banner.get_by_role("listitem")).to_have_text([
             "Added 1,234 messages.",
             "7 of 7 selected sources completed.",
             "21,000 source records checked in total.",
-            "230 conflicts recorded during comparison.",
+            "230 source records conflicted with saved messages. Saved messages were kept.",
+            "229 conflicts were already recorded; 1 was newly recorded.",
             "34 records could not be processed.",
             "34 records had an unverified sender.",
         ])
         assert opened.errors == []
+    finally:
+        opened.close()
+
+
+@pytest.mark.parametrize("outcome,copy", [
+    ("saved", "Member snapshots saved."),
+    ("partial", "Some member snapshots were saved; others could not be saved."),
+    ("unavailable", "Local member lists unavailable."),
+    ("failed", "Member snapshots could not be saved."),
+])
+def test_account_refresh_preserves_member_snapshot_result_after_reload(
+    disposable_browser, read_server, monkeypatch, outcome, copy,
+):
+    monkeypatch.setattr(WechatMacRefreshService, "account_available", lambda *_args: True)
+    opened = _open_pending(disposable_browser, read_server)
+    page = opened.page
+    try:
+        refresh = page.get_by_role("button", name="Refresh WeChat account", exact=True)
+        endpoint = read_server.url + refresh.get_attribute("data-wechat-refresh-url")
+        page.route(endpoint, lambda route: route.fulfill(json={
+            "state": "succeeded", "added": 0, "member_snapshot": outcome,
+        }))
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            refresh.click(no_wait_after=True)
+        banner = page.locator("[data-wechat-refresh-banner]")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("WeChat account refreshed")
+        expect(banner.get_by_role("listitem")).to_have_text(["No new messages found.", copy])
+        assert page.evaluate("history.state.agenticContextWechatRefreshV1.member_snapshot") == outcome
+        page.reload(wait_until="domcontentloaded")
+        expect(banner.get_by_role("listitem")).to_have_text(["No new messages found.", copy])
+        assert page.url == opened.original_url and opened.errors == []
     finally:
         opened.close()
 
@@ -436,7 +468,7 @@ def test_account_refresh_shows_measured_progress_within_a_source(
             "38,484 candidate records selected for verification.",
             "Reused prior comparisons for 400,000 source records.",
             "30 conversations had a repair or conflict during this refresh.",
-            "13 additional sources need verified keys.",
+            "13 additional account sources need verified keys.",
             "2,537 records could not be processed.",
             "1,217,045 / 2,000,000 scheduled records processed (60%)",
         ])

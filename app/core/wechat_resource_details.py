@@ -1,6 +1,6 @@
 """Apply bounded, authenticated resource details without rewriting source catalogs.
 
-Code version: v1.8.1-codex.0
+Code version: v1.9.0-codex.0
 """
 
 from contextlib import contextmanager
@@ -13,11 +13,12 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import unicodedata
 
 from . import wechat_macos_recovery_bank as bank
 from .owner_only_files import owner_only_problem
 from .wechat_completion_json_codec import load_json_cell
-from .wechat_reconcile import native_text_metadata
+from .wechat_reconcile import _TEXT_METADATA_FIELDS, native_text_metadata
 from .wechat_resource_sender_evidence import (
     _HEADER_FIELDS,
     _json,
@@ -30,8 +31,9 @@ from .wechat_text import native_components_text
 from .windows_file_metadata import file_change_time
 
 
-CODE_VERSION = "v1.8.1-codex.0"
+CODE_VERSION = "v1.9.0-codex.0"
 VERSION = "v1.0.0-codex.0"
+NATIVE_LITERAL_POLICY = "native_literal_over_corroborated_fts_v1"
 IS_WINDOWS = os.name == "nt"
 FILENAME = "resource_details.json"
 MESSAGE_TABLE = "resource_detail_timeline_messages"
@@ -304,7 +306,97 @@ def _project_completed_quote_sender(row, scope, header, message, connection):
     )
 
 
-def project_resource_details(row, conversation, event, *, connection=None):
+def _project_fts_native_literal(row, scope, header, message, connection):
+    """Select exact native text over a corroborated, NFKC-equivalent FTS rendering."""
+    proof = json.loads(row["provenance"])
+    locator = proof.get("locator")
+    owner = scope["account_key"].removeprefix("account:")
+    peer = scope["peer_id"]
+    sender = message["sender_id"]
+    native = message.get("native_text")
+    if (
+        connection is None
+        or row["conversation_id"] != scope["id"]
+        or header["account_id"] != owner or header["session_id"] != scope["id"]
+        or header["peer_id"] != peer or header["conversation_kind"] != scope["kind"]
+        or message["local_type"] != 1 or type(proof.get("message_type")) is not int
+        or proof["message_type"] != 1 or proof.get("text_extraction_kind") != "plain_text"
+        or proof.get("server_id") != message["server_id"]
+        or type(proof.get("unix_timestamp")) is not int
+        or proof["unix_timestamp"] != message["create_time"]
+        or not isinstance(locator, dict)
+        or locator.get("table") != "Chat_" + hashlib.md5(peer.encode(), usedforsecurity=False).hexdigest()
+        or type(locator.get("local_id")) is not int or locator["local_id"] <= 0
+        or locator.get("text_origin") != "corroborated_recovery_index"
+        or not isinstance(native, dict) or native.get("text_extraction_kind") != "plain_text"
+        or not sender or sender.endswith(("@chatroom", "@im.chatroom"))
+        or scope["kind"] == "direct" and sender not in {owner, peer}
+        or row.get("sender_id") not in {None, "", sender}
+        or row["direction"] not in {"unknown", "sent" if sender == owner else "received"}
+    ):
+        raise ValueError("Native FTS text selection needs an exact compatible owner event.")
+    corroboration = locator.get("corroboration")
+    fts = [
+        {key: source[key] for key in ("database", "table", "row_id")}
+        for source in corroboration
+        if isinstance(source, dict) and source.get("database") == "fts/fts_message.db"
+        and isinstance(source.get("table"), str)
+        and _FTS_MESSAGE_TABLE.fullmatch(source["table"]) is not None
+        and type(source.get("row_id")) is int and source["row_id"] > 0
+    ] if isinstance(corroboration, list) else []
+    stamp = datetime.fromisoformat(row["timestamp_value"])
+    indexed = unicodedata.normalize("NFKC", row["text"])
+    if (
+        not fts or stamp.tzinfo is None or stamp.timestamp() != message["create_time"]
+        or indexed != unicodedata.normalize("NFKC", message["text"])
+    ):
+        raise ValueError("Native FTS text selection needs a structured exact-clock NFKC witness.")
+    bank._name_proof(message.get("sender_proof"), sender, message["real_sender_id"])
+    current = connection.execute(
+        "SELECT account_key,peer_id,kind FROM main.conversations WHERE id=?", (scope["id"],),
+    ).fetchone()
+    if current is None or tuple(current) != (scope["account_key"], peer, scope["kind"]):
+        raise ValueError("Native FTS text selection lost its original owner conversation.")
+    metadata = native_text_metadata(native, {})
+    metadata_fields = ("original_message_type", *_TEXT_METADATA_FIELDS)
+    original_metadata = {key: deepcopy(proof[key]) for key in metadata_fields if key in proof}
+    selected_metadata = {"original_message_type": native["original_message_type"], **metadata}
+    if (
+        row["text"] == message["text"] and row.get("sender_id") == sender
+        and row["direction"] == message["direction"] and original_metadata == selected_metadata
+    ):
+        return dict(row)
+    flags = json.loads(row["quality_flags"])
+    if not isinstance(flags, list) or any(not isinstance(flag, str) for flag in flags):
+        raise ValueError("Native FTS text selection requires retained string quality flags.")
+    proof["native_fts_literal_details"] = {
+        "policy": NATIVE_LITERAL_POLICY,
+        "original_row_sha256": row_sha256(row),
+        "original_text_sha256": hashlib.sha256(row["text"].encode()).hexdigest(),
+        "nfkc_sha256": hashlib.sha256(indexed.encode()).hexdigest(),
+        "source_account_id": header["account_id"], "source_session_id": header["session_id"],
+        "source": deepcopy(header["source"]), "local_id": message["local_id"],
+        "content_sha256": message["content_sha256"],
+        "sender_proof": deepcopy(message["sender_proof"]), "fts_witnesses": fts,
+        "basis": "nfkc_equivalent_authenticated_native_literal",
+        "original_text_metadata": original_metadata,
+    }
+    for key in metadata_fields:
+        proof.pop(key, None)
+    proof.update(deepcopy(selected_metadata))
+    result = dict(row)
+    result.update(text=message["text"], sender_id=sender, direction=message["direction"])
+    if not row["sender_label"] or row["sender_label"] == "Unknown sender":
+        result["sender_label"] = sender
+    result["search_text"] = "\n".join(dict.fromkeys((
+        result["text"].casefold(), row["search_text"], result["sender_label"].casefold(), sender.casefold(),
+    )))
+    result["quality_flags"] = _json([*flags, "authenticated_native_fts_literal_selected"])
+    result["provenance"] = _json(proof)
+    return result
+
+
+def project_resource_details(row, conversation, event, *, connection=None, policy=None):
     """Replay exact native senders, app-card labels, and forwarded transcripts.
 
     Callers must authenticate the native source and revalidate its account binding
@@ -315,6 +407,10 @@ def project_resource_details(row, conversation, event, *, connection=None):
     owner = scope["account_key"].removeprefix("account:")
     if "account_binding" not in header:
         raise ValueError("Resource details need an authenticated native source account.")
+    if policy is not None:
+        if policy != NATIVE_LITERAL_POLICY:
+            raise ValueError("Unsupported resource detail projection policy.")
+        return _project_fts_native_literal(row, scope, header, message, connection)
     if message["local_type"] == 1:
         return _project_text_sender(row, scope, header, message, connection)
     if json.loads(row["provenance"]).get("text_extraction_kind") == "quoted_reply":
@@ -422,7 +518,7 @@ def project_resource_details(row, conversation, event, *, connection=None):
     return result
 
 
-def make_entry(row, conversation, packet, *, connection=None):
+def make_entry(row, conversation, packet, *, connection=None, policy=None):
     """Prepare one bounded registry entry from an already authenticated packet.
 
     The packet must contain exactly its selected event and retain its complete
@@ -433,9 +529,11 @@ def make_entry(row, conversation, packet, *, connection=None):
         raise ValueError("A resource detail entry needs one exact native witness.")
     events = secondary_native_events(packet)
     provenance = json.loads(row["provenance"])
-    if "native_resource_details" in provenance or "native_text_sender_details" in provenance:
+    if any(key in provenance for key in (
+        "native_resource_details", "native_text_sender_details", "native_fts_literal_details",
+    )):
         raise ValueError("Stage resource details against the original upstream timeline.")
-    projected = project_resource_details(row, conversation, events[0], connection=connection)
+    projected = project_resource_details(row, conversation, events[0], connection=connection, policy=policy)
     if projected == dict(row):
         raise ValueError("The selected native witness adds no resource details.")
     entry = {
@@ -444,6 +542,8 @@ def make_entry(row, conversation, packet, *, connection=None):
         "conversation": _conversation_scope(conversation),
         "packet": deepcopy(packet),
     }
+    if policy is not None:
+        entry["policy"] = policy
     if len(_json(entry).encode()) > MAX_BYTES:
         raise ValueError("The selected resource detail proof exceeds its byte budget.")
     return entry
@@ -535,7 +635,11 @@ def _unique(pairs):
 def _entry_shape(entry):
     if (
         not isinstance(entry, dict)
-        or set(entry) != {"message_id", "original_row_sha256", "conversation", "packet"}
+        or set(entry) not in (
+            {"message_id", "original_row_sha256", "conversation", "packet"},
+            {"message_id", "original_row_sha256", "conversation", "packet", "policy"},
+        )
+        or "policy" in entry and entry["policy"] != NATIVE_LITERAL_POLICY
         or not isinstance(entry["message_id"], str)
         or _HEX.fullmatch(entry["message_id"]) is None
         or not isinstance(entry["original_row_sha256"], str)
@@ -547,6 +651,8 @@ def _entry_shape(entry):
 
 def _transport_entry(entry):
     scope = _entry_shape(entry)
+    if "policy" in entry:
+        raise ValueError("Explicit native text policies require the indexed detail format.")
     packet = entry["packet"]
     if (
         not isinstance(packet, dict) or not isinstance(packet.get("messages"), list)
@@ -777,7 +883,9 @@ def attach_resource_details(
                 bank._validate_account_binding(connection, packet)
                 if source_key is not None:
                     verified_sources.add(source_key)
-            projected = project_resource_details(current, scopes[scope_id], events[0], connection=connection)
+            projected = project_resource_details(
+                current, scopes[scope_id], events[0], connection=connection, policy=entry.get("policy"),
+            )
             if projected == current or projected_sha is not None and row_sha256(projected) != projected_sha:
                 raise ValueError("The stored native proof no longer yields its reviewed details.")
             replacements.append(projected)

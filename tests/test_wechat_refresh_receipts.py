@@ -1,6 +1,6 @@
 """Exercise durable web refresh status without reading native WeChat data.
 
-Code version: v1.0.3-codex.0
+Code version: v1.0.5-codex.0
 """
 
 from hashlib import sha256
@@ -132,6 +132,7 @@ def test_completed_receipt_preserves_verified_outcome_and_counts(tmp_path, monke
         service._update(token, phase="saving")
         service._update(
             token, state="succeeded", phase="complete", added=7, upgraded=3, reparsed=2,
+            conflicts=5, known_conflicts=4, partial=True, member_snapshot="partial",
             message="Chat history refreshed.",
         )
 
@@ -145,7 +146,23 @@ def test_completed_receipt_preserves_verified_outcome_and_counts(tmp_path, monke
     assert status.json["state"] == "succeeded"
     assert status.json["phase"] == "complete"
     assert (status.json["added"], status.json["upgraded"], status.json["reparsed"]) == (7, 3, 2)
+    assert (status.json["conflicts"], status.json["known_conflicts"]) == (5, 4)
+    assert status.json["member_snapshot"] == "partial"
     assert "publication_unknown" not in status.json
+
+
+def test_legacy_completed_receipt_does_not_invent_known_conflict_counts(tmp_path):
+    store = receipts.WechatRefreshReceipts(tmp_path / "receipts")
+    token = "x" * 32
+    with store.claim(token):
+        store.write(token, {
+            "state": "succeeded", "phase": "complete", "added": 0, "total": 7,
+            "message": "Available chat history refreshed; some sources or messages remain unavailable.",
+            "conflicts": 3, "partial": True,
+        }, publication_possible=True)
+    status = store.read(token)
+    assert status["conflicts"] == 3
+    assert "known_conflicts" not in status
 
 
 def test_live_worker_refuses_to_publish_without_durable_checkpoint(tmp_path, monkeypatch):

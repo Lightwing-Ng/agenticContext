@@ -1,13 +1,14 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.6.0-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from __future__ import annotations
 
 
 PHASES = frozenset(
-    {"preparing", "members", "reading", "archive", "comparing", "checking", "saving", "verifying", "complete"}
+    {"queued", "preparing", "members", "reading", "archive", "comparing", "checking",
+     "saving", "verifying", "complete"}
 )
 COUNTERS = (
     "parts_total",
@@ -28,6 +29,7 @@ COUNTERS = (
     "upgraded",
     "reparsed",
     "conflicts",
+    "known_conflicts",
 )
 PROGRESS_FIELDS = frozenset({
     "phase", "partial", "member_snapshot", "excluded_reasons",
@@ -110,6 +112,8 @@ def safe_progress(value, *, require_phase=False):
             if type(counter) is not int or not 0 <= counter <= MAX_COUNTER:
                 raise ValueError("Refresh progress has an invalid counter.")
             result[field] = counter
+    if "known_conflicts" in result and result["known_conflicts"] > result.get("conflicts", 0):
+        raise ValueError("Refresh progress has inconsistent known conflict totals.")
     if "excluded_reasons" in value:
         reasons = value["excluded_reasons"]
         if (
@@ -142,7 +146,7 @@ def safe_progress(value, *, require_phase=False):
         result["partial"] = value["partial"]
     if "member_snapshot" in value:
         status = value["member_snapshot"]
-        if status not in ("saved", "unavailable", "failed"):
+        if status not in ("saved", "partial", "unavailable", "failed"):
             raise ValueError("Refresh progress has an unsupported member snapshot result.")
         result["member_snapshot"] = status
     total = result.get("parts_total")

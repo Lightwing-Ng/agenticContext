@@ -1,8 +1,9 @@
 """Native group roster captures keep exact identities and committed source scope.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
@@ -127,6 +128,89 @@ def test_capture_cross_checks_members_and_preserves_native_order(binding, databa
     assert binding[2].read_bytes() == original
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         database.connection.execute("SELECT 1")
+
+
+def _add_group(database, peer, identifier, *, active=True, consistent=True):
+    connection = database.connection
+    connection.execute("INSERT INTO name2id(rowid,username) VALUES(?,?)", (identifier, peer))
+    connection.execute("INSERT INTO contact VALUES(?,?,'Group',?,0)", (identifier, peer, int(active)))
+    connection.execute(
+        "INSERT INTO chat_room VALUES(?,?,?,?)", (identifier, peer, MEMBERS[1], _room_blob()),
+    )
+    for member_id in range(1, len(MEMBERS) + int(consistent)):
+        connection.execute("INSERT INTO chatroom_member VALUES(?,?)", (identifier, member_id))
+
+
+def test_account_rosters_share_one_source_and_skip_inactive_or_unselected_groups(
+    binding, database, monkeypatch,
+):
+    second, inactive, unselected = (f"{number}@chatroom" for number in (223456, 323456, 423456))
+    _add_group(database, second, 11)
+    _add_group(database, inactive, 12, active=False, consistent=False)
+    _add_group(database, unselected, 13)
+    reads = []
+    monkeypatch.setattr(
+        native, "read_database",
+        lambda reference, **_kwargs: reads.append(reference.account_id) or database,
+    )
+    results = dict(roster.iter_account_group_rosters(
+        OWNER, (ROOM, second, ROOM, inactive, "523456@chatroom"), registry=binding[0],
+    ))
+    assert reads == [OWNER]
+    assert set(results) == {ROOM, second}
+    assert len({value["observed_at"] for value in results.values()}) == 1
+    for peer, value in results.items():
+        assert value["peer_id"] == peer and value["account_id"] == OWNER
+        assert value["complete"] and value["member_count"] == len(MEMBERS)
+        assert tuple(member["username"] for member in value["members"]) == MEMBERS
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        database.connection.execute("SELECT 1")
+
+
+def test_account_rosters_keep_other_complete_groups_when_one_member_set_is_inconsistent(
+    binding, database, monkeypatch,
+):
+    second = "223456@chatroom"
+    _add_group(database, second, 11, consistent=False)
+    monkeypatch.setattr(native, "read_database", lambda *_args, **_kwargs: database)
+    results = dict(roster.iter_account_group_rosters(OWNER, (ROOM, second), registry=binding[0]))
+    assert results[ROOM]["complete"] is True
+    assert results[second] is None
+
+
+def test_account_roster_cancellation_closes_shared_source_without_swallowing_it(
+    binding, database, monkeypatch,
+):
+    second = "223456@chatroom"
+    _add_group(database, second, 11)
+    monkeypatch.setattr(native, "read_database", lambda *_args, **_kwargs: database)
+    checks = []
+
+    def cancel():
+        checks.append(True)
+        if len(checks) == 2:
+            raise native.RefreshError("Cancelled by the caller.")
+
+    with closing(roster.iter_account_group_rosters(
+        OWNER, (ROOM, second), registry=binding[0], check_cancel=cancel,
+    )) as snapshots:
+        assert next(snapshots)[0] == ROOM
+        with pytest.raises(native.RefreshError, match="Cancelled"):
+            next(snapshots)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        database.connection.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("owner,peers", [
+    ("wxid_other_account", (ROOM,)),
+    (OWNER, ("wxid_direct_contact",)),
+])
+def test_account_rosters_reject_unbound_account_and_non_group_scope_before_decryption(
+    binding, monkeypatch, owner, peers,
+):
+    monkeypatch.setattr(native, "read_database", lambda *_args, **_kwargs: pytest.fail("decrypted"))
+    with pytest.raises(native.RefreshError):
+        list(roster.iter_account_group_rosters(owner, peers, registry=binding[0]))
 
 
 @pytest.mark.parametrize("tail", ["zero_preallocation", "stale_salt_tail", "uncommitted_frames"])
