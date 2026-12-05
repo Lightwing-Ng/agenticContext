@@ -1,4 +1,4 @@
-{# Code version: v1.48.0-codex.0 #}
+{# Code version: v1.49.1-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -159,6 +159,11 @@
                 {% endif %}
                 <dt>Conversation ID</dt><dd>{{ context.peer_id or 'Unavailable in source' }}</dd>
                 <dt>{{ 'Original export identifier' if context.sender_identifier_namespace == 'unverified_export_field' else 'Sender ID' }}</dt><dd>{{ context.sender_id or 'Unavailable in source' }}</dd>
+                {% if context.identity_basis == 'verified_native_forwarded_original_sequence' %}
+                {% set original = context.provenance.native_forwarded_author_recovery %}
+                <dt>Sender evidence</dt><dd>All entries matched messages in the original group.</dd>
+                <dt>Original message</dt><dd><a href="{{ url_for('local_resources.wechat_message_source', message_id=original.original_message_id) }}">View original message</a></dd>
+                {% endif %}
                 {% if probable_label %}
                 <dt>Sender evidence</dt><dd>The account in the video metadata matches the known sender of a nearby message. This message has no native sender ID.</dd>
                 {% endif %}

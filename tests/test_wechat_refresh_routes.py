@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.2.4-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from types import SimpleNamespace
@@ -97,6 +97,28 @@ def test_account_refresh_accepts_one_account_and_returns_the_existing_opaque_sta
     service.start_account = Mock(side_effect=LookupError("private path"))
     response = client.post(ACCOUNT_ENDPOINT, json={"account_id": "wxid_unknown"})
     assert response.status_code == 404 and b"private path" not in response.data
+
+
+@pytest.mark.parametrize(("endpoint", "payload", "method"), [
+    (ACCOUNT_ENDPOINT, {"account_id": ACCOUNT}, "start_account"),
+    ("/api/browser/wechat/refresh", {"session_id": SESSION}, "start"),
+])
+def test_queued_refresh_reports_its_phase_on_acceptance_and_polling(
+    refresh_client, endpoint, payload, method,
+):
+    client, service, _ = refresh_client
+    setattr(service, method, Mock(return_value={
+        "task_id": TOKEN, "phase": "queued", "other_scope": "private",
+    }))
+    accepted = client.post(endpoint, json=payload)
+    assert accepted.status_code == 202
+    assert accepted.json == {
+        "state": "running", "phase": "queued", "status_url": "/api/browser/wechat/refresh/" + TOKEN,
+    }
+    service.status = lambda _token: {"state": "running", "phase": "queued", "added": 0}
+    current = client.get(accepted.json["status_url"])
+    assert current.status_code == 200
+    assert current.json == {"state": "running", "phase": "queued", "partial": False, "added": 0}
 
 
 @pytest.mark.parametrize("payload", [

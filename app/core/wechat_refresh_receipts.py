@@ -1,6 +1,6 @@
 """Keep bounded, presentation-only web refresh receipts across process restarts.
 
-Code version: v1.0.1-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from __future__ import annotations
@@ -28,7 +28,8 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{24,128}")
 _RECEIPT = re.compile(r"[0-9a-f]{64}\.json")
 _TEMP_RECEIPT = re.compile(r"\.[0-9a-f]{64}\.json\.tmp")
 _STATES = {"running", "succeeded", "failed", "interrupted"}
-_MAX_RECEIPTS = 32
+MAX_REFRESH_TASKS = 32
+_MARKER_BYTES = 64
 _MAX_BYTES = 4_096
 _RETAIN_SECONDS = 7 * 24 * 60 * 60
 # The cross-platform lock reserves byte zero on Windows.
@@ -80,7 +81,7 @@ def _presentation(snapshot):
 
 
 class WechatRefreshReceipts:
-    """Store only validated public progress and coordinate one active web job."""
+    """Store public progress and identify jobs owned by the single dispatcher."""
 
     def __init__(self, directory: Path):
         self.directory = directory
@@ -134,25 +135,39 @@ class WechatRefreshReceipts:
             raise
         try:
             handle.seek(_LEASE_MARKER_OFFSET)
-            handle.write(self._key(token).encode("ascii"))
             handle.truncate()
-            handle.flush()
+            self.set_slot(handle, 0, token)
             self._prune()
             return handle
         except BaseException:
             handle.close()
             raise
 
-    def _prune(self):
+    def set_slot(self, handle, slot, token=None):
+        """Update one fixed-width digest without disturbing other live readers."""
+        if not 0 <= slot < MAX_REFRESH_TASKS:
+            raise ValueError("The refresh queue is full.")
+        handle.seek(_LEASE_MARKER_OFFSET + slot * _MARKER_BYTES)
+        marker = self._key(token).encode("ascii") if token is not None else b" " * _MARKER_BYTES
+        handle.write(marker)
+        handle.flush()
+
+    def reserve_queued(self, handle, token, slots):
+        slot = next(index for index in range(MAX_REFRESH_TASKS) if index not in slots.values())
+        self._prune({self._key(live) for live in slots})
+        self.set_slot(handle, slot, token)
+        return slot
+
+    def _prune(self, preserve=()):
         now = time.time()
         receipts = []
         for path in self.directory.iterdir():
-            if _RECEIPT.fullmatch(path.name) and not owner_only_problem(path):
+            if _RECEIPT.fullmatch(path.name) and path.stem not in preserve and not owner_only_problem(path):
                 receipts.append((path.stat().st_mtime, path))
             elif _TEMP_RECEIPT.fullmatch(path.name) and not owner_only_problem(path):
                 path.unlink(missing_ok=True)
         for index, (modified, path) in enumerate(sorted(receipts, reverse=True)):
-            if index >= _MAX_RECEIPTS - 1 or now - modified > _RETAIN_SECONDS:
+            if index >= MAX_REFRESH_TASKS - len(preserve) - 1 or now - modified > _RETAIN_SECONDS:
                 path.unlink(missing_ok=True)
 
     def write(self, token, snapshot, *, publication_possible):
@@ -172,9 +187,16 @@ class WechatRefreshReceipts:
                 except BlockingIOError:
                     encoded = key.encode("ascii")
                     handle.seek(_LEASE_MARKER_OFFSET)
-                    marker = handle.read(len(encoded) + 1)
+                    marker = handle.read(MAX_REFRESH_TASKS * _MARKER_BYTES + 1)
                     # Older leases started the digest inside the locked byte.
-                    return marker == encoded or marker == encoded[_LEASE_MARKER_OFFSET:]
+                    if len(marker) == _MARKER_BYTES - _LEASE_MARKER_OFFSET:
+                        return marker == encoded[_LEASE_MARKER_OFFSET:]
+                    return (
+                        not len(marker) % _MARKER_BYTES
+                        and len(marker) <= MAX_REFRESH_TASKS * _MARKER_BYTES
+                        and any(marker[i:i + _MARKER_BYTES] == encoded
+                                for i in range(0, len(marker), _MARKER_BYTES))
+                    )
         except FileNotFoundError:
             pass
         return False
