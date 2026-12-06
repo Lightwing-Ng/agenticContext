@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.14.0-codex.0
+Code version: v1.18.0-codex.0
 """
 
 from __future__ import annotations
@@ -61,10 +61,13 @@ from .wechat_mac_refresh_source import (
     SourceAccountBindingUnavailable,
     read_database,
 )
-from .wechat_refresh_receipts import WechatRefreshReceipts, interrupted_status
+from .wechat_refresh_receipts import (
+    MAX_REFRESH_TASKS as MAX_TASKS,
+    WechatRefreshReceipts,
+    interrupted_status,
+)
 
 
-MAX_TASKS = 32
 MAX_PACKET_BYTES = 128 * 1024**2
 FREE_SPACE_RESERVE = 512 * 1024**2
 RECEIPT_CHECKPOINT_INTERVAL = 10
@@ -248,7 +251,7 @@ class WechatMacRefreshService:
             return False
 
     def start_account(self, account_id):
-        """Refresh only existing conversations belonging to one canonical account."""
+        """Refresh one canonical account and discover its authenticated groups."""
         self._check_running()
         if not self.account_available(account_id):
             raise RefreshNotice(RefreshIssue.ACCOUNT_UNAVAILABLE)
@@ -258,13 +261,19 @@ class WechatMacRefreshService:
         with self._guard:
             if self._shutdown.is_set():
                 raise RefreshNotice(RefreshIssue.INTERRUPTED)
-            if self._active is not None:
-                active = self._tasks[self._active]
-                if active["scope"] == scope:
-                    return deepcopy(active["public"])
+            active = self._tasks.get(self._active)
+            live = {
+                token: task["slot"] for token, task in self._tasks.items()
+                if token == self._active or task["public"]["state"] == "running"
+            }
+            for token in live:
+                task = self._tasks[token]
+                if task["scope"] == scope and task["public"]["state"] == "running":
+                    return deepcopy(task["public"])
+            if len(live) >= MAX_TASKS:
                 raise RefreshNotice(RefreshIssue.BUSY)
-            while len(self._tasks) >= MAX_TASKS:
-                self._tasks.pop(next(iter(self._tasks)))
+            if len(self._tasks) >= MAX_TASKS:
+                self._tasks.pop(next(token for token in self._tasks if token not in live))
             token = secrets.token_urlsafe(24)
             public = {
                 "task_id": token,
@@ -274,7 +283,7 @@ class WechatMacRefreshService:
                 "total": 0,
                 "partial": False,
                 "checked": 0,
-                "phase": "preparing",
+                "phase": "queued" if active else "preparing",
                 "parts_total": 0,
                 "parts_completed": 0,
                 "part_current": 0,
@@ -285,6 +294,7 @@ class WechatMacRefreshService:
                 "upgraded": 0,
                 "reparsed": 0,
                 "conflicts": 0,
+                "known_conflicts": 0,
             }
             if isinstance(scope, _AccountScope):
                 public.update(part_rows_total=0, part_rows_processed=0)
@@ -294,20 +304,29 @@ class WechatMacRefreshService:
                 daemon=True,
                 name="wechat-refresh",
             )
-            lease = None
+            lease = active["lease"] if active else None
+            slot = 0
             if self._receipts is not None:
-                lease = self._receipts.claim(token)
-                if lease is None:
-                    raise RefreshNotice(RefreshIssue.BUSY)
+                if active:
+                    slot = self._receipts.reserve_queued(lease, token, live)
+                else:
+                    lease = self._receipts.claim(token)
+                    if lease is None:
+                        raise RefreshNotice(RefreshIssue.BUSY)
                 try:
                     self._receipts.write(token, public, publication_possible=False)
                 except BaseException:
-                    lease.close()
+                    if active:
+                        self._receipts.set_slot(lease, slot)
+                    else:
+                        lease.close()
                     raise
             self._tasks[token] = {
-                "scope": scope, "public": public, "thread": thread, "lease": lease,
+                "scope": scope, "public": public, "thread": thread, "lease": lease, "slot": slot,
                 "publication_possible": False, "checkpoint_at": time.monotonic(),
             }
+            if active:
+                return dict(public)
             self._active = token
             try:
                 thread.start()
@@ -330,13 +349,17 @@ class WechatMacRefreshService:
 
     def shutdown(self, *, wait=True, timeout=5.0):
         """Stop accepting work; workers check cancellation before publication."""
-        self._shutdown.set()
         with self._guard:
-            threads = [task["thread"] for task in self._tasks.values()]
-        if wait:
-            deadline = time.monotonic() + max(0, float(timeout))
-            for thread in threads:
-                thread.join(max(0, deadline - time.monotonic()))
+            self._shutdown.set()
+            active = self._tasks.get(self._active)
+            for token, task in self._tasks.items():
+                if task["public"]["state"] == "running" and task["public"]["phase"] == "queued":
+                    self._update(
+                        token, state="interrupted", partial=True, message=RefreshIssue.INTERRUPTED.value,
+                    )
+                    self._release_slot(task)
+        if wait and active is not None:
+            active["thread"].join(max(0, float(timeout)))
 
     def _update(self, token, *, publication_possible=False, **values):
         with self._guard:
@@ -360,6 +383,7 @@ class WechatMacRefreshService:
                 if (
                     first_publication_checkpoint
                     or state["state"] != "running"
+                    or phase_changed and previous["phase"] == "queued"
                     or phase_changed and (
                         state["phase"] in {"saving", "verifying"}
                         or now - task["checkpoint_at"] >= RECEIPT_CHECKPOINT_INTERVAL
@@ -487,6 +511,53 @@ class WechatMacRefreshService:
         else:
             self._update(token, member_snapshot="saved")
 
+    def _capture_account_member_snapshots(self, token, owner, inventory):
+        from .wechat_group_roster_source import iter_account_group_rosters, roster_source_available
+
+        self._check_running()
+        peers = {scope.peer_id for scope in inventory.scopes if scope.kind == "group"}
+        saved = failed = 0
+        try:
+            if any(scope.account_id != owner for scope in inventory.scopes):
+                raise RefreshError("The member snapshot crossed its selected account.")
+            if not peers or not roster_source_available(owner, registry=self.registry):
+                self._update(token, member_snapshot="unavailable")
+                return
+            self._update(token, phase="members")
+            repository = WechatGroupRosterRepository(self.root)
+            seen = set()
+            with closing(iter_account_group_rosters(
+                owner, peers, registry=self.registry, check_cancel=self._check_running,
+            )) as snapshots:
+                for peer, snapshot in snapshots:
+                    self._check_running()
+                    if bank._identity(inventory.history_path) != inventory.history_identity:
+                        raise RefreshError("The member snapshot archive scope changed.")
+                    if (
+                        peer not in peers or peer in seen or not isinstance(snapshot, dict)
+                        or snapshot.get("account_id") != owner or snapshot.get("peer_id") != peer
+                    ):
+                        failed += 1
+                        continue
+                    seen.add(peer)
+                    try:
+                        self._update(token, publication_possible=True)
+                        self._check_running()
+                        repository.save(snapshot)
+                    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                        self._check_running()
+                        failed += 1
+                    else:
+                        saved += 1
+        except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+            self._check_running()
+            failed += 1
+        if failed:
+            status = "partial" if saved else "failed"
+        else:
+            status = "saved" if saved else "unavailable"
+        self._update(token, member_snapshot=status)
+
     def _run(self, token, scope):
         try:
             if sys.version_info[:2] < (3, 14):
@@ -516,6 +587,16 @@ class WechatMacRefreshService:
                 raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
             history = wechat_archive_path(self.root)
             baseline = bank.FrozenMacBankInputs(history, self._check_running)
+            group_candidate = None
+            if scope.recovery_group:
+                from .wechat_mac_group_discovery import authenticate_group, discover_mac_groups
+
+                group_candidate = discover_mac_groups(
+                    scope.account_id, self.registry, only_peers={scope.peer_id},
+                    check_cancel=self._check_running,
+                ).get(scope.peer_id)
+                if group_candidate is None:
+                    raise RefreshNotice(RefreshIssue.CONFIGURATION_UNAVAILABLE)
             if scope.kind == "group":
                 self._capture_member_snapshot(token, scope)
             references = self.registry.references(scope.account_id, load_keys=True)
@@ -574,6 +655,16 @@ class WechatMacRefreshService:
                                 prepare_source_context(scope.account_id, database)
                                 if scope.kind == "group" else None
                             )
+                            group_options = {}
+                            if group_candidate is not None and native_count:
+                                new_group_proof = authenticate_group(
+                                    group_candidate, database, context=context,
+                                )
+                                if new_group_proof is None:
+                                    raise SourceAccountBindingUnavailable(
+                                        "The source has no current authenticated recovery-only group mapping."
+                                    )
+                                group_options["new_group_proof"] = new_group_proof
                             source_packets = _conversation_part_packets(
                                 self.root, scope, database, native_count, part_counts,
                                 context=context, check_cancel=self._check_running,
@@ -581,6 +672,7 @@ class WechatMacRefreshService:
                                 projection_in_flight=in_flight,
                                 on_excluded=count_exclusion,
                                 on_scan_started=scan_started, on_rows_scanned=rows_scanned,
+                                **group_options,
                             )
                             with closing(source_packets):
                                 for packet in source_packets:
@@ -647,6 +739,7 @@ class WechatMacRefreshService:
                     upgraded=receipt["upgraded"],
                     reparsed=receipt.get("reparsed", 0),
                     conflicts=receipt["conflicts"],
+                    known_conflicts=receipt["known_conflicts"],
                 )
             self._check_running()
             self._update(token, phase="verifying")
@@ -703,12 +796,41 @@ class WechatMacRefreshService:
                 message=message,
             )
         finally:
-            with self._guard:
-                lease = self._tasks[token]["lease"]
-                if lease is not None:
-                    lease.close()
-                if self._active == token:
-                    self._active = None
+            self._dispatch_next(token)
+
+    def _release_slot(self, task):
+        if task["lease"] is not None:
+            try:
+                self._receipts.set_slot(task["lease"], task["slot"])
+            except OSError as error:
+                # The terminal receipt already determines the result. Cleanup must
+                # still release the dispatcher or run its remaining accepted jobs.
+                _LOGGER.warning("Could not clear a refresh lease marker (code=%s).", error.errno)
+
+    def _dispatch_next(self, completed):
+        """Finish the current scope's readback before capturing the next baseline."""
+        with self._guard:
+            task = self._tasks[completed]
+            lease = task["lease"]
+            self._release_slot(task)
+            for token, task in self._tasks.items():
+                state = task["public"]
+                if state["state"] != "running" or state["phase"] != "queued":
+                    continue
+                self._active = token
+                self._update(token, phase="preparing")
+                try:
+                    task["thread"].start()
+                except Exception:
+                    self._update(
+                        token, state="failed", partial=True, message=RefreshIssue.WORKER_START_FAILED.value,
+                    )
+                    self._release_slot(task)
+                    continue
+                return
+            self._active = None
+            if lease is not None:
+                lease.close()
 
     def _run_account(self, token, owner):
         from .wechat_account_checkpoints import AccountCheckpoints
@@ -732,6 +854,8 @@ class WechatMacRefreshService:
                 values["unavailable_sources"] or values["skipped_sources"]
                 or values["skipped_scopes"] or values["excluded"]
                 or values["reason_codes"].get("source_incomplete_wal_coverage")
+                or values["reason_codes"].get("account_group_directory_unavailable")
+                or values["reason_codes"].get("account_group_messages_unavailable")
             )
             total = values["selected_sources"]
             completed = values["completed_sources"]
@@ -786,7 +910,7 @@ class WechatMacRefreshService:
         with closing(iter_global_refresh_packets(
             self.root, registry=self.registry, inventory=inventory,
             check_cancel=self._check_running, on_progress=update_coverage,
-            checkpoints=checkpoints,
+            checkpoints=checkpoints, discover_groups=True,
             on_excluded=exclusions.record if exclusions else None,
             on_compared_group=_observe_compared_video_source,
         )) as packets:
@@ -830,10 +954,11 @@ class WechatMacRefreshService:
                 published_identity, self._check_running, published_sha256=receipt.get("candidate_sha256"),
             )
             exclusions.commit(published_identity, coverage, self._check_running)
+        self._capture_account_member_snapshots(token, owner, inventory)
         partial = bool(
             self.status(token)["partial"] or receipt.get("conflicts")
             or receipt.get("variants")
-            or coverage.get("processed_scopes", 0) < len(inventory.scopes)
+            or coverage.get("processed_scopes", 0) < len(inventory.scopes) + coverage.get("discovered_scopes", 0)
         )
         self._update(
             token,
@@ -843,6 +968,7 @@ class WechatMacRefreshService:
             upgraded=receipt.get("upgraded", 0),
             reparsed=receipt.get("reparsed", 0),
             conflicts=receipt.get("conflicts", 0),
+            known_conflicts=receipt.get("known_conflicts", 0),
             # The transport reserves total for conversation history results.
             total=0,
             partial=partial,

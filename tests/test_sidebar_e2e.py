@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.7-codex.0
+Code version: v1.58.9-codex.0
 """
 
 from __future__ import annotations
@@ -12516,6 +12516,13 @@ def test_cache_progress_reuses_training_track_and_lifecycle(disposable_browser, 
         page.goto(sidebar_server_url + '/cache/chatgpt', wait_until='networkidle')
         track = page.locator('#status_progress')
         fill = page.locator('#status_progress_fill')
+        label = page.locator('#status_progress_value')
+        detail = page.locator('#status_progress_detail')
+        fill_gap = """async element => {
+            const fill = element.querySelector('#status_progress_fill');
+            await Promise.allSettled(fill.getAnimations().map(animation => animation.finished));
+            return element.getBoundingClientRect().right - fill.getBoundingClientRect().right;
+        }"""
         expect(track).to_have_css('height', '6px')
         expect(track).to_have_class(re.compile('is-unavailable'))
         expect(track).not_to_have_attribute('aria-valuenow', re.compile('.+'))
@@ -12533,8 +12540,41 @@ def test_cache_progress_reuses_training_track_and_lifecycle(disposable_browser, 
         expect(page.locator('#status_progress_detail')).to_have_text(
             '4 / 10 sessions processed before failure (40%); 6 not processed.'
         )
-        state.update(phase='completed', processed_tweets=10)
-        expect(track).to_have_attribute('aria-valuenow', '100', timeout=6000)
+        state.update(phase='downloading', running=True, queued_tweets=2_510,
+                     processed_tweets=2_498, progress_unit='images')
+        expect(detail).to_have_text('2,498 / 2,510 image assets processed (99%); 12 pending.', timeout=6000)
+        expect(page.locator('#status_progress_value')).to_have_text('99%')
+        expect(track).to_have_attribute('aria-valuenow', '99')
+        assert fill.evaluate('element => element.style.width') == '99%'
+
+        state.update(queued_tweets=100_000_000, processed_tweets=99_999_999)
+        pending_text = '99,999,999 / 100,000,000 image assets processed (99%); 1 pending.'
+        expect(detail).to_have_text(pending_text, timeout=6000)
+        expect(label).to_have_text('99%')
+        expect(track).to_have_attribute('aria-valuenow', '99')
+        expect(track).to_have_attribute('aria-valuetext', pending_text)
+        assert fill.evaluate('element => element.style.width') == '99%'
+        assert track.evaluate(fill_gap) >= 1
+
+        state.update(phase='committing', processed_tweets=100_000_000)
+        saving_text = '100,000,000 / 100,000,000 image assets processed (99%). Saving cached items.'
+        expect(detail).to_have_text(saving_text, timeout=6000)
+        expect(label).to_have_text('99%')
+        expect(track).to_have_attribute('aria-valuenow', '99')
+        expect(track).to_have_attribute('aria-valuetext', saving_text)
+        assert track.evaluate(fill_gap) >= 1
+
+        state.update(phase='finished', running=False)
+        completed_text = '100,000,000 / 100,000,000 image assets processed (100%).'
+        expect(detail).to_have_text(completed_text, timeout=6000)
+        expect(label).to_have_text('100%')
+        expect(track).to_have_attribute('aria-valuenow', '100')
+        expect(track).to_have_attribute('aria-valuetext', completed_text)
+        assert fill.evaluate('element => element.style.width') == '100%'
+        assert track.evaluate(fill_gap) == pytest.approx(0, abs=0.02)
+        state.update(phase='stopped', queued_tweets=0, processed_tweets=0)
+        expect(page.locator('#status_progress_value')).to_have_text('Stopped', timeout=6000)
+        assert track.get_attribute('aria-valuenow') is None
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     finally:
         context.close()

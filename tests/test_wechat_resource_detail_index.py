@@ -43,6 +43,13 @@ def test_index_publishes_beyond_json_budget_without_rewriting_json(repair_fixtur
     repair.publish_resource_detail_repair(fixture.root, report, rollback_path=tmp_path / "rollback.sqlite3")
     assert str(indexed_path) in details.detail_input_identities(fixture.history)
     records = list(index.indexed_entries(indexed_path, index.index_identity(indexed_path)))
+    scope = records[0][0]["conversation"]["id"]
+    assert list(index.indexed_entries(
+        indexed_path, index.index_identity(indexed_path), conversation_ids=(scope, "another-session"),
+    )) == records
+    assert list(index.indexed_entries(
+        indexed_path, index.index_identity(indexed_path), conversation_ids=(),
+    )) == []
     assert [record[0]["message_id"] for record in records] == [second["id"]]
     assert not list(index.indexed_entries(indexed_path, index.index_identity(indexed_path), conversation_id="other"))
     result = WechatArchiveRepository(fixture.root).query(

@@ -426,7 +426,22 @@ logs, runtime message stores, or an implicitly enabled cloud backup. Reauthentic
 before reuse; a previously verified key does not prove that a rebuilt or rekeyed database still
 uses it. Database encryption keys do not supply an iOS WCDB compression dictionary.
 
-Normal refresh still validates the complete current snapshot and
+To use an already available raw Mac database key with the same key derivation as
+[wx-cli](https://github.com/pandorafuture/wx-cli), select the exact local account
+directory and archived username:
+
+```bash
+python3 scripts/import_wechat_mac_database_key.py \
+  --account ARCHIVED_USERNAME --directory NATIVE_ACCOUNT_DIRECTORY
+```
+
+Enter the 64 hexadecimal digits at the hidden prompt, or pass `--key-file` with
+an owner-only file. The dry run reports counts after independently deriving
+and authenticating the page key for each numbered message shard. `--apply`
+adds only newly verified derived keys to the owner-private registry, with
+no stored copy of the supplied raw key. Each new record pins the selected
+archive account and native directory. A conflicting key or account binding
+stops the import. Normal refresh still validates the complete current snapshot and
 its independent account and conversation proofs before accepting messages. A
 conversation with an unverified retained timeline requires archive source
 verification before it can accept native messages. Account refresh can still

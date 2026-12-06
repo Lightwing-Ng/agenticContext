@@ -1,6 +1,6 @@
 """ChatGPT project image cache helpers."""
 
-# Code version: v1.54.0-codex.0
+# Code version: v1.54.1-codex.0
 
 from __future__ import annotations
 
@@ -2980,6 +2980,9 @@ def collect_chatgpt_project_index_images(
         return []
 
     api_headers = _chatgpt_api_request_headers(request_headers, project_url)
+    # The session scan and the existing image catalog cannot size the image queue.
+    state.update(queued_tweets=0, progress_unit="images")
+    state.append_event("Scanning ChatGPT's recent-image index.")
     candidates_by_file_id: dict[str, ChatGPTImageCandidate] = {}
     seen_cursors: set[str] = set()
     cursor = ""
@@ -3040,17 +3043,13 @@ def collect_chatgpt_project_index_images(
             if previous is None or candidate.width * candidate.height >= previous.width * previous.height:
                 candidates_by_file_id[candidate.file_id] = candidate
         current_discovered_images = int(state.snapshot().get("discovered_images") or 0)
-        current_image_count = max(current_discovered_images, len(candidates_by_file_id))
         state.update(
-            discovered_images=current_image_count,
-            queued_tweets=current_image_count,
-            progress_unit="images",
+            discovered_images=max(current_discovered_images, len(candidates_by_file_id)),
         )
-        if page_index == 0 or (page_index + 1) % 10 == 0:
-            state.append_event(
-                f"ChatGPT recent-image index found {len(candidates_by_file_id):,} project images "
-                f"after page {page_index + 1}."
-            )
+        state.append_event(
+            f"ChatGPT recent-image index found {len(candidates_by_file_id):,} project images "
+            f"after page {page_index + 1:,}."
+        )
         cursor = str(payload.get("cursor") or "").strip()
         if not raw_items or not cursor:
             break

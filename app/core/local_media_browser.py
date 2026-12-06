@@ -1,6 +1,6 @@
 """Local media discovery, deletion tombstones, and pagination."""
 
-# Code version: v1.38.1-codex.0
+# Code version: v1.39.0-codex.0
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from . import config
 from .cache_catalog import LocalTweetCacheIndex
 from .date_display import DEFAULT_COMPACT_STYLE, format_date, format_datetime
+from .media_sqlite import media_store_for
 from .openclaw_history import OPENCLAW_SOURCE_LABELS
 from .resource_persistence import (
     CHATGPT_CATALOG_FILENAME,
@@ -35,6 +36,7 @@ from .resource_persistence import (
     LEGACY_CHATGPT_CATALOG_FILENAME,
     LEGACY_DELETED_MEDIA_FILENAME,
     LEGACY_GROK_CATALOG_FILENAME,
+    MEDIA_SOURCE_DELETION_REPORTS_FILENAME,
     read_parquet_rows,
     retire_legacy_file,
     write_parquet_rows_atomic,
@@ -98,6 +100,7 @@ class LocalMediaItem:
     is_deleted: bool = False
     deleted_at: str = ""
     preview_relative_path: str = ""
+    source_deletion_reported_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +357,13 @@ def normalize_resource_key(source: str, value: str) -> str:
         if hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and parsed.path:
             return f"https://x.com{parsed.path.rstrip('/')}".lower()
     return text.casefold() if normalized_source in {"grok", "chatgpt"} else text
+
+
+def _source_deletion_report_key(item: LocalMediaItem) -> tuple[str, str]:
+    """Use the ChatGPT file ID across path changes and keep other media distinct."""
+    if item.source == "chatgpt" and item.resource_key:
+        return item.source, normalize_resource_key(item.source, item.resource_key)
+    return item.source, item.stable_id
 
 
 def is_exempt_media_path(relative_path: str) -> bool:
@@ -1205,6 +1215,15 @@ class LocalMediaCatalog:
                 continue
 
         items.extend(self._hydrate_chatgpt_deleted_items(self._deletion_catalog.deleted_items()))
+        reports = {
+            (row["source"], row["resource_key"]): row["reported_at"]
+            for row in read_parquet_rows(self.local_store_root / MEDIA_SOURCE_DELETION_REPORTS_FILENAME) or []
+        }
+        if reports:
+            for index, item in enumerate(items):
+                reported_at = reports.get(_source_deletion_report_key(item))
+                if reported_at:
+                    items[index] = replace(item, source_deletion_reported_at=reported_at)
         return tuple(sorted(items, key=lambda item: (item.relative_path.casefold(), item.relative_path)))
 
     def _hydrate_chatgpt_deleted_items(
@@ -1298,6 +1317,24 @@ class LocalMediaCatalog:
             deleted_item = self._deletion_catalog.delete(item)
             self._invalidate_locked()
             return deleted_item
+
+    def record_source_deletion(self, stable_id: str) -> LocalMediaItem:
+        """Record an operator's report without changing local cache or tracking state."""
+        item = next(
+            (candidate for candidate in self.snapshot(force_refresh=True) if candidate.stable_id == stable_id),
+            None,
+        )
+        if item is None:
+            raise KeyError("Cached media was not found.")
+        if item.source_deletion_reported_at:
+            return item
+        source, resource_key = _source_deletion_report_key(item)
+        reported_at = _isoformat(datetime.now(UTC))
+        media_store_for(self.local_store_root / MEDIA_SOURCE_DELETION_REPORTS_FILENAME).upsert_rows([
+            {"source": source, "resource_key": resource_key, "reported_at": reported_at},
+        ])
+        self.invalidate()
+        return replace(item, source_deletion_reported_at=reported_at)
 
     def restore(self, stable_id: str) -> LocalMediaItem:
         """Restore one removed media file and make it eligible for future downloads."""

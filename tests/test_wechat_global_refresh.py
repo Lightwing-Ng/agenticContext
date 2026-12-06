@@ -1,6 +1,6 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.6.1-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -46,6 +46,22 @@ def test_account_refresh_requires_the_exact_native_partition_coordinate(refresh_
     assert not global_refresh.archived_account_refresh_available(root, OWNER)
 
 
+def test_refresh_offers_native_scope_before_export_with_smaller_id(refresh_archive):
+    root, history, native, _records = refresh_archive
+    earlier = "wechat:" + "0" * 64
+    export = "html-duplicate-peer"
+    with closing(sqlite3.connect(history)) as db, db:
+        db.row_factory = sqlite3.Row
+        source = dict(db.execute("SELECT * FROM conversations WHERE id=?", (native,)).fetchone())
+        part = dict(db.execute("SELECT * FROM partitions WHERE id=?", (source["partition_id"],)).fetchone())
+        part.update(id=export, source_label="HTML export", identity_status="Corroborated export ID")
+        db.execute("INSERT INTO partitions VALUES(?,?,?,?,?,?,?,?)", tuple(part.values()))
+        source.update(id=earlier, partition_id=export)
+        db.execute("INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", tuple(source.values()))
+    scopes = global_refresh._archived_scopes(root, OWNER)[2]
+    assert [s.session_id for s in scopes if s.peer_id == source["peer_id"]] == [native, earlier]
+
+
 class Registry:
     def __init__(self, tmp_path, *, count=1):
         self.calls = []
@@ -76,6 +92,59 @@ class Registry:
 
     def unconfigured_directory_database_count(self, _account_ids, _references):
         return 0
+
+
+def test_account_refresh_schedules_new_group_with_its_shard_proof(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    from app.core import wechat_mac_group_discovery as discovery
+
+    root, _, session, records = refresh_archive
+    registry = Registry(tmp_path)
+    known = projection.resolve_scope(root, session)
+    peer = "87654@chatroom"
+    partition = "ios-" + hashlib.md5(OWNER.encode(), usedforsecurity=False).hexdigest()
+    expected_id = "wechat:" + global_refresh._identifier(partition, peer)
+    new = projection.ConversationScope(expected_id, OWNER, peer, "group", recovery_group=True)
+    candidate = SimpleNamespace(account_id=OWNER, peer_id=peer)
+    proof = {"test_source": "authenticated group"}
+    seen = []
+
+    def discover(owner, supplied_registry, *, known_peers, check_cancel):
+        check_cancel()
+        assert owner == OWNER and supplied_registry is registry
+        assert known.peer_id in known_peers and peer not in known_peers
+        return {peer: candidate}
+
+    def authenticate(found, database, *, context):
+        assert found is candidate and projection._table(peer) in context.tables
+        context.require_current(database, OWNER)
+        return proof
+
+    original = projection.iter_prepare_packets
+
+    def project(path, scope, database, **options):
+        if scope == new:
+            assert options["new_group_proof"] is proof
+            seen.append(scope)
+            return
+        assert "new_group_proof" not in options
+        yield from original(path, scope, database, **options)
+
+    monkeypatch.setattr(discovery, "discover_mac_groups", discover)
+    monkeypatch.setattr(discovery, "authenticate_group", authenticate)
+    monkeypatch.setattr(global_refresh, "iter_prepare_packets", project)
+    monkeypatch.setattr(
+        global_refresh, "read_database",
+        lambda *_args, **_kwargs: _with_second_database(known, records, new),
+    )
+    inventory = global_refresh.inventory_global_refresh(root, registry, account_id=OWNER)
+    list(global_refresh.iter_global_refresh_packets(root, registry=registry, inventory=inventory))
+    assert not seen
+    list(global_refresh.iter_global_refresh_packets(
+        root, registry=registry, inventory=inventory, discover_groups=True,
+    ))
+    assert seen == [new]
 
 
 def _add_scope(history, session, peer="wxid_synthetic_second"):

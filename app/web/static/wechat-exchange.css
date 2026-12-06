@@ -1,4 +1,4 @@
-/* Code version: v1.4.1-codex.0 */
+/* Code version: v1.5.0-codex.0 */
 /* Product adapters consume the existing circular, select, and dialog primitives. */
 .wechat-exchange-import-button {
     flex: 0 0 var(--circular-icon-button-size);
@@ -8,6 +8,21 @@
 .wechat-account-refresh,
 .wechat-conversation-refresh {
     flex: 0 0 var(--circular-icon-button-size);
+}
+
+:is(.wechat-account-refresh, .wechat-conversation-refresh):has([data-wechat-live-status-url]) {
+    position: relative;
+}
+
+.browser-session-refresh-button > [data-wechat-live-status-url] {
+    position: absolute;
+    inset-block-start: 1px;
+    inset-inline-end: 1px;
+    pointer-events: none;
+}
+
+.browser-session-refresh-button > [data-wechat-live-status-url][hidden] {
+    display: none;
 }
 
 .wechat-account-refresh:disabled:not([aria-busy="true"]) {

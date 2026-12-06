@@ -1,6 +1,6 @@
 # Shared UI workflow
 
-Documentation version: `v1.4.7-codex.0`
+Documentation version: `v1.4.8-codex.0`
 
 ## Shared spring motion
 
@@ -94,6 +94,10 @@ long-form synchronization state lives in:
 The mandatory three-project typography policy lives in:
 
 `/Users/lightwing/Desktop/shared_docs/SHARED_UI_TYPOGRAPHY_CONTRACT.md`
+
+For new or modified task progress, follow the
+[shared task progress contract](../../shared_docs/SHARED_UI_LAYOUT_CONTRACT.md#task-progress-and-completion)
+and its required boundary regressions.
 
 ## Read order
 

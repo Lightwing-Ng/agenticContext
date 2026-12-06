@@ -1,6 +1,6 @@
 """Read a verified iPad checkpoint as an additive layer over the existing timeline.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from __future__ import annotations
@@ -265,7 +265,10 @@ def _summary(connection, original, scope):
     return tuple(values[key] for key in CONVERSATION_COLUMNS)
 
 
-def attach_ipad_supplement(connection, history_path, conversations, messages, *, conversation_id=None):
+def attach_ipad_supplement(
+    connection, history_path, conversations, messages, *, conversation_id=None,
+    account="", kind="all",
+):
     """Preserve all upstream rows unless a verified exact placeholder is still active."""
     target = Path(history_path).with_name(FILENAME)
     if not target.exists() and not target.is_symlink():
@@ -303,6 +306,11 @@ def attach_ipad_supplement(connection, history_path, conversations, messages, *,
         if not fast:
             connection.create_function("_ipad_covers_content", 2, _covers_ipad_content, deterministic=True)
         conditions = (" WHERE id=?", (conversation_id,)) if conversation_id else ("", ())
+        if account and not conversation_id:
+            conditions = (
+                (" WHERE account_key=?", (account,)) if kind == "all"
+                else (" WHERE account_key=? AND kind=?", (account, kind))
+            )
         scopes = connection.execute("SELECT * FROM ipad_data.conversations" + conditions[0], conditions[1]).fetchall()
         if not scopes:
             return conversations, messages, "absent"

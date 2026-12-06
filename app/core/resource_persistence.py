@@ -1,6 +1,6 @@
 """Typed resource persistence with native media and compressed history SQLite stores."""
 
-# Code version: v2.1.2-codex.0
+# Code version: v2.2.0-codex.0
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ GROK_WORK_QUEUE_FILENAME = ".grok_work_queue.sqlite3"
 LEGACY_GROK_WORK_QUEUE_FILENAME = ".grok_work_queue.json"
 DELETED_MEDIA_FILENAME = ".browser_deleted.parquet"
 LEGACY_DELETED_MEDIA_FILENAME = ".browser_deleted.json"
+MEDIA_SOURCE_DELETION_REPORTS_FILENAME = ".browser_source_deletions.sqlite3"
 X_CACHE_CATALOG_FILENAME = ".cache_catalog.sqlite3"
 X_HISTORY_FILENAME = "history.sqlite3"
 GEMINI_HISTORY_FILENAME = "history.sqlite3"
@@ -215,6 +216,15 @@ X_CACHE_CATALOG_SCHEMA = pa.schema(
 
 # Media state uses native keyed rows, independently of compressed LLM histories.
 MEDIA_SQLITE_SPECS = {
+    MEDIA_SOURCE_DELETION_REPORTS_FILENAME: (
+        pa.schema([
+            pa.field("source", pa.string(), nullable=False),
+            pa.field("resource_key", pa.string(), nullable=False),
+            pa.field("reported_at", pa.string(), nullable=False),
+        ]),
+        ("source", "resource_key"),
+        (),
+    ),
     CHATGPT_CATALOG_FILENAME: (
         CHATGPT_CATALOG_SCHEMA,
         ("file_id",),

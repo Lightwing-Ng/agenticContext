@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.2.4-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from types import SimpleNamespace
@@ -99,6 +99,49 @@ def test_account_refresh_accepts_one_account_and_returns_the_existing_opaque_sta
     assert response.status_code == 404 and b"private path" not in response.data
 
 
+def test_live_status_reads_only_selected_account_health(refresh_client):
+    client, _, calls = refresh_client
+    endpoint = "/api/browser/wechat/live/status"
+    assert client.get(endpoint, query_string={"account_id": ACCOUNT}).json == {"state": "unavailable"}
+    service = Mock()
+    client.application.extensions["wechat_live_capture"] = service
+    for state in ("live", "catching_up", "paused", "unrecognized"):
+        service.status.return_value = {"state": state, "key": "private", "text": "private"}
+        result = client.get(endpoint, query_string={"account_id": ACCOUNT})
+        assert result.json == {"state": "unavailable" if state == "unrecognized" else state}
+        assert result.cache_control.no_store
+        service.status.assert_called_with(ACCOUNT)
+    service.reset_mock()
+    assert client.get(endpoint, query_string={"account_id": "../x"}).status_code == 400
+    remote = client.get(endpoint, query_string={"account_id": ACCOUNT},
+                        environ_overrides={"REMOTE_ADDR": "198.51.100.1"})
+    assert remote.status_code == 403
+    service.status.assert_not_called()
+    assert calls == []
+
+
+@pytest.mark.parametrize(("endpoint", "payload", "method"), [
+    (ACCOUNT_ENDPOINT, {"account_id": ACCOUNT}, "start_account"),
+    ("/api/browser/wechat/refresh", {"session_id": SESSION}, "start"),
+])
+def test_queued_refresh_reports_its_phase_on_acceptance_and_polling(
+    refresh_client, endpoint, payload, method,
+):
+    client, service, _ = refresh_client
+    setattr(service, method, Mock(return_value={
+        "task_id": TOKEN, "phase": "queued", "other_scope": "private",
+    }))
+    accepted = client.post(endpoint, json=payload)
+    assert accepted.status_code == 202
+    assert accepted.json == {
+        "state": "running", "phase": "queued", "status_url": "/api/browser/wechat/refresh/" + TOKEN,
+    }
+    service.status = lambda _token: {"state": "running", "phase": "queued", "added": 0}
+    current = client.get(accepted.json["status_url"])
+    assert current.status_code == 200
+    assert current.json == {"state": "running", "phase": "queued", "partial": False, "added": 0}
+
+
 @pytest.mark.parametrize("payload", [
     {"account_id": ""},
     {"account_id": "../keyfile"},
@@ -131,7 +174,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         "excluded": 2,
         "upgraded": 0,
         "reparsed": 0,
-        "conflicts": 0,
+        "conflicts": 12,
+        "known_conflicts": 11,
     }
     service.status = lambda _token: {
         "state": "running",
@@ -162,6 +206,8 @@ def test_status_exposes_actual_bounded_progress_without_internal_values(refresh_
         {"checked": True},
         {"candidates": -1},
         {"checked": 2**53},
+        {"conflicts": 1, "known_conflicts": 2},
+        {"conflicts": 1, "known_conflicts": True},
         {"parts_total": 2, "part_current": 3},
         {"part_rows_total": 10, "part_rows_processed": 11},
         {"part_rows_total": "10", "part_rows_processed": 5},

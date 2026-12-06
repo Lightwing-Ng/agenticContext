@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.7.2-codex.0
+Code version: v1.10.0-codex.0
 """
 
 from __future__ import annotations
@@ -85,6 +85,48 @@ def _open_chat(browser, server, *, width=1280, kind="group", official=False):
     if toggle.get_attribute("aria-expanded") == "true":
         toggle.click()
     return context, page
+
+
+def test_account_refresh_marker_requires_current_health(disposable_browser, wechat_server):
+    context = disposable_browser.new_context(reduced_motion="reduce")
+    page = context.new_page()
+    current_state = "live"
+    accounts = []
+
+    def status(route):
+        accounts.append(parse_qs(urlsplit(route.request.url).query)["account_id"])
+        if current_state:
+            route.fulfill(json={"state": current_state})
+        else:
+            route.abort()
+
+    page.route("**/api/browser/wechat/live/status?*", status)
+    try:
+        page.goto(wechat_server + "/browser?view=text&source=wechat&account=account:wxid_account_a&chat_kind=direct",
+                  wait_until="networkidle")
+        button = page.get_by_role("button", name="Refresh WeChat account", exact=True)
+        marker = button.locator("[data-wechat-live-status-url]")
+        expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+        expect(marker).to_be_visible()
+        assert marker.evaluate("el => getComputedStyle(el, '::after').animationName") == "none"
+        page.emulate_media(reduced_motion="no-preference")
+        assert marker.evaluate("el => getComputedStyle(el, '::after').animationName") == "live-marker-breath"
+        page.clock.install()
+        current_state = "catching_up"
+        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        expect(marker).to_be_hidden()
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        expect(button).to_have_attribute("aria-description", "Live capture is catching up.")
+        expect(marker).to_be_hidden()
+        current_state = "live"
+        page.clock.run_for(10_001)
+        expect(marker).to_be_visible()
+        current_state = None
+        page.clock.run_for(10_001)
+        expect(marker).to_be_hidden()
+        assert len(accounts) >= 4 and all(account == ["wxid_account_a"] for account in accounts)
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize(
@@ -257,6 +299,42 @@ def test_refresh_failure_restores_the_action_and_shows_a_shared_error_notice(
         context.close()
 
 
+def test_queued_refresh_waits_across_reload_and_starts_without_resubmitting(
+    disposable_browser, wechat_server, refresh_keys,
+):
+    context, page = _open_chat(disposable_browser, wechat_server)
+    snapshot = {"state": "running", "phase": "queued"}
+    starts = []
+    try:
+        refresh = page.locator("[data-wechat-conversation-refresh]")
+        endpoint = urljoin(wechat_server, refresh.get_attribute("data-wechat-refresh-url"))
+        def start(route):
+            starts.append(route.request.method)
+            route.fulfill(status=202, json={**snapshot, "status_url": _STATUS_URL})
+
+        page.route(endpoint, start)
+        page.route("**" + _STATUS_URL, lambda route: route.fulfill(json=dict(snapshot)))
+        page.route("**/api/cache/activity", lambda route: route.fulfill(json={"tasks": []}))
+        page.clock.install()
+        refresh.click()
+        modal = page.get_by_role("dialog", name="Refreshing chat history")
+        copy = modal.locator("#cache_wait_modal_copy")
+        queued = "This refresh is queued. It will start automatically after earlier refreshes finish saving."
+        expect(copy).to_have_text(queued)
+        expect(modal.get_by_role("listitem")).to_have_count(0)
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+        page.clock.fast_forward(3 * 60 * 60 * 1_000)
+        page.reload(wait_until="domcontentloaded")
+        expect(copy).to_have_text(queued)
+        snapshot.update(phase="reading", parts_total=2, part_current=1)
+        expect(copy).to_have_text("Reading chat sources.")
+        expect(modal.get_by_role("progressbar")).to_be_visible()
+        expect(refresh).to_be_disabled()
+        assert starts == ["POST"]
+    finally:
+        context.close()
+
+
 @pytest.mark.parametrize(
     ("state", "member_snapshot", "title", "snapshot_copy"),
     [
@@ -389,9 +467,9 @@ def test_refresh_reloads_the_same_scope_and_preserves_contact_history_for_one_no
         assert page.url == original_url
         banner = page.locator("[data-wechat-refresh-banner]")
         expect(banner).to_be_visible()
-        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history refresh finished with exceptions")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text("Chat history refresh completed with gaps")
         expect(banner.locator("[data-wechat-refresh-copy]")).to_have_text(
-            summary + " Some sources could not be refreshed."
+            summary + " Some source records still need verification."
         )
         state = page.evaluate("window.history.state")
         assert state["unrelated"] == {"value": "preserved"}
@@ -402,6 +480,61 @@ def test_refresh_reloads_the_same_scope_and_preserves_contact_history_for_one_no
         page.reload(wait_until="networkidle")
         expect(page.locator("[data-wechat-refresh-banner]")).to_be_hidden()
         assert page.url == original_url
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(
+    ("conflict_snapshot", "classification"),
+    [
+        pytest.param(
+            {"known_conflicts": 3_835},
+            "3,835 conflicts were already recorded; 0 were newly recorded.",
+            id="repeated-conflicts",
+        ),
+        pytest.param(
+            {"known_conflicts": 3_834},
+            "3,834 conflicts were already recorded; 1 was newly recorded.",
+            id="one-new-conflict",
+        ),
+        pytest.param(
+            {"known_conflicts": 0},
+            "0 conflicts were already recorded; 3,835 were newly recorded.",
+            id="new-conflicts",
+        ),
+        pytest.param({}, None, id="legacy-result-without-classification"),
+        pytest.param({"known_conflicts": 3_836}, None, id="invalid-classification"),
+    ],
+)
+def test_refresh_conflicts_retain_saved_messages_and_do_not_claim_source_failure(
+    disposable_browser, wechat_server, refresh_keys, conflict_snapshot, classification,
+):
+    context, page = _open_chat(disposable_browser, wechat_server, width=390)
+    try:
+        refresh = page.get_by_role("button", name="Refresh chat history", exact=True)
+        page.route("**/api/browser/wechat/refresh", lambda route: route.fulfill(json={
+            "state": "succeeded", "partial": True, "conflicts": 3_835,
+            "added": 0, "total": 5_678, **conflict_snapshot,
+        }))
+        with page.expect_navigation(wait_until="domcontentloaded"):
+            refresh.click(no_wait_after=True)
+        banner = page.locator("[data-wechat-refresh-banner]")
+        expect(banner.locator("[data-wechat-refresh-title]")).to_have_text(
+            "Chat history refresh completed with gaps"
+        )
+        lines = [
+            "3,835 source records conflicted with saved messages. Saved messages were kept.",
+        ]
+        if classification:
+            lines.append(classification)
+        lines.extend([
+            "No new messages were added.",
+            "The conversation contains 5,678 messages.",
+        ])
+        expect(banner.get_by_role("listitem")).to_have_text(lines)
+        assert "error" not in banner.get_attribute("class").split()
+        assert "Some source" not in banner.inner_text()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
     finally:
         context.close()
 
@@ -421,7 +554,7 @@ def test_refresh_result_places_each_metric_on_a_separate_responsive_line(
                 "Restored 6 message placeholders.",
                 "Repaired details for 4 messages.",
                 "The conversation now contains 5,678 messages.",
-                "Some sources could not be refreshed.",
+                "Some source records still need verification.",
             ]
             if has_changes
             else ["No new messages found.", "The conversation contains 5,678 messages."]
@@ -569,7 +702,7 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
         )
         details = (
             "12,345 source records checked in total. 64 candidate records selected for verification. "
-            "1 source could not be verified. 2 additional sources need verified keys."
+            "1 source could not be verified. 2 additional account sources need verified keys."
         )
         expect(row).to_contain_text("Validating possible changes.")
         expect(row).to_contain_text(details)
@@ -593,7 +726,7 @@ def test_refresh_progress_stays_available_in_cache_tasks_after_dismissal(
             "12,345 source records checked in total.",
             "64 candidate records selected for verification.",
             "1 source could not be verified.",
-            "2 additional sources need verified keys.",
+            "2 additional account sources need verified keys.",
         ])
         expect(modal.get_by_role("progressbar")).to_have_count(0)
         expect(refresh).to_be_disabled()

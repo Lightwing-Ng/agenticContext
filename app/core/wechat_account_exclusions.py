@@ -1,6 +1,6 @@
 """Keep bounded, private native row coordinates for a verified account refresh.
 
-Code version: v1.0.1-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from . import wechat_macos_recovery_bank as bank
 from .wechat_mac_refresh_projection import _table
 from .wechat_mac_refresh_source import RefreshNotice
 from .wechat_mac_refresh_status import ROW_EXCLUSION_REASONS
+from .wechat_macos_recovery import _validate_source
 from .wechat_refresh_receipts import WechatRefreshReceipts
 
 
@@ -27,6 +28,21 @@ MAX_RETRY_SCOPES = 128
 
 def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _authenticated_source(event):
+    """Verify the committed row proof independently of source-tail coverage."""
+    if event.get("source_authenticated") is not True:
+        return False
+    source = event.get("source_proof")
+    try:
+        _validate_source(source)
+    except (TypeError, ValueError):
+        return False
+    return all(source[field] == event.get(field) for field in (
+        "source_id", "snapshot_id", "main_sha256", "wal_sha256",
+        "database_relative_path", "table",
+    ))
 
 
 class AccountExclusionCoordinates:
@@ -74,7 +90,7 @@ class AccountExclusionCoordinates:
                     or not 0 < int(server) < 2**63 or server.startswith("0")))
                 or any(value is not None and (type(value) is not int or not -2**63 <= value < 2**63)
                        for value in (clock, typ))
-                or event.get("source_complete") is not True):
+                or not _authenticated_source(event)):
             self.unlocated += 1
             return
         # A missing or unsupported server ID is represented by null. A local ID

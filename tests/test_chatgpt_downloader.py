@@ -1,6 +1,6 @@
 """Focused tests for ChatGPT project image caching."""
 
-# Code version: v1.45.0-codex.0
+# Code version: v1.45.1-codex.0
 
 from __future__ import annotations
 
@@ -551,6 +551,9 @@ def test_chatgpt_extracts_every_image_asset_and_prompt_from_all_conversation_bra
 
 
 def test_chatgpt_project_index_keeps_only_current_project_images() -> None:
+    state = TaskState("test")
+    state.update(discovered_images=2_344, queued_tweets=1_643, progress_unit="sessions")
+
     class _JsonResponse:
         ok = True
         status = 200
@@ -567,7 +570,11 @@ def test_chatgpt_project_index_keeps_only_current_project_images() -> None:
 
         def get(self, url: str, **_kwargs) -> _JsonResponse:
             self.urls.append(url)
+            snapshot = state.snapshot()
+            assert snapshot["queued_tweets"] == 0
+            assert snapshot["progress_unit"] == "images"
             if "after=next-page" in url:
+                assert snapshot["message"].endswith("after page 1.")
                 return _JsonResponse(
                     {
                         "items": [
@@ -622,7 +629,7 @@ def test_chatgpt_project_index_keeps_only_current_project_images() -> None:
             "https://chatgpt.com/g/g-p-demo-project/c/project-second",
         ],
         request_headers,
-        TaskState("test"),
+        state,
         should_stop=lambda: False,
         conversation_titles_by_id={
             "project-first": "master 21",
@@ -644,6 +651,10 @@ def test_chatgpt_project_index_keeps_only_current_project_images() -> None:
         "file_project_second": "master 22",
     }
     assert any("after=next-page" in url for url in context.request.urls)
+    snapshot = state.snapshot()
+    assert snapshot["discovered_images"] == 2_344
+    assert snapshot["queued_tweets"] == 0
+    assert snapshot["message"].endswith("after page 2.")
 
 
 def test_chatgpt_project_index_rejects_partial_results_after_retries() -> None:

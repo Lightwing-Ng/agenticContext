@@ -1,6 +1,6 @@
 """Group membership logs retain original system evidence and source navigation.
 
-Code version: v1.2.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from contextlib import closing
@@ -42,6 +42,52 @@ def _template_notice(plain):
 def _session(store, account, *, kind="group", peer=ROOM):
     page = query_wechat_history(store, account=account, chat_kind=kind)
     return next(item for item in page.sessions if item.messaging["peer_id"] == peer)
+
+
+def test_single_departure_preserves_source_roles_and_rejects_unrelated_evidence():
+    account = "wxid_archive_owner"
+    room = {
+        "id": "test-room", "kind": "group", "peer_id": ROOM, "account_id": account,
+        "account_key": "account:" + account, "identity_status": "Verified archive ID",
+    }
+    proof = {"text_extraction_kind": "system_text", "message_type": 10000}
+    for text, kind, names, ids in (
+        ("You have left the group chat.", "left", "You", (account,)),
+        ('You’ve been removed from the group by the group owner "Admin".', "removed", "You", (account,)),
+        ('"Admin" has removed "Guest" from the group.', "removed", "Guest", ()),
+        ("「管理员」已把「访客」移出了该群聊。", "removed", "访客", ()),
+        ('"You" left the group.', "left", "You", ()),
+    ):
+        event = membership.group_departure_notice(text, room, proof)
+        assert (event["text"], event["kind"], event["subject_label"], event["subject_ids"]) == (
+            text, kind, names, ids,
+        )
+    for text in (
+        "You were removed from the group admins.",
+        '"Member" is no longer listed in the group.',
+        '"Admin" invited "Member" to the group.',
+        '"Admin" said "Member" left the group.',
+    ):
+        assert membership.group_departure_notice(text, room, proof) is None
+    assert membership.group_departure_notice(
+        DEPARTURE, room, {**proof, "text_extraction_kind": "plain_text"},
+    ) is None
+    assert membership.group_departure_notice(DEPARTURE, {**room, "kind": "direct"}, proof) is None
+    assert membership.group_departure_notice(DEPARTURE, room, {**proof, "message_type": 1}) is None
+    native = {
+        "account_id": account, "peer_id": ROOM, "session_id": room["id"],
+        "authenticated_pages": True, "integrity_check": "ok",
+    }
+    assert membership.group_departure_notice(
+        DEPARTURE, room, {**proof, "macos_recovery": native},
+    )["kind"] == "left"
+    for mismatch in (
+        {"account_id": "wxid_other"}, {"peer_id": OTHER_ROOM}, {"session_id": "other-room"},
+        {"authenticated_pages": False}, {"integrity_check": "pending"}, {"conversation_kind": "direct"},
+    ):
+        assert membership.group_departure_notice(
+            DEPARTURE, room, {**proof, "macos_recovery": {**native, **mismatch}},
+        ) is None
 
 
 def test_group_membership_follows_timed_native_notices_across_transcript_pages(tmp_path):
@@ -117,17 +163,68 @@ def test_group_membership_follows_timed_native_notices_across_transcript_pages(t
     assert path.read_bytes() == original
 
 
+def test_departure_template_action_cannot_be_supplied_by_a_profile_nickname():
+    from tests.test_wechat_group_roster_routes import _membership_template
+
+    room = {
+        "id": "selected", "kind": "group", "peer_id": ROOM, "account_id": "wxid_owner",
+        "account_key": "account:wxid_owner", "identity_status": "Verified archive ID",
+    }
+    proof = {"message_type": 10000, "text_extraction_kind": "system_text", "system_message_subtype": "sysmsgtemplate"}
+    flattened = 'You have left the group chat.'
+    spoof = _membership_template("$username$", username=("wxid_member", flattened))
+    legitimate = _membership_template("$username$ left the group chat.", username=("wxid_member", "Guest"))
+    assert membership.group_departure_notice(spoof, room, proof) is None
+    assert membership.group_departure_notice(flattened, room, proof) is None
+    assert membership.group_departure_notice(_template_notice(flattened), room, proof)["kind"] == "left"
+    event = membership.group_departure_notice(legitimate, room, proof)
+    assert event["kind"] == "left" and event["subject_ids"] == ("wxid_member",)
+    retained = {
+        **proof,
+        "macos_recovery": {
+            "session_id": room["id"], "peer_id": ROOM, "account_id": "wxid_owner",
+            "authenticated_pages": True, "integrity_check": "ok",
+        },
+        "system_membership": membership.native_membership_fields(legitimate, ROOM, 10000),
+    }
+    assert membership.group_departure_notice(event["text"], room, retained)["subject_ids"] == ("wxid_member",)
+
+
 def test_group_membership_disclosure_escapes_names_and_opens_the_exact_source(tmp_path):
     store = tmp_path / "store"
     primary = source()
+    report = (
+        "[退群监测]\n用户: Display name\n群备注: <b>Reported member</b>\n"
+        "微信号: wxid_reported_member\n退群时间: 2026-11-10 17:11:09"
+    )
+    reply = _record(primary, 14, report, system=False)
+    reply.update(message_type=49, text_extraction_kind="quoted_reply")
     merge(store, [primary], [
         _record(primary, 10, INVITATION_JOIN),
         _record(primary, 11, SEARCH_MARKER, system=False),
+        _record(primary, 12, report + "\n\nOptional footer", system=False),
+        _record(primary, 13, report, system=False),
+        reply,
+        _record(primary, 15, report.replace("17:11:09", "17:11:14"), system=False),
+        _record(primary, 16, report.replace("17:11:09", "17:11:59"), system=False),
+        _record(primary, 17, report, peer=OTHER_ROOM, system=False),
     ])
     account = "account:" + primary["source_account_id"]
     session = _session(store, account)
     detail = query_wechat_history(store, account=account, session=session.stable_id)
-    event, = detail.current_session.messaging[KEY]["events"]
+    history = detail.current_session.messaging[KEY]
+    assert history["total"] == 3
+    latest, first, event = history["events"]
+    assert event["kind"] == "joined"
+    assert [
+        (item["kind"], item["timestamp_value"], item["subject_ids"], item["subjects"])
+        for item in (latest, first)
+    ] == [
+        (
+            "reported_left", stamp, (),
+            ({"label": "<b>Reported member</b>", "username": "wxid_reported_member"},),
+        ) for stamp in ("2026-11-10T17:11:14+08:00", "2026-11-10T17:11:09+08:00")
+    ]
     app = create_app(
         store,
         computer_use_settings_path=tmp_path / "agent.json",
@@ -145,6 +242,11 @@ def test_group_membership_disclosure_escapes_names_and_opens_the_exact_source(tm
     assert "Group membership history" in html
     assert "&lt;b&gt;New member&lt;/b&gt;" in html
     assert "<b>New member</b>" not in html
+    assert "&lt;b&gt;Reported member&lt;/b&gt;" in html
+    assert html.count("Reported departure</div>") == 2
+    assert "Left voluntarily" not in html
+    report_url = "/browser/wechat/messages/" + latest["message_id"]
+    assert f'href="{report_url}"' in html
     source_url = "/browser/wechat/messages/" + event["message_id"]
     assert f'href="{source_url}"' in html
     redirect = client.get(source_url)

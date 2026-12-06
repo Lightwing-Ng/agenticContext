@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.51.2-codex.0`
+Documentation version: `v1.51.3-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -956,6 +956,15 @@ minimum-version suites, partitioned into eight deterministic shards per platform
 requires every successful shard, the exact test inventory, matching commit/run/attempt/platform
 identities, and verified branch-coverage artifacts before applying global and critical-path floors.
 The runners use Node.js 22 and UTC.
+
+The ordinary Linux and Windows shards also require passing rendered progress tests
+for the Cache overview and the Cache tasks panel in normal and reduced motion.
+Both tests exercise 99.999999%, saving after all items have been processed, and
+true completion. They check the percentage, rendered fill, `aria-valuenow`, and
+`aria-valuetext`. The shard runner verifies the
+required pytest case results before publishing its success receipt. The shard
+artifact includes `task-progress.xml` for review. Missing or skipped cases fail
+the gate.
 
 A separate Python 3.14 profile imports `compression.zstd` before running codec and storage tests,
 so missing dictionary support cannot silently skip that profile. The macOS profile exercises

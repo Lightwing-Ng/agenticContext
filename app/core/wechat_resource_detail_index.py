@@ -1,6 +1,6 @@
 """Store larger resource detail batches with indexed, replayable native proof.
 
-Code version: v1.0.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from contextlib import closing
@@ -18,7 +18,7 @@ from .wechat_resource_details import (
 
 
 FILENAME = "resource_details.sqlite3"
-VERSION = 1
+VERSION = 2
 MAX_ENTRIES = 250_000
 MAX_BYTES = 2 * 1024**3
 _SCHEMA = """
@@ -63,18 +63,24 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def _read(connection, conversation_id):
+def _read(connection, conversation_id, conversation_ids=None):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version != VERSION:
+    if version not in {1, VERSION}:
         raise ValueError("Unsupported resource detail index version.")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(entries)")}
+    if ("policy" in columns) != (version == 2):
+        raise ValueError("The resource detail index schema differs from its declared version.")
     filters = " WHERE e.conversation_id=?" if conversation_id is not None else ""
+    parameters = (conversation_id,) if conversation_id is not None else ()
+    if conversation_ids is not None:
+        filters = " WHERE e.conversation_id IN (SELECT value FROM json_each(?))"
+        parameters = (_json(conversation_ids),)
     query = (
         "SELECT e.*,c.body AS scope,s.body AS source,w.body AS witness "
         "FROM entries e LEFT JOIN scopes c ON c.id=e.scope_key "
         "LEFT JOIN sources s ON s.id=e.source_key "
         "LEFT JOIN witnesses w ON w.id=e.witness_key" + filters + " ORDER BY e.message_id"
     )
-    parameters = (conversation_id,) if conversation_id is not None else ()
     headers, scopes = {}, {}
     for count, row in enumerate(connection.execute(query, parameters), start=1):
         if count > MAX_ENTRIES:
@@ -100,12 +106,15 @@ def _read(connection, conversation_id):
             "conversation": scopes[row["scope_key"]],
             "packet": {**header, "messages": [witness]},
         }
+        if version == 2:
+            if row["policy"] is not None:
+                entry["policy"] = row["policy"]
         if _entry_shape(entry)["id"] != row["conversation_id"]:
             raise ValueError("Resource detail index contains a mismatched room.")
         yield entry, row["projected_sha256"], row["source_key"]
 
 
-def indexed_entries(path, identity, *, conversation_id=None):
+def indexed_entries(path, identity, *, conversation_id=None, conversation_ids=None):
     """Read only the selected scope while checking the immutable file pin."""
     if identity is None:
         return
@@ -113,7 +122,7 @@ def indexed_entries(path, identity, *, conversation_id=None):
         raise ValueError("Resource detail index changed before reading.")
     with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
-        yield from _read(connection, conversation_id)
+        yield from _read(connection, conversation_id, conversation_ids)
     if index_identity(path) != identity:
         raise ValueError("Resource detail index changed during validation.")
 
@@ -142,7 +151,8 @@ def write_index(path, entries):
         ensure_owner_only(path)
         with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")
-            connection.execute(f"PRAGMA user_version={VERSION}")
+            version = 1
+            connection.execute("PRAGMA user_version=1")
             connection.executescript(_SCHEMA)
             keys = {"scopes": set(), "sources": set(), "witnesses": set()}
             count = 0
@@ -151,6 +161,10 @@ def write_index(path, entries):
                 if count > MAX_ENTRIES:
                     raise ValueError("Resource detail index exceeds its row budget.")
                 scope = _entry_shape(entry)
+                if "policy" in entry and version == 1:
+                    connection.execute("ALTER TABLE entries ADD COLUMN policy TEXT")
+                    connection.execute(f"PRAGMA user_version={VERSION}")
+                    version = VERSION
                 packet = entry["packet"]
                 header = {key: packet[key] for key in _HEADER_FIELDS if key in packet}
                 parts = []
@@ -164,10 +178,15 @@ def write_index(path, entries):
                         ))
                         keys[table].add(key)
                     parts.append(key)
-                connection.execute("INSERT INTO entries VALUES(?,?,?,?,?,?,?)", (
+                values = (
                     entry["message_id"], scope["id"], entry["original_row_sha256"],
                     *parts, projected_sha,
-                ))
+                )
+                if version == 2:
+                    values += (entry.get("policy"),)
+                connection.execute(
+                    "INSERT INTO entries VALUES(" + ",".join("?" for _ in values) + ")", values,
+                )
             if connection.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise ValueError("Staged resource detail SQLite integrity check failed.")
         identity = index_identity(path)

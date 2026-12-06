@@ -1,6 +1,6 @@
 """Aggregate one verified contact's text occurrences without merging namesakes.
 
-Code version: v1.25.2-codex.0
+Code version: v1.25.3-codex.0
 """
 
 from __future__ import annotations
@@ -3775,6 +3775,8 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
         conversation_events,
     )
     from .wechat_macos_recovery import mark_mac_recovery_rows, validated_recovery_receipt
+    from .wechat_live_store import archived_live_id, live_timeline
+    from .wechat_message_recall_status import recalled_message_timeline
 
     match = _MESSAGE_KEY.fullmatch(message_id) if isinstance(message_id, str) else None
     if match is None:
@@ -3830,6 +3832,18 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
             parent_id = selected_id
         if row is None:
             conversations, messages, _ = timeline
+            scope = connection.execute(
+                f"SELECT c.id,c.peer_id,c.account_key,p.account_id FROM {conversations} c "
+                "JOIN main.partitions p ON p.id=c.partition_id AND p.account_key=c.account_key WHERE c.id=?",
+                (conversation_id,),
+            ).fetchone()
+            if scope:
+                upstream = messages
+                messages = live_timeline(connection, path, upstream, scope)
+                if messages != upstream and not embedded:
+                    alias = archived_live_id(connection, upstream, scope, parent_id)
+                    if alias:
+                        message_id = parent_id = alias
             row = connection.execute(
                 _ROW_SELECT.replace("main.messages", messages).replace("main.conversations", conversations)
                 + "WHERE m.id=? AND c.id=?",
@@ -3921,7 +3935,19 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
             row = dict(preferred)
             parent_id = preferred_id
             anchor_id = "wechat_message_" + preferred_id
-        table = canonical_message_table(connection, table, events)
+        archived_table = canonical_message_table(connection, table, events)
+        table = live_timeline(connection, path, archived_table, current, verified_events=events)
+        table, recall_pairs = recalled_message_timeline(connection, archived_table, table, dict(current), events)
+        if not embedded and parent_id in recall_pairs:
+            original = connection.execute(
+                f"SELECT id,time_sort,ordinal FROM {table} WHERE id=? AND conversation_id=?",
+                (recall_pairs[parent_id], row["conversation_id"]),
+            ).fetchone()
+            if original is None:
+                return None
+            row.update(dict(original))
+            parent_id = row["id"]
+            anchor_id = "wechat_message_" + parent_id
         before = "(m.time_sort!=0 OR (m.time_sort=0 AND m.ordinal<?))"
         values = [row["ordinal"]]
         if row["time_sort"] != 0:

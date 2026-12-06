@@ -1,6 +1,6 @@
 """Service orchestration and Flask contract tests.
 
-Code version: v1.8.22-codex.0
+Code version: v1.8.23-codex.0
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ NEW_BLUEPRINT_ENDPOINTS = frozenset(
         "local_resources.reveal_wechat_resource",
         "local_resources.browser_wechat_session_csv",
         "local_resources.browser_wechat_account_refresh",
+        "local_resources.browser_wechat_live_status",
         "local_resources.browser_wechat_exchange_cancel",
         "local_resources.browser_wechat_exchange_download",
         "local_resources.browser_wechat_exchange_export_start",

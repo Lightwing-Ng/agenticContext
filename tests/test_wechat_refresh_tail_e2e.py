@@ -1,6 +1,6 @@
 """A completed refresh follows new messages after the verified conversation reloads.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -83,6 +83,10 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
             scope["page"] = requested_page
         url = f"http://127.0.0.1:{server.server_port}/browser?" + urlencode(scope)
         page.goto(f"{url}#{fragment}" if fragment else url)
+        key_guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if key_guide.is_visible():
+            key_guide.get_by_role("button", name="Close key setup", exact=True).click()
+            expect(key_guide).to_be_hidden()
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
@@ -102,6 +106,7 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
             import_wechat_archive(updated, store)
             route.fulfill(json={
                 "state": "succeeded", "added": added, "total": updated_count, "partial": True,
+                "conflicts": 7, "known_conflicts": 7,
                 "skipped_parts": 1, "unavailable_parts": 2, "excluded": 3,
                 **({"excluded_reasons": {"row_missing_zstd_dictionary": 2, "row_missing_authenticated_sender": 1}}
                    if follows_latest else {}),
@@ -112,6 +117,7 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
         expect(page.locator("[data-wechat-read-pending]")).to_be_visible()
         assert phase.entered.wait(timeout=5)
         assert page.evaluate("history.state.agenticContextWechatRefreshV1.added") == added
+        assert page.evaluate("history.state.agenticContextWechatRefreshV1.known_conflicts") == 7
         expected_scope = dict(scope)
         if follows_latest:
             expected_scope["page"] = str(initial_count // 100 + 1)
@@ -129,13 +135,15 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
         assert (previous_last_message in message_ids) != follows_latest
         banner = page.locator("[data-wechat-refresh-banner]")
         expect(banner.locator("[data-wechat-refresh-title]")).to_have_text(
-            "Chat history refresh finished with exceptions"
+            "Chat history refresh completed with gaps"
         )
-        expected_metrics = [
-            "Added 19 messages." if added else "No new messages were added.",
+        expected_metrics = (["Added 19 messages."] if added else []) + [
+            "7 source records conflicted with saved messages. Saved messages were kept.",
+            "7 conflicts were already recorded; 0 were newly recorded.",
+        ] + ([] if added else ["No new messages were added."]) + [
             f"The conversation {'now contains' if added else 'contains'} {updated_count} messages.",
             "1 source could not be verified.",
-            "2 additional sources need verified keys.",
+            "2 additional account sources need verified keys.",
             "3 records could not be processed.",
         ]
         if follows_latest:

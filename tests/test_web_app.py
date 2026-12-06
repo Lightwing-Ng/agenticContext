@@ -1,6 +1,6 @@
 """Focused regression tests for the local web console."""
 
-# Code version: v1.156.15-codex.0
+# Code version: v1.156.16-codex.0
 
 from __future__ import annotations
 
@@ -7436,6 +7436,42 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('data-deleted="true"', deleted_browser.get_data(as_text=True))
         self.assertEqual(restore_response.status_code, 200)
         self.assertEqual(restored_media.status_code, 200)
+
+    def test_browser_remote_deletion_tag_is_independent_of_local_restore(self) -> None:
+        with TemporaryDirectory() as raw_root:
+            root = Path(raw_root) / "local_store"
+            for name in ("reported", "other"):
+                path = root / "x" / "demo" / "123" / f"{name}.jpg"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+                path.with_suffix(".info.json").write_text(
+                    json.dumps({"webpage_url": "https://x.com/demo/status/123"}),
+                    encoding="utf-8",
+                )
+            stable_id = stable_media_id("x/demo/123/reported.jpg")
+            catalog = LocalMediaCatalog(root)
+            catalog.delete(stable_id)
+            annotated = catalog.record_source_deletion(stable_id)
+            self.assertTrue(annotated.is_deleted)
+            self.assertTrue(annotated.source_deletion_reported_at)
+            self.assertEqual(catalog.record_source_deletion(stable_id), annotated)
+
+            with create_app(root).test_client() as client:
+                for deleted in (True, False):
+                    response = client.get("/browser?view=media&source=x")
+                    self.assertEqual(response.status_code, 200)
+                    page = BeautifulSoup(response.get_data(as_text=True), "html.parser")
+                    card = page.select_one(f'article[data-media-id="{stable_id}"]')
+                    self.assertIsNotNone(card)
+                    self.assertEqual(card["data-deleted"], str(deleted).lower())
+                    self.assertEqual(
+                        card.select_one(".browser-prompt-tag-label").get_text(strip=True),
+                        "Deleted remotely",
+                    )
+                    self.assertEqual(len(page.select(".browser-media-card .browser-prompt-tag")), 1)
+                    if deleted:
+                        restored = client.post(f"/api/browser/media/{stable_id}/restore")
+                        self.assertEqual(restored.status_code, 200)
 
     def test_cache_reconciliation_skips_failed_snapshots(self) -> None:
         snapshot = {

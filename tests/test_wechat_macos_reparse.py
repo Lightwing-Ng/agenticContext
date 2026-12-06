@@ -1,6 +1,6 @@
 """Same native bytes may gain bounded semantics without rewriting prior observations.
 
-Code version: v1.3.3-codex.0
+Code version: v1.3.4-codex.0
 """
 
 from contextlib import closing
@@ -200,6 +200,7 @@ def test_same_source_projection_conflict_preserves_incumbent_and_accepts_other_r
         result = fixtures._publish(fixture, packets=[update], name=f"isolated-conflict-{attempt}")
         assert result["added"] == result["occurrences_added"] == int(attempt == 0)
         assert result["conflicts"] == 1 and result["reparsed"] == 0
+        assert result["known_conflicts"] == attempt
     assert set(prior_messages) < set(_rows(fixture.bank_path, "messages"))
     assert set(prior_occurrences) < set(_rows(fixture.bank_path, "occurrences"))
     assert set(prior_events) < set(_rows(fixture.bank_path, "event_keys"))

@@ -1,4 +1,4 @@
-{# Code version: v1.45.0-codex.0 #}
+{# Code version: v1.45.2-codex.0 #}
 {% set show_youtube_cache = youtube_cache_loopback and 'media' in cache_source.content_modes and not cache_source.is_local %}
 <!doctype html>
 <html lang="en-US">
@@ -20,7 +20,7 @@
     <script defer src="{{ url_for('static', filename='browser-session-status.js', v='browser-session-status-v1.14.1-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-session-picker.js', v='browser-session-picker-v1.10.1-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='numeric-input-format.js', v='numeric-input-format-v1.1.0-codex.1') }}"></script>
-    <script defer src="{{ url_for('static', filename='cache-page.js', v='cache-page-v1.27.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='cache-page.js', v='cache-page-v1.28.1-codex.0') }}"></script>
     {% block head %}{% endblock %}
 </head>
 <body>

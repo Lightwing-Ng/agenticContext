@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.6.1-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from datetime import datetime
@@ -342,6 +342,43 @@ def test_projection_contains_only_new_target_events_and_replays_without_new_cand
         assert history.read_bytes() == original
     finally:
         native.close()
+
+
+def test_repeated_refresh_reports_known_conflicts_without_changing_saved_messages(
+    refresh_archive, monkeypatch,
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh.WechatMacRefreshService(root, key_registry=Registry(), platform="darwin")
+    original_history = history.read_bytes()
+    changed_source = False
+
+    def native_source(*_args, **_kwargs):
+        database = _database(scope, records)
+        if changed_source:
+            database.source.update(snapshot_id="synthetic-conflicting-snapshot", main_sha256="c" * 64)
+        return database
+
+    monkeypatch.setattr(refresh, "read_database", native_source)
+    try:
+        first = _wait(service, service.start(session)["task_id"])
+        assert first["state"] == "succeeded" and first["added"] == 2
+        assert first["conflicts"] == first["known_conflicts"] == 0
+        records[2]["message_content"] = "A different body for the same server ID"
+        changed_source = True
+        for attempt in range(2):
+            result = _wait(service, service.start(session)["task_id"])
+            assert result["state"] == "succeeded" and result["partial"] is True
+            assert result["added"] == 0 and result["total"] == 4
+            assert result["conflicts"] == 1 and result["known_conflicts"] == attempt
+            with sqlite3.connect(bank.mac_recovery_bank_path(root)) as connection:
+                assert connection.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] == 1
+                assert connection.execute("SELECT text FROM messages ORDER BY ordinal").fetchall() == [
+                    ("New literal message",), (records[3]["message_content"],),
+                ]
+        assert history.read_bytes() == original_history
+    finally:
+        service.shutdown()
 
 
 def test_group_refresh_retains_member_identity_and_literal_body(group_refresh_archive):
@@ -878,6 +915,136 @@ def test_duplicate_start_reuses_task_and_shutdown_cancels_before_publication(
     assert state["state"] == "failed"
     assert not bank.mac_recovery_bank_path(root).exists()
     assert not list(history.parent.glob(".mac-refresh-*"))
+
+
+def test_account_then_group_refresh_uses_fresh_baseline_and_own_result(group_refresh_archive, monkeypatch):
+    root, history, session, records = group_refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh.WechatMacRefreshService(root, key_registry=Registry(), platform="darwin", durable_status=True)
+    observer = refresh.WechatMacRefreshService(root, platform="darwin", durable_status=True)
+    started, release = Event(), Event()
+    phases, captured_history = [], []
+    monkeypatch.setattr(service, "account_available", lambda _owner: True)
+    monkeypatch.setattr(refresh, "MAX_TASKS", 3)
+
+    def account(token, owner):
+        phases.append(owner)
+        if owner == OWNER:
+            started.set()
+            assert release.wait(5)
+            history.touch()
+        service._update(token, state="succeeded", phase="complete", added=17)
+
+    init = bank.FrozenMacBankInputs.__init__
+
+    def capture(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        captured_history.append(self.inputs["history.sqlite3"])
+
+    def members(owner, peer, **_options):
+        phases.append(peer)
+        return snapshot((MEMBER, "Current member"), account=owner, peer=peer, observed_at=LATE)
+
+    monkeypatch.setattr(service, "_run_account", account)
+    monkeypatch.setattr(bank.FrozenMacBankInputs, "__init__", capture)
+    monkeypatch.setattr(roster_source, "roster_source_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(roster_source, "capture_group_roster", members)
+    monkeypatch.setattr(refresh, "read_database", lambda *_a, **_kw: _database(scope, records[:2]))
+    try:
+        first = service.start_account(OWNER)["task_id"]
+        assert started.wait(5)
+        group = service.start(session)
+        third = service.start_account("second-owner")["task_id"]
+        assert group["phase"] == "queued" and len({first, group["task_id"], third}) == 3
+        assert service.start(session)["task_id"] == group["task_id"]
+        assert service.start_account("second-owner")["task_id"] == third
+        with pytest.raises(RefreshNotice) as error:
+            service.start_account("over-limit")
+        assert error.value.issue == RefreshIssue.BUSY
+        assert observer.status(first)["state"] == "running"
+        assert observer.status(third)["phase"] == observer.status(group["task_id"])["phase"] == "queued"
+        assert not captured_history and phases == [OWNER]
+        release.set()
+        result = _wait(service, group["task_id"])
+        assert _wait(service, third)["state"] == "succeeded"
+        assert phases == [OWNER, ROOM, "second-owner"]
+        assert captured_history == [bank._identity(history)]
+        assert (result["state"], result["added"], result["total"], result["member_snapshot"]) == (
+            "succeeded", 0, 2, "saved",
+        )
+        assert observer.status(first)["added"] == 17
+        assert observer.status(group["task_id"])["member_snapshot"] == "saved"
+    finally:
+        release.set()
+        service.shutdown()
+
+
+def test_shutdown_marks_waiting_jobs_interrupted_without_starting_them(tmp_path, monkeypatch):
+    service = refresh.WechatMacRefreshService(tmp_path, platform="darwin", durable_status=True)
+    observer = refresh.WechatMacRefreshService(tmp_path, platform="darwin", durable_status=True)
+    entered, release = Event(), Event()
+    dispatched = []
+    monkeypatch.setattr(service, "account_available", lambda _owner: True)
+
+    def account(token, owner):
+        dispatched.append(owner)
+        entered.set()
+        assert release.wait(5)
+        service._check_running()
+
+    monkeypatch.setattr(service, "_run_account", account)
+    try:
+        first = service.start_account("first")["task_id"]
+        assert entered.wait(5)
+        waiting = service.start_account("next")["task_id"]
+        service.shutdown(wait=False)
+        assert observer.status(waiting)["state"] == "interrupted"
+        assert observer.status(waiting)["publication_unknown"] is False
+        release.set()
+        assert _wait(service, first)["state"] == "interrupted"
+        assert dispatched == ["first"]
+    finally:
+        release.set()
+        service.shutdown()
+
+
+def test_queue_admission_and_worker_failures_do_not_strand_the_next_scope(tmp_path, monkeypatch):
+    service = refresh.WechatMacRefreshService(tmp_path, platform="darwin", durable_status=True)
+    observer = refresh.WechatMacRefreshService(tmp_path, platform="darwin", durable_status=True)
+    entered, release = Event(), Event()
+    dispatched = []
+    monkeypatch.setattr(service, "account_available", lambda _owner: True)
+
+    def account(token, owner):
+        dispatched.append(owner)
+        if owner == "first":
+            entered.set()
+            assert release.wait(5)
+        service._update(token, state="succeeded", phase="complete")
+
+    def failure(*_args, **_kwargs):
+        raise OSError("Synthetic allocation failure")
+
+    monkeypatch.setattr(service, "_run_account", account)
+    try:
+        first = service.start_account("first")["task_id"]
+        assert entered.wait(5)
+        with monkeypatch.context() as patch:
+            patch.setattr(service._receipts, "write", failure)
+            with pytest.raises(OSError):
+                service.start_account("rejected")
+        broken = service.start_account("broken")["task_id"]
+        monkeypatch.setattr(service._tasks[broken]["thread"], "start", failure)
+        last = service.start_account("last")["task_id"]
+        assert observer.status(first)["state"] == "running"
+        release.set()
+        assert _wait(service, last)["state"] == "succeeded"
+        assert observer.status(broken)["message"] == RefreshIssue.WORKER_START_FAILED.value
+        assert observer.status(broken)["state"] == "failed"
+        assert dispatched == ["first", "last"]
+    finally:
+        release.set()
+        service.shutdown()
 
 
 def test_source_errors_do_not_expose_keys_paths_or_messages(

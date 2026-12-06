@@ -1,6 +1,6 @@
 """Unit tests for the Safari-backed browser automation surface."""
 
-# Code version: v2.17.2-codex.0
+# Code version: v2.18.0-codex.0
 
 from __future__ import annotations
 
@@ -1782,6 +1782,7 @@ def test_safari_idle_transition_can_finish_page_bookkeeping_on_retry(
 
 def test_safari_context_creates_a_standard_visible_background_window() -> None:
     context = SafariContext("https://grok.com/files")
+    context._creation_baseline_inventory = {10: 1, 11: 0}
 
     with patch("app.core.safari_automation.run_applescript", return_value="123") as run, patch.object(
         SafariPage,
@@ -1802,21 +1803,25 @@ def test_safari_context_creates_a_standard_visible_background_window() -> None:
     assert "previousFrontmostProcessName" in script
     assert "set previousWindowWasVisible to visible of front window" in script
     assert "set previousWindowWasMiniaturized to miniaturized of front window" in script
-    assert script.index("set previousFrontmostProcessName") < script.index("launch")
+    assert script.index("set previousFrontmostProcessName") < script.index("make new document")
     assert "set targetDocument to make new document" in script
     assert "(document of candidateWindow) is targetDocument" in script
+    assert "set baselineWindowIds to {10, 11}" in script
     lookup_loops = script.split("repeat with candidateWindow in every window")[1:]
     assert len(lookup_loops) == 2
     for lookup_loop in lookup_loops:
+        assert lookup_loop.index("if baselineWindowIds does not contain candidateWindowId then") < lookup_loop.index(
+            "if (document of candidateWindow) is targetDocument then"
+        )
         assert lookup_loop.index("if (count of tabs of candidateWindow) > 0 then") < lookup_loop.index(
             "if (document of candidateWindow) is targetDocument then"
         )
     # A loop item is positional ("item 1 of every window"). Restoring the user's front window
     # while Safari is frontmost would retarget it, so both lookups bind the window by its ID.
     assert "set targetWindow to candidateWindow" not in script
-    assert script.count("set targetWindowId to id of candidateWindow") == 2
-    assert script.count("set targetWindow to first window whose id is targetWindowId") == 2
-    assert script.index("set targetWindow to first window whose id is targetWindowId") < script.index(
+    assert script.count("set candidateWindowId to id of candidateWindow") == 2
+    assert script.count("set targetWindow to first window whose id is candidateWindowId") == 2
+    assert script.index("set targetWindow to first window whose id is candidateWindowId") < script.index(
         "set index of (first window whose id is previousWindowId) to 1"
     )
     assert "existingWindowIds" not in script
@@ -1831,6 +1836,26 @@ def test_safari_context_creates_a_standard_visible_background_window() -> None:
     assert script.index("set URL of current tab of targetWindow") < script.index(
         "set miniaturized of targetWindow to false"
     )
+
+
+@pytest.mark.parametrize(("window_error", "message"), (
+    (None, "pre-existing window"),
+    (RuntimeError("SAFARI_OWNED_WINDOW_REMAINS:10:simulated error"), "simulated error"),
+))
+def test_safari_context_does_not_track_a_pre_existing_window_returned_by_creation(
+    window_error, message: str,
+) -> None:
+    context = SafariContext("https://grok.com/files")
+    context._creation_baseline_inventory = {10: 1}
+    with patch(
+        "app.core.safari_automation.run_applescript", return_value="10", side_effect=window_error,
+    ), patch.object(SafariPage, "goto") as goto:
+        with pytest.raises(RuntimeError, match=message):
+            context._create_page(context.initial_url)
+
+        goto.assert_not_called()
+        assert context.pages == []
+        assert retry_pending_safari_context_cleanup() == (0, 0)
 
 
 def test_safari_page_content_clips_source_after_reading_the_owned_tab() -> None:
@@ -2555,27 +2580,62 @@ def test_safari_context_requires_two_safe_inventories_after_creation_settles(
     assert json.loads(state_path.read_text(encoding="utf-8"))["state"] == "creating"
 
 
-@pytest.mark.parametrize("identity", ("123:old-session", None, RuntimeError("identity unavailable")))
-def test_safari_creation_records_only_a_verified_running_process(identity) -> None:
+def test_safari_creation_protects_windows_opened_during_cold_start() -> None:
     context = SafariContext("https://chatgpt.com/")
     context._context_lock_handle = object()
-    options = {"side_effect": identity} if isinstance(identity, Exception) else {"return_value": identity}
+    startup_windows = {}
+
+    def launch_safari(source: str, *, retry_transient: bool) -> str:
+        assert source == 'launch application "Safari"'
+        assert retry_transient is False
+        startup_windows[456] = 1
+        return ""
+
     with patch(
+        "app.core.safari_automation._safari_window_inventory", return_value=startup_windows,
+    ), patch(
+        "app.core.safari_automation._safari_process_identity",
+        side_effect=(None, "123:started", "123:started"),
+    ), patch(
+        "app.core.safari_automation.run_applescript", side_effect=launch_safari,
+    ), patch.object(context, "_write_context_lease_state") as write:
+        context._begin_context_window_creation()
+
+    payload = write.call_args.args[0]
+    assert payload["state"] == "creating"
+    assert payload["safari_process_identity"] == "123:started"
+    assert payload["baseline_windows"] == [{"window_id": 456, "tab_count": 1}]
+
+
+@pytest.mark.parametrize(
+    ("identities", "launch_error", "message"),
+    (
+        ((None,), RuntimeError("launch failed"), "launch failed"),
+        ((None, RuntimeError("identity unavailable")), None, "identity unavailable"),
+        (("123:old", "456:new"), None, "Safari restarted"),
+    ),
+)
+def test_safari_creation_writes_no_lease_when_startup_cannot_be_verified(
+    tmp_path: Path, identities, launch_error, message: str,
+) -> None:
+    lock_path = tmp_path / "safari-context.lock"
+    context = SafariContext("https://chatgpt.com/")
+    with patch(
+        "app.core.safari_automation.SAFARI_CONTEXT_LOCK_PATH", lock_path,
+    ), patch(
+        "app.core.safari_automation._safari_process_identity", side_effect=identities,
+    ), patch(
         "app.core.safari_automation._safari_window_inventory", return_value={},
     ), patch(
-        "app.core.safari_automation._safari_process_identity", **options,
-    ) as identify, patch.object(context, "_write_context_lease_state") as write:
-        if isinstance(identity, Exception):
-            with pytest.raises(RuntimeError, match="identity unavailable"):
-                context._begin_context_window_creation()
-            write.assert_not_called()
-        else:
-            context._begin_context_window_creation()
-            payload = write.call_args.args[0]
-            assert payload["state"] == "creating"
-            assert payload.get("safari_process_identity") == identity
-            assert ("safari_process_identity" in payload) is (identity is not None)
-    identify.assert_called_once_with(allow_not_running=True)
+        "app.core.safari_automation.run_applescript", side_effect=launch_error,
+    ), patch.object(context, "_create_window") as create:
+        with pytest.raises(RuntimeError, match=message):
+            context.__enter__()
+
+        create.assert_not_called()
+        assert context._context_lock_handle is None
+        assert not lock_path.with_name(f"{lock_path.name}.state").exists()
+        assert retry_pending_safari_context_cleanup() == (0, 0)
 
 
 @pytest.mark.parametrize("allow_not_running", (False, True))
@@ -2816,7 +2876,7 @@ def test_safari_context_non_numeric_window_result_remains_fail_closed(
             "windows:10:0",
         ),
     ), patch(
-        "app.core.safari_automation._safari_process_identity", return_value=None,
+        "app.core.safari_automation._safari_process_identity", return_value="test-safari-session",
     ), patch(
         "app.core.safari_automation.time.time_ns",
         side_effect=lambda: clock_ns[0],
@@ -2859,7 +2919,7 @@ def test_safari_context_unknown_creation_timeout_remains_fail_closed(
             "windows:10:0",
         ),
     ), patch(
-        "app.core.safari_automation._safari_process_identity", return_value=None,
+        "app.core.safari_automation._safari_process_identity", return_value="test-safari-session",
     ), patch(
         "app.core.safari_automation.time.time_ns",
         side_effect=lambda: clock_ns[0],

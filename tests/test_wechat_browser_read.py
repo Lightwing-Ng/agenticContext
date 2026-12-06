@@ -1,6 +1,6 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.4.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from dataclasses import replace
@@ -36,6 +36,27 @@ def _done(service, token):
         assert time.monotonic() < deadline
         time.sleep(0.002)
     return service.status(token)
+
+
+def test_account_keyword_search_uses_one_strict_load_without_global_preflight(tmp_path, monkeypatch):
+    calls = []
+
+    def load(_root, **kwargs):
+        calls.append(kwargs)
+        return _page()
+
+    service = WechatBrowserReadService(tmp_path, query_history=load, pin=lambda: "fixed")
+    monkeypatch.setattr(
+        service, "_validate_list",
+        lambda *_: pytest.fail("The archive search already validates its own timeline."),
+    )
+    try:
+        params = {"account": "account:wxid_fixture", "chat_kind": "group", "query": "fixture"}
+        _, job = service.acquire(params, wait=False)
+        assert _done(service, job["task_id"])["state"] == "succeeded"
+        assert calls == [{**params, "source": "wechat", "strict_wechat_timeline": True}]
+    finally:
+        service.shutdown()
 
 
 def test_blocked_singleflight_and_status_never_reenter_loader_or_pin(tmp_path):
@@ -736,21 +757,62 @@ def test_memory_eviction_never_advertises_an_undeliverable_ready_result(tmp_path
         service.shutdown()
 
 
-def test_list_result_is_still_consumed_by_the_first_open(tmp_path):
+@pytest.mark.parametrize("parameters", ({}, {"query": "keyword"}, {"account": "account:one", "query": " "}))
+def test_list_result_is_still_consumed_by_the_first_open(tmp_path, parameters):
     page = _page()
     service = WechatBrowserReadService(tmp_path, loader=lambda _: page, pin=lambda: "fixed", validator=lambda _: None)
     try:
-        _, first = service.acquire({}, wait=False)
+        _, first = service.acquire(parameters, wait=False)
         assert _done(service, first["task_id"])["state"] == "succeeded"
-        assert service.acquire({}, wait=False)[0] is page
+        assert service.acquire(parameters, wait=False)[0] is page
         assert service.status(first["task_id"])["state"] == "failed"
-        _, second = service.acquire({}, wait=False)
+        _, second = service.acquire(parameters, wait=False)
         assert second["task_id"] != first["task_id"]
     finally:
         service.shutdown()
 
 
-@pytest.mark.parametrize("parameters", ({}, {"session": "selected"}))
+@pytest.mark.parametrize("change", ["proof", "pin", "capacity"])
+def test_two_tabs_can_read_the_same_account_search_until_invalidated(tmp_path, monkeypatch, change):
+    from app.core import wechat_browser_read as reads
+
+    loads = []
+    pin = ["initial"]
+    search = {"account": "account:one", "chat_kind": "group", "query": "keyword"}
+
+    def load(parameters):
+        loads.append(parameters)
+        return _page()
+
+    service = WechatBrowserReadService(tmp_path, loader=load, pin=lambda: pin[0], validator=lambda _: None)
+    try:
+        _, job = service.acquire(search, wait=False)
+        assert _done(service, job["task_id"])["state"] == "succeeded"
+        for _ in range(2):
+            result, status = service.acquire(search, wait=False)
+            assert result == _page()
+            assert status["task_id"] == job["task_id"] and status["state"] == "succeeded"
+        assert loads == [search]
+        with monkeypatch.context() as expired:
+            expired.setattr(reads, "RESULT_SECONDS", 0)
+            result, status = service.acquire(search, wait=False)
+            assert result == _page() and status["task_id"] == job["task_id"]
+            assert loads == [search]
+        if change == "proof":
+            monkeypatch.setattr(service, "_proofs", lambda: ("republished",))
+        elif change == "pin":
+            pin[0] = "another source"
+        else:
+            monkeypatch.setattr(reads, "MAX_RESULT_BYTES", reads._result_size(_page()) + 16)
+            _, other = service.acquire({**search, "account": "account:two"}, wait=False)
+            assert _done(service, other["task_id"])["state"] == "succeeded"
+        result, next_job = service.acquire(search, wait=False)
+        assert result is None and next_job["task_id"] != job["task_id"]
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("parameters", ({}, {"session": "selected"}, {"account": "account:one", "query": "term"}))
 def test_status_expires_a_ready_result_without_filesystem_or_database_access(tmp_path, monkeypatch, parameters):
     from app.core import wechat_browser_read as reads
 

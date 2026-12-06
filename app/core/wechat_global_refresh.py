@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.9.0-codex.0
+Code version: v1.10.1-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -19,7 +19,7 @@ import sqlite3
 from time import sleep
 
 from . import wechat_macos_recovery_bank as bank
-from .wechat_archive import WechatTimelineProjectionError, wechat_archive_path
+from .wechat_archive import WechatTimelineProjectionError, _identifier, wechat_archive_path
 from .wechat_mac_refresh_projection import (
     ConversationScope,
     MAX_ARCHIVE_ANCHOR_ROWS,
@@ -39,11 +39,11 @@ from .wechat_mac_refresh_source import (
     SourceSnapshotChanged,
     _DIRECTORY,
     read_database,
+    read_database_with_retry,
 )
 
 
 MAX_GLOBAL_SCOPES = 100_000
-_SNAPSHOT_RETRY_DELAYS = (0.2, 0.4)
 
 
 class GlobalRefreshCancelled(RefreshError):
@@ -78,13 +78,7 @@ class GlobalRefreshInventory:
 
 def _read_source_snapshot(reference, check_cancel):
     """Retry only live identity changes before using any authenticated rows."""
-    for delay in _SNAPSHOT_RETRY_DELAYS:
-        try:
-            return read_database(reference, check_cancel=check_cancel)
-        except SourceSnapshotChanged:
-            check_cancel()
-            sleep(delay)
-    return read_database(reference, check_cancel=check_cancel)
+    return read_database_with_retry(reference, check_cancel=check_cancel, reader=read_database, wait=sleep)
 
 
 def _reference_identity(reference):
@@ -133,7 +127,9 @@ def _archived_scopes(local_store_root, account_id=None):
             "SELECT c.id,c.account_key,c.peer_id,c.kind,p.account_id,p.account_key "
             "FROM conversations c JOIN partitions p ON p.id=c.partition_id "
             + clause +
-            "ORDER BY p.account_id,c.id LIMIT ?",
+            # The bank keeps one owner/peer/server event across source copies.
+            # Offer the native archive first when both copies can prove the event.
+            "ORDER BY p.account_id,(p.identity_status='Verified archive ID') DESC,c.id LIMIT ?",
             (*args, MAX_GLOBAL_SCOPES + 1),
         ).fetchall()
         if len(rows) > MAX_GLOBAL_SCOPES:
@@ -236,6 +232,7 @@ def iter_global_refresh_packets(
     on_compared_group=None,
     scope_sources=None,
     checkpoints=None,
+    discover_groups=False,
 ):
     """Yield validated candidate packets while keeping one decrypted shard resident.
 
@@ -263,9 +260,14 @@ def iter_global_refresh_packets(
     (account_id, database_relative_path, session_id) tuples validated against the
     full inventory. Unselected sources are never decrypted. The consumer must
     close this generator if staging stops early so its memory snapshot is closed.
+    A live single-account refresh can also discover current groups using verified
+    session, contact and numbered message sources. Discovery keeps restricted
+    retry inventories and ordinary offline preparation unchanged.
     """
     registry = registry if registry is not None else KeyRegistry()
     inventory = inventory or inventory_global_refresh(local_store_root, registry)
+    if discover_groups and (scope_sources is not None or len(inventory.account_ids) != 1):
+        raise RefreshError("Group discovery requires one unrestricted account refresh.")
     history = wechat_archive_path(local_store_root).resolve()
     if history != inventory.history_path:
         raise GlobalRefreshInputChanged("The inventory belongs to another archive.")
@@ -368,6 +370,22 @@ def iter_global_refresh_packets(
             status["skipped_sources"] += len(selected)
             progress("comparing")
             continue
+        archived_for_owner = [scope for scope in inventory.scopes if scope.account_id == owner]
+        partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+        new_groups = {}
+        if discover_groups:
+            from .wechat_mac_group_discovery import authenticate_group, discover_mac_groups
+
+            try:
+                new_groups = discover_mac_groups(
+                    owner, registry, known_peers={scope.peer_id for scope in archived_for_owner},
+                    check_cancel=running,
+                )
+            except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
+                raise
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                reasons["account_group_directory_unavailable"] += 1
+        discovered_peers = set()
         for reference in selected:
             running(check_inputs=True)
             database = None
@@ -403,9 +421,30 @@ def iter_global_refresh_packets(
                     # The source's missing coverage remains reported on every run.
                     source_key = checkpoints.observed_source_key(reference, database)
                 scope_plan = []
-                for scope in inventory.scopes:
-                    if scope.account_id != owner:
+                new_proofs = {}
+                shard_scopes = list(archived_for_owner)
+                for peer, candidate in new_groups.items():
+                    table = _table(peer)
+                    if table not in context.tables:
                         continue
+                    running()
+                    try:
+                        proof = authenticate_group(candidate, database, context=context)
+                        if proof is None:
+                            continue
+                    except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
+                        raise
+                    except (OSError, ValueError, TypeError, sqlite3.Error):
+                        reasons["scope_projection_failed"] += 1
+                        status["skipped_scopes"] += 1
+                        continue
+                    session = "wechat:" + _identifier(partition, peer)
+                    scope = ConversationScope(session, owner, peer, "group", recovery_group=True)
+                    discovered_peers.add(peer)
+                    new_proofs[session] = proof
+                    shard_scopes.append(scope)
+                    status["selected_scope_sources"] += 1
+                for scope in shard_scopes:
                     table = _table(scope.peer_id)
                     if table not in context.tables or (
                         scope_sources is not None
@@ -546,6 +585,8 @@ def iter_global_refresh_packets(
                             projection_executor=projection_executor,
                             projection_in_flight=projection_in_flight,
                             _native_count=native_count,
+                            **({"new_group_proof": new_proofs[scope.session_id]}
+                               if scope.session_id in new_proofs else {}),
                             **({"on_scope_anchors": anchors.extend} if source_key else {}),
                             **({"_selected_local_ids": prior.retry_ids, "_anchor_local_ids": prior.anchor_ids}
                                if prior is not None else {}),
@@ -667,5 +708,9 @@ def iter_global_refresh_packets(
                 database.close()
             status["part_rows_total"] = status["part_rows_processed"] = 0
             progress("comparing")
+        if discover_groups:
+            status["discovered_scopes"] = len(discovered_peers)
+        if new_groups.keys() - discovered_peers:
+            reasons["account_group_messages_unavailable"] += len(new_groups.keys() - discovered_peers)
     running(check_inputs=True)
     progress("complete")

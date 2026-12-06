@@ -130,6 +130,45 @@ def imported(tmp_path):
     return archive, store, report
 
 
+def test_bound_keyword_lookup_work_is_independent_of_unrelated_conversation_size():
+    from app.core.wechat_archive import _account_keyword_matches
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript("""
+            CREATE TABLE primary_messages(conversation_id TEXT, search_text TEXT);
+            CREATE INDEX primary_scope ON primary_messages(conversation_id);
+            CREATE TABLE supplements(conversation_id TEXT, search_text TEXT);
+            CREATE INDEX supplement_scope ON supplements(conversation_id);
+            CREATE VIEW timeline AS SELECT * FROM primary_messages UNION ALL SELECT * FROM supplements;
+            INSERT INTO primary_messages VALUES('selected', 'first'), ('another', 'second');
+            INSERT INTO supplements VALUES('selected', 'second');
+        """)
+
+        def instructions():
+            ticks = 0
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            connection.set_progress_handler(progress, 1)
+            try:
+                rows = list(_account_keyword_matches(
+                    connection, "timeline", [("selected", ""), ("missing", "")], ("second", "first")
+                ))
+                assert rows == [("selected",)]
+                return ticks
+            finally:
+                connection.set_progress_handler(None, 0)
+
+        baseline = instructions()
+        connection.executemany(
+            "INSERT INTO primary_messages VALUES('unrelated', ?)", (("first",) for _ in range(20_000))
+        )
+        assert instructions() <= baseline + 10
+
+
 def test_same_ids_and_names_never_merge_accounts_or_unknown_sources(imported):
     _, store, report = imported
     assert report["messages"] == 8

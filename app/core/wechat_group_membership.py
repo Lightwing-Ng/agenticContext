@@ -1,6 +1,6 @@
-"""Read group membership events from dated WeChat system notices.
+"""Read group membership events from system notices and departure reports.
 
-Code version: v1.3.0-codex.0
+Code version: v1.5.0-codex.0
 """
 
 from collections import defaultdict
@@ -21,11 +21,20 @@ _QUOTED = r'(?:"[^"]+"|“[^”]+”|「[^」]+」)'
 _NAMED = rf"(?:{_QUOTED}|[Yy]ou|你|您)"
 _TEMPLATE_NAME = r"\S(?:.*?\S)?"
 _GROUP = r"(?:the |this )?group(?: chat)?"
-_ROOM = r"(?:本)?(?:群聊|群组|群組|群)"
+_ROOM = r"(?:本|该|該|此)?(?:群聊|群组|群組|群)"
 _END = r"[.。]?"
 _VIEWER = frozenset({"You", "you", "你", "您"})
 _INVITATION_COMPLETION = "secondary_group_invitation_v1"
 _CONTENT_SHA256 = re.compile(r"[0-9a-f]{64}")
+_DEPARTURE_REPORT_HEADER = "[退群监测]"
+_DEPARTURE_REPORT = re.compile(
+    r"\[退群监测\]\n"
+    r"用户: (?P<user>[^\n]+)\n"
+    r"群备注:[ \t]*(?P<remark>[^\n]*)\n"
+    r"微信号: (?P<username>[^\s]+)\n"
+    r"退群时间: (?P<time>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\n\n[\s\S]*)?"
+)
 
 
 def _patterns(name, member_list, chinese_members):
@@ -50,16 +59,18 @@ def _patterns(name, member_list, chinese_members):
             ("unknown", rf"{subject}(?:加入|进入|進入)了?{_ROOM}{_END}"),
         ),
         "left": (
-            ("left", rf"(?P<viewer_subject>You)['’]ve left {_GROUP}{_END}"),
+            ("left", rf"(?P<viewer_subject>You)(?:['’]ve| have) left {_GROUP}{_END}"),
             ("left", rf"{subject} (?:has )?(?:voluntarily )?left {_GROUP}{_END}"),
             ("left", rf"{subject}(?:已)?(?:主动|主動)?(?:退出|离开|離開)了?{_ROOM}{_END}"),
         ),
         "removed": (
-            ("removed", rf"{actor} removed {recipients} from {_GROUP}{_END}"),
+            ("removed", rf"{actor} (?:has |have )?removed {recipients} from {_GROUP}{_END}"),
+            ("removed", rf"(?P<viewer_subject>You)['’]ve been removed from {_GROUP}"
+             rf"(?: by (?:the )?(?:group )?(?:admin |owner )?{actor})?{_END}"),
             ("removed", rf"{subject} (?:was |were |has been |have been )?"
              rf"removed from {_GROUP}"
              rf"(?: by (?:the )?(?:group )?(?:admin |owner )?{actor})?{_END}"),
-            ("removed", rf"{actor}[将將]{recipients_zh}(?:移出|踢出)了?{_ROOM}{_END}"),
+            ("removed", rf"{actor}(?:已)?[将將把]{recipients_zh}(?:移出|踢出)了?{_ROOM}{_END}"),
             ("removed", rf"{subject}(?:已)?(?:被{actor}?)?(?:移出|踢出)了?{_ROOM}{_END}"),
         ),
     }
@@ -223,6 +234,13 @@ def _project_native_evidence(payload, text, notice):
     root = _parse_xml(payload, _Budget())
     evidence = _template_evidence(root, text) if root is not None else None
     if evidence is None:
+        # Profile text can look exactly like a notice even when the template
+        # contains no membership action. Only a plain-only notice has no roles.
+        if root is not None and any(
+            root.find(f"sysmsgtemplate/content_template/{tag}") is not None
+            for tag in ("template", "link_list")
+        ):
+            return None
         return None, ()
     fields, subjects = evidence
     if _valid_fields(fields, notice):
@@ -235,7 +253,7 @@ def _project_native_evidence(payload, text, notice):
         and (fields["kind"], fields["method"], fields["actor_label"]) == (kind, method, actor)
     ):
         return None, subjects
-    return None, ()
+    return None
 
 
 def native_membership_fields(raw, peer_id, message_type):
@@ -253,11 +271,11 @@ def native_membership_fields(raw, peer_id, message_type):
         or (notice := _notice(text, "sysmsgtemplate")) is None
     ):
         return None
-    fields, _ = _project_native_evidence(payload, text, notice)
-    return fields
+    evidence = _project_native_evidence(payload, text, notice)
+    return evidence[0] if evidence else None
 
 
-def _event(text, conversation, proof):
+def _event(text, conversation, proof, *, require_template_action=False):
     """Keep source wording separate from any explicitly proven subject identities."""
     from .wechat_text import _system_xml_payload, extract_wechat_text
 
@@ -294,7 +312,14 @@ def _event(text, conversation, proof):
     if notice is None:
         return None
     if subtype == "sysmsgtemplate" and payload:
-        raw_fields, subjects = _project_native_evidence(payload, text, notice)
+        evidence = _project_native_evidence(payload, text, notice)
+        if evidence is None and notice[0] in {"left", "removed"}:
+            return None
+        raw_fields, subjects = evidence or (None, ())
+    elif subtype == "sysmsgtemplate" and require_template_action and not _valid_fields(raw_fields, notice):
+        # Flattening erased the distinction between a literal action and a
+        # substituted nickname. Only retained native roles establish it here.
+        return None
     kind, method, roles = notice
     actor = _unquote(roles.get("actor") or roles.get("viewer_actor"))
     subject = roles.get("subject") or roles.get("viewer_subject")
@@ -342,6 +367,63 @@ def _identity_fields(source, message_type):
     ):
         return message_type, created, content
     return None
+
+
+def group_departure_notice(text, conversation, proof):
+    """Classify one scoped archive system row without scanning or consulting rosters."""
+    if (
+        not isinstance(text, str) or not isinstance(proof, dict)
+        or proof.get("text_extraction_kind") != "system_text"
+        or conversation.get("kind") != "group"
+        or classify_wechat_identifier(conversation.get("peer_id"))["kind"] != "group"
+    ):
+        return None
+    if "macos_recovery" in proof:
+        native = proof["macos_recovery"]
+        account = _verified_account(conversation)
+        if (
+            not account or not isinstance(native, dict)
+            or native.get("account_id") != account
+            or native.get("peer_id") != conversation["peer_id"]
+            or native.get("session_id") != conversation.get("id")
+            or native.get("conversation_kind", "group") != "group"
+            or native.get("authenticated_pages") is not True
+            or native.get("integrity_check") != "ok"
+        ):
+            return None
+    event = _event(text, conversation, proof, require_template_action=True)
+    return event if event and event["kind"] in {"left", "removed"} else None
+
+
+def _departure_report(text, proof, stamp):
+    if (
+        proof.get("message_type") != 1 or proof.get("text_extraction_kind") != "plain_text"
+        or proof.get("text_components") or len(text) > _MAX_NOTICE
+    ):
+        return None
+    text = text.replace("\r\n", "\n").strip()
+    if any(character in text for character in "\0\r\u2028\u2029"):
+        return None
+    match = _DEPARTURE_REPORT.fullmatch(text)
+    if match is None or not _stable_username(username := match["username"]):
+        return None
+    label = match["remark"].strip() or match["user"].strip()
+    if not label or any(ord(character) < 32 for character in label):
+        return None
+    try:
+        reported = datetime.fromisoformat(match["time"]).replace(tzinfo=stamp.tzinfo)
+    except ValueError:
+        return None
+    if reported > stamp:
+        return None
+    # Text reports can name a member without establishing a native membership action.
+    return {
+        "kind": "reported_left", "method": "reported", "text": text.split("\n\n", 1)[0],
+        "actor_label": "",
+        "subject_ids": (), "subjects": ({"label": label, "username": username},),
+        "subject_label": label, "timestamp_value": reported.isoformat(),
+        "timestamp_label": match["time"],
+    }
 
 
 def _native_notice_identity(proof, conversation, account):
@@ -480,7 +562,7 @@ def _invitation_copies(connection, observations, conversation, account):
 
 
 def group_membership_history(connection, message_table, conversation):
-    """Count the selected room's retained notices and return its latest events."""
+    """Count membership evidence in the selected room and return its latest events."""
     conversation = dict(conversation)
     if (
         conversation["kind"] != "group"
@@ -491,12 +573,14 @@ def group_membership_history(connection, message_table, conversation):
         raise ValueError("Group membership history needs a validated timeline table.")
     events = []
     total = 0
+    reports = set()
     rows = connection.execute(
         "SELECT m.id,m.text,m.timestamp_value,m.timestamp_label,m.provenance,m.time_sort "
         f"FROM {message_table} m WHERE m.conversation_id=? AND m.time_sort>0 "
-        "AND instr(m.quality_flags,'\"system_notice\"')>0 "
-        f"AND ({_CANDIDATE_SQL}) ORDER BY m.time_sort DESC,m.ordinal DESC,m.id",
-        (conversation["id"], *_CANDIDATES),
+        "AND ((instr(m.quality_flags,'\"system_notice\"')>0 "
+        f"AND ({_CANDIDATE_SQL})) OR instr(m.text,?)=1) "
+        "ORDER BY m.time_sort DESC,m.ordinal DESC,m.id",
+        (conversation["id"], *_CANDIDATES, _DEPARTURE_REPORT_HEADER),
     )
     account = _verified_account(conversation)
     attachments = {row[1] for row in connection.execute("PRAGMA database_list")} if account else set()
@@ -508,10 +592,16 @@ def group_membership_history(connection, message_table, conversation):
                 proof = json.loads(row["provenance"])
             except (TypeError, ValueError):
                 continue
-            if stamp.utcoffset() is None:
+            if stamp.utcoffset() is None or not isinstance(proof, dict):
                 continue
             event = _event(row["text"], conversation, proof)
             if event is None:
+                report = _departure_report(row["text"], proof, stamp)
+                if report is not None:
+                    key = report["subjects"][0]["username"], report["timestamp_value"]
+                    if key not in reports:
+                        reports.add(key)
+                        observations.append(({**report, "message_id": row["id"]}, proof, stamp))
                 continue
             if "macos_recovery_bank" in attachments and not event["subject_ids"]:
                 fields = _retained_membership(connection, row, proof, conversation, account)

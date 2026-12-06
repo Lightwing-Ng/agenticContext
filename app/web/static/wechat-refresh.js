@@ -1,4 +1,4 @@
-/* Code version: v1.16.0-codex.0 */
+/* Code version: v1.19.0-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -11,7 +11,7 @@
     const resultKey = "agenticContextWechatRefreshV1";
     const pendingKey = "agenticContextWechatPendingRefreshV1";
     const contactReturnKey = "agenticContextWechatContactReturnV1";
-    // Keep this browser's status watch bounded independently of the worker.
+    // The active refresh gets its full status watch after leaving the queue.
     const statusLifetime = 2 * 60 * 60 * 1_000;
     const statusOutageLimit = 30_000;
     const refreshStatusPath = /^\/api\/browser\/wechat\/refresh\/[A-Za-z0-9_-]{24,128}$/;
@@ -22,8 +22,15 @@
     const wait = (milliseconds) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
     const memberSnapshotMessages = {
         saved: "Member snapshot saved.",
+        partial: "Some member snapshots were saved; others could not be saved.",
         unavailable: "Local member list unavailable.",
         failed: "Member snapshot could not be saved.",
+    };
+    const accountMemberSnapshotMessages = {
+        ...memberSnapshotMessages,
+        saved: "Member snapshots saved.",
+        unavailable: "Local member lists unavailable.",
+        failed: "Member snapshots could not be saved.",
     };
     const excludedReasonCopy = {
         row_missing_zstd_dictionary: "required an unavailable compression dictionary",
@@ -109,6 +116,12 @@
         return lines;
     }
 
+    function knownConflictCount(snapshot) {
+        const known = snapshot.known_conflicts;
+        return Number.isSafeInteger(known) && known >= 0 && known <= count(snapshot.conflicts)
+            ? known : null;
+    }
+
     function showResult(snapshot) {
         const added = count(snapshot.added);
         const upgraded = count(snapshot.upgraded);
@@ -123,7 +136,14 @@
             actions.push(`${formatCount(count(snapshot.checked))} source records checked in total.`);
         }
         const conflicts = count(snapshot.conflicts);
-        if (conflicts) actions.push(`${formatCount(conflicts)} conflict${conflicts === 1 ? "" : "s"} recorded during comparison.`);
+        if (conflicts) {
+            actions.push(`${formatCount(conflicts)} source record${conflicts === 1 ? "" : "s"} conflicted with saved messages. Saved messages were kept.`);
+            const known = knownConflictCount(snapshot);
+            if (known !== null) {
+                const newlyRecorded = conflicts - known;
+                actions.push(`${formatCount(known)} conflict${known === 1 ? " was" : "s were"} already recorded; ${formatCount(newlyRecorded)} ${newlyRecorded === 1 ? "was" : "were"} newly recorded.`);
+            }
+        }
         if (upgraded) actions.push(`Restored ${formatCount(upgraded)} message placeholder${upgraded === 1 ? "" : "s"}.`);
         if (reparsed) actions.push(`Repaired details for ${messageCount(reparsed)}.`);
         if (!added && !upgraded && !reparsed) {
@@ -135,7 +155,7 @@
         }
         if (snapshot.partial) {
             const coverage = coverageDetails(snapshot);
-            actions.push(...(coverage.length ? coverage : ["Some sources could not be refreshed."]));
+            actions.push(...(coverage.length || conflicts ? coverage : ["Some source records still need verification."]));
             for (const [reason, excluded] of Object.entries(safeExclusionReasons(snapshot))) {
                 actions.push(`${formatCount(excluded)} record${excluded === 1 ? "" : "s"} ${excludedReasonCopy[reason]}.`);
             }
@@ -143,7 +163,7 @@
         const memberSnapshot = memberSnapshotMessage(snapshot);
         if (memberSnapshot) actions.push(memberSnapshot);
         const subject = snapshot.account ? "WeChat account" : "Chat history";
-        showNotice(`${subject}${snapshot.partial ? " refresh finished with exceptions" : " refreshed"}`, actions);
+        showNotice(`${subject}${snapshot.partial ? " refresh completed with gaps" : " refreshed"}`, actions);
         if (!snapshot.account && !snapshot.followLatest && bannerCopy &&
             !new URL(window.location.href).searchParams.get("q")) {
             const pages = document.querySelector('nav[aria-label="Message pages"]:not([data-wechat-read-placeholder])');
@@ -323,6 +343,7 @@
             parts_total: count(snapshot.parts_total),
             checked: count(snapshot.checked),
             conflicts: count(snapshot.conflicts),
+            ...(knownConflictCount(snapshot) !== null ? { known_conflicts: knownConflictCount(snapshot) } : {}),
             reused_rows: count(snapshot.reused_rows),
             reused_scopes: count(snapshot.reused_scopes),
             repair_dependent_scopes: count(snapshot.repair_dependent_scopes),
@@ -349,6 +370,12 @@
     }
 
     function progressCopy(snapshot, account, { showSourceCounts = true, listSource = false } = {}) {
+        if (snapshot.phase === "queued") {
+            return {
+                copy: "This refresh is queued. It will start automatically after earlier refreshes finish saving.",
+                details: [],
+            };
+        }
         const total = count(snapshot.parts_total);
         const current = count(snapshot.part_current);
         const completed = count(snapshot.parts_completed);
@@ -356,7 +383,7 @@
         const source = position ? `source ${position}` : "available chat sources";
         const phases = {
             preparing: account ? "Preparing chat sources for this account." : "Preparing available chat sources.",
-            members: "Saving the local group member snapshot.",
+            members: account ? "Saving local group member snapshots." : "Saving the local group member snapshot.",
             reading: `Reading ${listSource ? "chat sources" : source}.`,
             archive: "Preparing the saved conversation for comparison.",
             comparing: listSource ? "Comparing stored records. New messages are counted after saving."
@@ -417,7 +444,7 @@
         const skipped = count(snapshot.skipped_parts);
         if (skipped) lines.push(`${formatCount(skipped)} source${skipped === 1 ? "" : "s"} could not be verified.`);
         const unavailable = count(snapshot.unavailable_parts);
-        if (unavailable) lines.push(`${formatCount(unavailable)} additional source${unavailable === 1 ? " needs" : "s need"} verified keys.`);
+        if (unavailable) lines.push(`${formatCount(unavailable)} additional account source${unavailable === 1 ? " needs" : "s need"} verified keys.`);
         const excluded = count(snapshot.excluded);
         if (excluded) lines.push(`${formatCount(excluded)} record${excluded === 1 ? "" : "s"} could not be processed.`);
         return lines;
@@ -438,8 +465,9 @@
 
     function memberSnapshotMessage(snapshot) {
         const status = snapshot.member_snapshot;
-        return typeof status === "string" && Object.hasOwn(memberSnapshotMessages, status)
-            ? memberSnapshotMessages[status]
+        const messages = snapshot.account ? accountMemberSnapshotMessages : memberSnapshotMessages;
+        return typeof status === "string" && Object.hasOwn(messages, status)
+            ? messages[status]
             : "";
     }
 
@@ -451,7 +479,7 @@
 
     async function waitForRefresh(statusUrl, expiresAt, onProgress) {
         let outageStart;
-        while (statusUrl && Date.now() < expiresAt) {
+        while (statusUrl && (expiresAt === null || Date.now() < expiresAt)) {
             await wait(1_000);
             const controller = new AbortController();
             const timeout = window.setTimeout(() => controller.abort(), 10_000);
@@ -472,6 +500,10 @@
                     }
                     if (snapshot.state === "running") {
                         outageStart = undefined;
+                        if ((snapshot.phase === "queued") !== (expiresAt === null)) {
+                            expiresAt = snapshot.phase === "queued" ? null : Date.now() + statusLifetime;
+                            savePendingRefresh(statusUrl, expiresAt);
+                        }
                         onProgress(snapshot);
                         continue;
                     }
@@ -563,7 +595,7 @@
                 if (result.state === "running") {
                     showProgress(result);
                     const statusUrl = refreshStatusUrl(result.status_url);
-                    const expiresAt = Date.now() + statusLifetime;
+                    const expiresAt = result.phase === "queued" ? null : Date.now() + statusLifetime;
                     if (statusUrl) savePendingRefresh(statusUrl, expiresAt);
                     result = await waitForRefresh(statusUrl, expiresAt, showProgress);
                 }

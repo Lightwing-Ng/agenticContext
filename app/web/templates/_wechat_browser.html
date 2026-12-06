@@ -1,4 +1,4 @@
-{# Code version: v1.48.0-codex.0 #}
+{# Code version: v1.54.0-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -16,6 +16,7 @@
     {%- elif event.method == 'invited' and event.actor_label -%}Invited by {{ display_name(event.actor_label) }}
     {%- elif event.method == 'invited' -%}Joined by invitation
     {%- elif event.method == 'left' -%}Left voluntarily
+    {%- elif event.method == 'reported' -%}Reported departure
     {%- elif event.method == 'removed' and event.actor_label -%}Removed by {{ display_name(event.actor_label) }}
     {%- elif event.method == 'removed' -%}Removed from group
     {%- else -%}Unknown
@@ -85,8 +86,14 @@
     <p class="wechat-system-notice" lang="zh-CN">{{ display_text }}</p>
 </div>
 {% elif display_text or context.resource or context.forwarded_record or context.quoted_reply %}
+{% set recalled = not embedded and context.is_recalled|default(false) %}
 <div class="wechat-message-row"{% if embedded %} data-wechat-embedded-row{% endif %}>
-<article class="browser-chat-message wechat-message wechat-message--{{ context.direction }}" id="wechat_message_{{ key }}"{% if not embedded %} data-chat-message-id="{{ message.stable_id }}"{% endif %} data-wechat-direction="{{ context.direction }}" data-wechat-show-sender="{{ 'false' if context.show_sender_name is defined and not context.show_sender_name else 'true' }}" aria-labelledby="wechat_sender_{{ key }}"{% if context.timestamp_label %} aria-describedby="wechat_time_{{ key }}"{% endif %}>
+<article class="browser-chat-message wechat-message wechat-message--{{ context.direction }}" id="wechat_message_{{ key }}"{% if not embedded %} data-chat-message-id="{{ message.stable_id }}"{% endif %} data-wechat-direction="{{ context.direction }}" data-wechat-show-sender="{{ 'false' if not recalled and context.show_sender_name is defined and not context.show_sender_name else 'true' }}" aria-labelledby="wechat_sender_{{ key }}"{% if context.timestamp_label or recalled %} aria-describedby="{% if context.timestamp_label %}wechat_time_{{ key }}{% endif %}{% if context.timestamp_label and recalled %} {% endif %}{% if recalled %}wechat_recalled_{{ key }}{% endif %}"{% endif %}>
+    {% if recalled %}
+    {% for notice_id in context.recalled_notice_ids|default([]) if notice_id != message.stable_id %}
+    <span hidden id="wechat_message_{{ notice_id }}" data-wechat-source-alias aria-hidden="true"></span>
+    {% endfor %}
+    {% endif %}
     {% if context.ipad_card_source_alias %}<span hidden id="wechat_message_{{ context.ipad_card_source_alias }}" data-wechat-source-alias aria-hidden="true"></span>{% endif %}
     {% for observation in context.source_observations|default([]) if observation.id != message.stable_id %}
     <span hidden id="wechat_message_{{ observation.id }}" data-wechat-source-alias aria-hidden="true"></span>
@@ -115,12 +122,13 @@
         and contact.identity_status != 'verified' else '' %}
     <details class="ui-collapse wechat-provenance">
         <summary aria-label="Source details">
-            <span class="browser-chat-message-header wechat-message-header">
+            <span class="browser-chat-message-header wechat-message-header{% if recalled %} wechat-message-header--recalled{% endif %}">
                 {% set contact_url = wechat_contact_analysis_url(contact, key) if not probable_label and wechat_contact_analysis_url is defined and contact.get('registry_persisted', true) else '' %}
                 {% set speaker_tag = 'a' if contact_url else 'span' %}
                 <{{ speaker_tag }} class="wechat-speaker{% if contact_url %} wechat-contact-link{% endif %}" id="wechat_sender_{{ key }}"{% if contact_url %} href="{{ contact_url }}" data-wechat-contact-link title="Analyze contact"
                     data-wait-navigation data-wait-title="Loading messages"
                     data-wait-copy="Collecting messages across source accounts."{% endif %}>{% if probable_label %}Probable sender · {{ display_name(probable_label) }}{% else %}{{ display_name(speaker_label) }}{% endif %}</{{ speaker_tag }}>
+                {% if recalled %}<span class="wechat-kind-badge" lang="zh-CN" id="wechat_recalled_{{ key }}">已经撤回</span>{% endif %}
                 {% if context.timestamp_label %}<time id="wechat_time_{{ key }}" datetime="{{ message.last_seen_at }}" title="{{ context.time_basis }}">{{ wechat_timestamp(message.last_seen_at, context.timestamp_label, context.time_basis|default('', true)) }}</time>{% endif %}
             </span>
         </summary>
@@ -161,6 +169,11 @@
                 <dt>{{ 'Original export identifier' if context.sender_identifier_namespace == 'unverified_export_field' else 'Sender ID' }}</dt><dd>{{ context.sender_id or 'Unavailable in source' }}</dd>
                 {% if probable_label %}
                 <dt>Sender evidence</dt><dd>The account in the video metadata matches the known sender of a nearby message. This message has no native sender ID.</dd>
+                {% endif %}
+                {% if context.identity_basis == 'verified_native_forwarded_original_sequence' %}
+                {% set original = context.provenance.native_forwarded_author_recovery %}
+                <dt>Sender evidence</dt><dd>All entries matched messages in the original group.</dd>
+                <dt>Original message</dt><dd><a href="{{ url_for('local_resources.wechat_message_source', message_id=original.original_message_id) }}">View original message</a></dd>
                 {% endif %}
                 {% set sender_recovery = context.provenance.native_resource_sender_resolution|default({}) %}
                 {% if sender_recovery.status|default('') == 'missing_dictionary' %}
@@ -227,6 +240,10 @@
         {% if not filters.q and text_page.current_page < text_page.total_pages %}
         <a data-wechat-last-archive-page href="{{ url_for('local_resources.browser', view='text', source='wechat', account=filters.account, chat_kind=filters.chat_kind, session=text_page.current_session.stable_id, session_page=filters.session_page, sort=filters.sort, page=text_page.total_pages) }}">Last archive page</a>
         {% endif %}
+        {% elif page_messaging.primary_search_incomplete|default(false) %}
+        Primary archive matches found so far. Checked {{ '{:,}'.format(page_messaging.primary_search_checked) }} of {{ '{:,}'.format(page_messaging.primary_search_total) }} conversations.
+        {% elif filters.q %}
+        Search results cover the primary archive. Supplemental results require verification.
         {% else %}
         Showing the primary archive. Supplemental sources are unavailable until their verification is complete.
         {% endif %}
@@ -234,6 +251,9 @@
     {% endif %}
     {% if page_messaging.resource_index_status|default('') in ['stale', 'invalid'] %}
     <p class="wechat-source-note" role="status">Media and file references need refreshing after the archive changed.</p>
+    {% endif %}
+    {% if wechat_account_search %}
+    <p class="wechat-source-note"><a href="{{ url_for('local_resources.browser', view='text', source='wechat', session_view=1, account=filters.account, chat_kind='all', sort=filters.sort) }}">View all conversations for this account</a></p>
     {% endif %}
     {% if text_page.session_detail %}
     {% set origin = text_page.current_session.messaging %}
@@ -245,6 +265,25 @@
         <p class="wechat-source-note" role="status">Media and file references are unavailable in this source archive.</p>
         {% endif %}
     </header>
+    {% if origin.archive_copies %}
+    <details class="ui-collapse wechat-archive-copies">
+        <summary>Other archives of this chat</summary>
+        <div class="ui-collapse-body">
+            <table aria-label="Other archives of this chat">
+                <thead><tr><th scope="col">Conversation</th><th scope="col">Source</th><th scope="col">Source dates</th></tr></thead>
+                <tbody>
+                {% for copy in origin.archive_copies %}
+                    <tr>
+                        <td><a href="{{ url_for('local_resources.browser', view='text', source='wechat', account=origin.account_key, chat_kind=origin.kind, sort=filters.sort, session_view=1, session=copy.id, session_page=1, page=1) }}">{{ display_name(copy.title) }}</a></td>
+                        <td>{{ copy.source_label }}{% if copy.source_file %}<div>{{ copy.source_file }}</div>{% endif %}</td>
+                        <td>{{ wechat_timestamp(copy.first_time, copy.first_time or 'Unknown') }} – {{ wechat_timestamp(copy.last_time, copy.last_time or 'Unknown') }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </details>
+    {% endif %}
     {% if origin.group_name_history is defined %}
     <details class="ui-collapse wechat-group-name-history">
         <summary>Group name history</summary>
@@ -316,12 +355,15 @@
             <p class="wechat-source-note">Saved membership changes could not be verified.</p>
             {% endif %}
             {% if not history.timeline %}
-            <p class="wechat-source-note">No membership changes were found in saved notices or comparable snapshots.</p>
+            <p class="wechat-source-note">No membership changes were found in saved notices, departure reports, or comparable snapshots.</p>
             {% endif %}
             {% if history.timeline %}
             <p class="wechat-source-note">Snapshot dates show the interval between observations. System notices give the recorded time and reason when available.</p>
+            {% if history.events|selectattr('kind', 'equalto', 'reported_left')|first %}
+            <p class="wechat-source-note">Reported departures come from chat messages and may differ from saved member snapshots.</p>
+            {% endif %}
             {% if history.total > history.events|length %}
-            <p class="wechat-source-note">Showing the {{ '{:,}'.format(history.events|length) }} most recent of {{ '{:,}'.format(history.total) }} notices.</p>
+            <p class="wechat-source-note">Showing the {{ '{:,}'.format(history.events|length) }} most recent of {{ '{:,}'.format(history.total) }} notices and reports.</p>
             {% endif %}
             {% if history.snapshot_change_count > history.snapshot_displayed_count %}
             <p class="wechat-source-note">Showing the {{ '{:,}'.format(history.snapshot_displayed_count) }} most recent of {{ '{:,}'.format(history.snapshot_change_count) }} snapshot changes.</p>
@@ -368,7 +410,7 @@
                             <div><a href="{{ notice_url }}" title="{{ event.text }}">{{ display_name(event.subject_label) }}</a></div>
                             {% endif %}
                             {% for subject in subjects %}
-                            {% set nickname = last_member_names.get(subject.username) or subject.label %}
+                            {% set nickname = subject.label if event.kind == 'reported_left' else last_member_names.get(subject.username) or subject.label %}
                             {% if subjects|length == 1 %}{% set nickname = nickname or event.subject_label %}{% endif %}
                             {% if nickname %}<div><a href="{{ notice_url }}" title="{{ event.text }}">{{ display_name(nickname) }}</a></div>{% endif %}
                             <div class="wechat-source-label">{{ subject.username or 'Unknown' }}</div>
@@ -428,8 +470,14 @@
     {% else %}
     <div class="browser-empty-state" role="status">
         <span class="browser-empty-icon browser-empty-icon-text" aria-hidden="true"></span>
+        {% if page_messaging.primary_search_incomplete|default(false) %}
+        <h3>No matches found in the conversations checked so far.</h3>
+        {% elif page_messaging.primary_archive_only|default(false) and filters.q %}
+        <h3>No matching conversations in the primary archive.</h3>
+        {% else %}
         <h3>{{ "No WeChat conversations matched these filters in the last verified snapshot." if wechat_read_preview else "No WeChat conversations match these filters." }}</h3>
         <p>Choose another source account, conversation type, or search term.</p>
+        {% endif %}
     </div>
     {% endif %}
 </section>

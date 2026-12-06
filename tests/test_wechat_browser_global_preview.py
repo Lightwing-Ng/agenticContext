@@ -1,6 +1,6 @@
 """Keep conversation navigation browsable while saved views are verified.
 
-Code version: v1.0.7-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from contextlib import closing
@@ -8,6 +8,7 @@ import sqlite3
 from threading import Event
 import time
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from bs4 import BeautifulSoup
@@ -21,6 +22,116 @@ from tests.wechat_browser_markup import get_verified_browser_page
 
 
 session_app = test_wechat_session_csv.session_app
+
+
+@pytest.mark.parametrize("keyword, matches", (("你好", True), ("absent-phrase", False)))
+def test_wechat_conversation_search_labels_the_total_and_links_to_the_account(session_app, keyword, matches):
+    app, _ = session_app
+    account = "account:wxid_account_a"
+    client = app.test_client()
+    try:
+        response = get_verified_browser_page(client, "/browser", query_string={
+            "view": "text", "source": "wechat", "session_view": "0", "account": account,
+            "chat_kind": "group", "sort": "newest", "q": keyword,
+        })
+        document = BeautifulSoup(response.data, "html.parser")
+        rows = document.select("tr[data-chat-session-id]")
+        assert bool(rows) is matches
+        metrics = {
+            card.select_one(".metric-label").get_text(strip=True): int(card.strong.get_text(strip=True).replace(",", ""))
+            for card in document.select(".browser-text-metric-grid .metric-card")
+        }
+        assert metrics["Matching conversations"] == len(rows)
+        assert metrics["Messages in matching conversations"] == sum(
+            int(row.select_one("td:last-child").get_text(strip=True).replace(",", "")) for row in rows
+        )
+        notices = [heading.get_text(strip=True) for heading in document.select(".browser-empty-state h3")]
+        assert notices == ([] if matches else ["No WeChat conversations match these filters."])
+        link = document.find("a", string="View all conversations for this account")
+        target = urlsplit(link["href"])
+        assert target.path == "/browser"
+        assert parse_qs(target.query) == {
+            "view": ["text"], "source": ["wechat"], "session_view": ["1"],
+            "account": [account], "chat_kind": ["all"], "sort": ["newest"],
+        }
+        overview = BeautifulSoup(get_verified_browser_page(client, link["href"]).data, "html.parser")
+        assert "Messages" in [el.get_text(strip=True) for el in overview.select(".metric-label")]
+    finally:
+        app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("keyword, hits", (("你好", 1), ("absent-phrase", 0)))
+def test_account_keyword_search_shows_verified_primary_matches_while_pending(
+    session_app, monkeypatch, keyword, hits,
+):
+    app, _ = session_app
+    service = app.extensions["wechat_browser_read"]
+    release = Event()
+
+    def hold_validation(_parameters):
+        if release.wait(5):
+            raise ValueError("Supplemental verification failed")
+
+    monkeypatch.setattr(service, "validator", hold_validation)
+    account = "account:wxid_account_a"
+    filters = {
+        "view": "text", "source": "wechat", "session_view": "0", "account": account,
+        "chat_kind": "group", "sort": "newest", "q": keyword,
+    }
+    client = app.test_client()
+    try:
+        def read_preview():
+            response = client.get("/browser", query_string=filters)
+            assert response.status_code == 200
+            document = BeautifulSoup(response.data, "html.parser")
+            panel = document.select_one("[data-wechat-read-primary-preview]")
+            rows = panel.select("[data-chat-session-id]")
+            assert len(rows) == hits
+            assert all(row["data-wechat-account"] == account for row in rows)
+            assert all(row["data-wechat-conversation-kind"] == "group" for row in rows)
+            assert panel.select_one("[data-wechat-primary-archive-only]")
+            assert not panel.select_one(".wechat-read-skeleton")
+            if not hits:
+                assert "No matching conversations in the primary archive." in panel.get_text()
+            return panel
+
+        pending = read_preview()
+        assert pending["data-state"] == "running"
+        release.set()
+        deadline = time.monotonic() + 3
+        while client.get(pending["data-status-url"]).json["state"] == "running":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert read_preview()["data-state"] == "failed"
+    finally:
+        release.set()
+        app.extensions["runtime_shutdown"]()
+
+
+def test_timed_out_account_search_does_not_claim_the_archive_has_no_matches(session_app, monkeypatch):
+    from app.core.storage import wechat_summary_read
+
+    app, _ = session_app
+    release = Event()
+    monkeypatch.setattr(app.extensions["wechat_browser_read"], "validator", lambda _: release.wait(5))
+    monkeypatch.setattr(wechat_summary_read, "_PRIMARY_SEARCH_SECONDS", 0)
+    try:
+        response = app.test_client().get("/browser", query_string={
+            "view": "text", "source": "wechat", "session_view": "0", "account": "account:wxid_account_a",
+            "chat_kind": "all", "sort": "newest", "q": "absent-phrase",
+        })
+        assert response.status_code == 200
+        document = BeautifulSoup(response.data, "html.parser")
+        panel = document.select_one('[data-wechat-account-search="true"]')
+        assert panel["data-state"] == "running"
+        assert panel.has_attr("data-wechat-read-primary-preview")
+        assert "Checked 0 of" in panel.get_text()
+        assert "No matches found in the conversations checked so far." in panel.get_text()
+        assert "No matching conversations in the primary archive." not in panel.get_text()
+        assert not panel.select_one(".wechat-read-skeleton")
+    finally:
+        release.set()
+        app.extensions["runtime_shutdown"]()
 
 
 def test_scoped_list_reads_primary_rows_after_summary_verification_fails(

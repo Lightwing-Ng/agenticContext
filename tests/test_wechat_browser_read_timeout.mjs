@@ -1,4 +1,4 @@
-/* Code version: v1.5.0-codex.0 */
+/* Code version: v1.6.1-codex.0 */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -7,7 +7,7 @@ import vm from "node:vm";
 const source = readFileSync(new URL("../app/web/static/wechat-browser-read.js", import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(state, fetch, { preview = false, accountPreview = false, primaryPreview = false, accountRefreshing = false } = {}) {
+function fixture(state, fetch, { preview = false, accountPreview = false, primaryPreview = false, accountRefreshing = false, accountSearch = false, historyState = null } = {}) {
     const statusUrl = "/api/browser/wechat/read/synthetic-task-identifier";
     let reloads = 0;
     const location = {
@@ -38,6 +38,7 @@ function fixture(state, fetch, { preview = false, accountPreview = false, primar
             state, statusUrl, retryUrl: statusUrl, taskId: "synthetic-task", generation: "1",
             wechatReadAccountPreview: String(accountPreview),
             wechatReadPrimaryPreview: String(primaryPreview),
+            wechatAccountSearch: String(accountSearch),
         },
         querySelector: selector => elements[selector],
         closest: () => ({ querySelectorAll: () => [placeholder, ...previewNodes] }),
@@ -46,6 +47,7 @@ function fixture(state, fetch, { preview = false, accountPreview = false, primar
     const waits = [];
     const deadlines = [];
     const windowListeners = new Map();
+    const history = { state: historyState, replaceState(state) { this.state = state; } };
     vm.runInNewContext(source, {
         fetch,
         URL,
@@ -54,7 +56,7 @@ function fixture(state, fetch, { preview = false, accountPreview = false, primar
         Date: { now: () => now },
         window: {
             location,
-            history: { state: null, replaceState(state) { this.state = state; } },
+            history,
             addEventListener(name, callback) { windowListeners.set(name, callback); },
             setTimeout(callback, delay) {
                 const time = now + delay;
@@ -80,7 +82,7 @@ function fixture(state, fetch, { preview = false, accountPreview = false, primar
         },
     });
     return {
-        root, retry, copy, placeholder, previewNodes, waits, deadlines,
+        root, retry, copy, placeholder, previewNodes, waits, deadlines, history,
         reloads: () => reloads,
         settleAccountRefresh() {
             accountRefreshing = false;
@@ -311,4 +313,48 @@ test("an actual failure or a primary-only preview does not subscribe to another 
         assert.equal(page.root.dataset.state, "failed");
         assert.ok(!page.retry.hidden && page.previewNodes.every(n => !n.hidden));
     }
+});
+
+test("an account keyword search can outlast its preview and follow one source change", async () => {
+    const replacement = "replacement-search-task-0123456789";
+    const statusUrl = "/api/browser/wechat/read/" + replacement;
+    let reads = 0, subscriptions = 0;
+    const page = fixture("running", async (url, { method }) => {
+        if (method === "POST") {
+            subscriptions++;
+            return { ok: true, json: async () => ({
+                task_id: replacement, generation: 1, state: "running", status_url: statusUrl, retry_url: statusUrl,
+            }) };
+        }
+        const task_id = url.endsWith(replacement) ? replacement : "synthetic-task";
+        const state = ++reads <= 1_800 ? "running" : "failed";
+        return { ok: true, json: async () => ({ task_id, generation: 1, state, reason: "source_generation_changed" }) };
+    }, { preview: true, accountPreview: true, primaryPreview: true, accountSearch: true });
+    for (let attempt = 0; attempt < 1_801; attempt++) {
+        await flush();
+        assert.equal(page.root.dataset.state, "running");
+        page.waits.shift()();
+    }
+    await flush();
+    assert.equal(subscriptions, 1);
+    assert.equal(page.root.dataset.state, "failed");
+    assert.ok(!page.retry.hidden && page.previewNodes.every(node => !node.hidden));
+});
+
+test("an expired account search reloads once and still opens the completed replacement", async () => {
+    const options = { accountSearch: true, preview: true, accountPreview: true, primaryPreview: true };
+    const gone = async () => ({ ok: false, status: 404 });
+    const first = fixture("running", gone, options);
+    await flush();
+    assert.equal(first.reloads(), 1);
+    const afterRestart = { ...options, historyState: first.history.state };
+    const stillGone = fixture("running", gone, afterRestart);
+    await flush();
+    assert.equal(stillGone.reloads(), 0);
+    assert.ok(!stillGone.retry.hidden && stillGone.previewNodes.every(node => !node.hidden));
+    const completed = fixture("running", async () => ({
+        ok: true, json: async () => ({ task_id: "synthetic-task", generation: 1, state: "succeeded" }),
+    }), afterRestart);
+    await flush();
+    assert.equal(completed.reloads(), 1);
 });

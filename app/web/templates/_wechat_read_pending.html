@@ -1,4 +1,4 @@
-{# Code version: v1.2.0-codex.0 #}
+{# Code version: v1.3.0-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% if not wechat_read_preview %}
 <section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources>
@@ -8,11 +8,12 @@
     data-retry-url="{{ wechat_read_job.retry_url }}"
     data-task-id="{{ wechat_read_job.task_id }}"
     {% if wechat_read_account_preview %}data-wechat-read-account-preview="true"{% endif %}
+    {% if wechat_account_search %}data-wechat-account-search="true"{% endif %}
     {% if wechat_read_preview and wechat_primary_only %}data-wechat-read-primary-preview="true"{% endif %}
     data-generation="{{ wechat_read_job.generation }}">
     <div class="wechat-read-status" role="status" aria-live="polite">
         <h3 data-wechat-read-title{% if wechat_read_loading %} hidden{% endif %}>Saved view is unavailable</h3>
-        <p class="wechat-source-note" data-wechat-read-copy>{{ "Showing the last verified conversations while the archive is checked." if wechat_read_preview and not wechat_primary_only and wechat_read_loading and text_page.sessions else wechat_read_job.message }}</p>
+        <p class="wechat-source-note" data-wechat-read-copy>{% if wechat_read_loading and text_page.messaging.primary_search_incomplete|default(false) %}Checking the remaining conversations and supplemental sources.{% elif wechat_read_preview and wechat_primary_only and wechat_read_loading and filters.q %}Checking supplemental sources for more matches.{% elif wechat_read_preview and not wechat_primary_only and wechat_read_loading and text_page.sessions %}Showing the last verified conversations while the archive is checked.{% else %}{{ wechat_read_job.message }}{% endif %}</p>
     </div>
     {% if is_text_session_shell and wechat_read_loading %}
     <header class="wechat-conversation-context" data-wechat-read-placeholder aria-hidden="true">
