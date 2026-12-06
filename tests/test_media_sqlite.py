@@ -1,6 +1,6 @@
 """Verify native media queries, transactional deltas, and nonmutating fallback."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 from __future__ import annotations
 
@@ -311,7 +311,8 @@ def test_canonical_factory_and_generic_dispatch(tmp_path, filename):
     path = tmp_path / filename
     write_resource_rows_atomic(path, [row], schema)
     store = media_store_for(path)
-    assert store.get(row[keys[0]]) == row
+    key = row[keys[0]] if len(keys) == 1 else tuple(row[field] for field in keys)
+    assert store.get(key) == row
     assert read_resource_rows(path) == [row]
     assert sqlite_storage_kind(path) == "media"
 
