@@ -1,14 +1,20 @@
 """Exercise checkpoint atomicity and the normal timeline using synthetic accounts.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
 import hashlib
+import os
 import sqlite3
 
 import pytest
 
+from app.core.owner_only_files import (
+    ensure_owner_only_directory,
+    owner_only_directory_problem,
+    owner_only_problem,
+)
 from app.core.wechat_contact_analysis import message_source_location
 from app.core.wechat_live_store import LiveStore, session_revision
 from app.core.wechat_notice_history import notice_history
@@ -42,6 +48,8 @@ def test_transaction_rolls_back_and_replay_is_unique(event_store):
     event = _event("before recall")
     with closing(LiveStore(event_store.store)) as store:
         assert store.publish(*args, {"frame": 1}, [event], expected=None) == 1
+        assert owner_only_directory_problem(store.path.parent) == ""
+        assert owner_only_problem(store.path) == ""
         assert store.publish(*args, {"frame": 1}, [event], expected={"frame": 1}) == 0
         with pytest.raises(KeyError):
             store.publish(*args, {"frame": 2}, [_event("different"), {}], gap=True)
@@ -55,6 +63,34 @@ def test_transaction_rolls_back_and_replay_is_unique(event_store):
         assert store.publish(*args, {"frame": 2}, [], gap=True) == 0
     with closing(LiveStore(event_store.store)) as store:
         assert store.last_gap(*args) == {"frame": 2}
+
+
+def test_existing_nonprivate_database_is_rejected_without_changes(event_store):
+    with closing(LiveStore(event_store.store)) as store:
+        store.path.parent.mkdir(parents=True)
+        ensure_owner_only_directory(store.path.parent)
+        store.path.write_bytes(b"existing contents")
+        if os.name != "nt":
+            store.path.chmod(0o644)
+        assert owner_only_problem(store.path)
+
+        with pytest.raises(PermissionError, match="owner-private database"):
+            store.checkpoint(fixture.OWNER, "message/message_0.db")
+        with pytest.raises(PermissionError, match="private local storage"):
+            session_revision(event_store.repository.path, fixture.SESSION)
+        assert store.path.read_bytes() == b"existing contents"
+
+
+def test_existing_nonprivate_directory_is_rejected_without_creating_a_database(event_store):
+    with closing(LiveStore(event_store.store)) as store:
+        store.path.parent.mkdir(parents=True)
+        if os.name != "nt":
+            store.path.parent.chmod(0o755)
+        assert owner_only_directory_problem(store.path.parent)
+
+        with pytest.raises(PermissionError, match="owner-private directory"):
+            store.checkpoint(fixture.OWNER, "message/message_0.db")
+        assert not store.path.exists()
 
 
 def test_paired_notice_link_opens_the_retained_original(event_store):

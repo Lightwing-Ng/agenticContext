@@ -1,6 +1,6 @@
 """Read configured Mac WeChat sources into authenticated memory-only snapshots.
 
-Code version: v1.5.1-codex.0
+Code version: v1.5.2-codex.0
 """
 
 from __future__ import annotations
@@ -180,7 +180,11 @@ def _checked_path(path):
         raise RefreshError("A configured source path must be absolute.")
     for component in (path, *path.parents):
         info = component.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_flags", 0) & 0x40000000:
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_flags", 0) & 0x40000000
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             raise RefreshError(
                 "A configured source must be resident and cannot use symlinks."
             )
@@ -198,6 +202,7 @@ def identity(path, *, optional=False):
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
         or getattr(info, "st_flags", 0) & 0x40000000
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
         raise RefreshError(
             "A source must be a resident regular file without hard links."
