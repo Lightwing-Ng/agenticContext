@@ -1,4 +1,4 @@
-<!-- Code version: v1.123.0-codex.0 -->
+<!-- Code version: v1.123.1-codex.0 -->
 {% from "_wechat_display_name.html" import display_name as wechat_display_name %}
 <!doctype html>
 <html lang="en-US">
@@ -26,8 +26,10 @@
     <script defer src="{{ url_for('static', filename='wechat-exchange.js', v='wechat-exchange-v1.2.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='wechat-refresh.js', v='wechat-refresh-v1.19.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='wechat-live-status.js', v='wechat-live-status-v1.0.0-codex.0') }}"></script>
+    {% if wechat_key_guide or wechat_key_guide_pending %}
+    <link rel="stylesheet" href="{{ url_for('static', filename='wechat-key-guide.css', v='wechat-key-guide-v1.0.3-codex.0') }}">
+    {% endif %}
     {% if wechat_key_guide %}
-    <link rel="stylesheet" href="{{ url_for('static', filename='wechat-key-guide.css', v='wechat-key-guide-v1.0.2-codex.0') }}">
     <script defer src="{{ url_for('static', filename='wechat-key-guide.js', v='wechat-key-guide-v1.1.2-codex.0') }}"></script>
     {% endif %}
     <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.5.1-codex.0') }}"></script>
@@ -941,10 +943,10 @@
                         </div>
                     </div>
                     {% elif is_wechat_text %}
-                    {% if wechat_key_guide %}
-                    <div class="wechat-key-guide-entry">
-                        <button type="button" class="secondary-button" data-wechat-key-guide-open
-                            aria-haspopup="dialog" aria-controls="wechat_key_guide_dialog">Set up WeChat keys</button>
+                    {% if wechat_key_guide or wechat_key_guide_pending %}
+                    <div class="wechat-key-guide-entry"{% if wechat_key_guide_pending %} aria-hidden="true" inert data-wechat-read-placeholder{% endif %}>
+                        <button type="button" class="secondary-button"
+                            {% if wechat_key_guide %}data-wechat-key-guide-open aria-haspopup="dialog" aria-controls="wechat_key_guide_dialog"{% else %}disabled{% endif %}>Set up WeChat keys</button>
                     </div>
                     {% endif %}
                     {% if wechat_read_job %}

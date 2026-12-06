@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.28.1-codex.0
+# Code version: v1.28.2-codex.0
 
 from __future__ import annotations
 
@@ -767,28 +767,33 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             )
         date_display = current_date_display()
         key_guide = None
+        key_guide_pending = False
         if (
             is_loopback_address(request.remote_addr)
             and filters["view"] == "text"
             and filters["source"] == "wechat"
-            and not wechat_read_job
         ):
-            messaging = text_page.messaging if text_page is not None else {}
-            account_ids = tuple(
-                account["key"].removeprefix("account:")
-                for account in (messaging or {}).get("accounts", ())
-                if isinstance(account, dict)
-                and isinstance(account.get("key"), str)
-                and account["key"].startswith("account:")
-            )
-            selected_account = wechat_account_refresh_id
-            if text_page and text_page.current_session:
-                selected_account = (text_page.current_session.messaging or {}).get("account_id", "")
-            key_guide = wechat_key_guide.key_guide_context(
-                app.extensions[WECHAT_REFRESH_EXTENSION],
-                account_ids=account_ids,
-                account_id=selected_account,
-            )
+            refresh_service = app.extensions[WECHAT_REFRESH_EXTENSION]
+            if wechat_read_job:
+                key_guide_pending = (
+                    wechat_read_job["state"] == "running"
+                    and getattr(refresh_service, "platform", None) == "darwin"
+                )
+            else:
+                messaging = text_page.messaging if text_page is not None else {}
+                account_ids = tuple(
+                    account["key"].removeprefix("account:")
+                    for account in (messaging or {}).get("accounts", ())
+                    if isinstance(account, dict)
+                    and isinstance(account.get("key"), str)
+                    and account["key"].startswith("account:")
+                )
+                selected_account = wechat_account_refresh_id
+                if text_page and text_page.current_session:
+                    selected_account = (text_page.current_session.messaging or {}).get("account_id", "")
+                key_guide = wechat_key_guide.key_guide_context(
+                    refresh_service, account_ids=account_ids, account_id=selected_account,
+                )
         return render_template(
             "browser.html",
             **local_resource_source_context(),
@@ -799,6 +804,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             wechat_read_account_preview=wechat_read_account_preview,
             wechat_account_refresh_id=wechat_account_refresh_id,
             wechat_key_guide=key_guide,
+            wechat_key_guide_pending=key_guide_pending,
             wechat_account_refresh_available=bool(
                 wechat_account_refresh_id
                 and app.extensions[WECHAT_REFRESH_EXTENSION].account_available(wechat_account_refresh_id)

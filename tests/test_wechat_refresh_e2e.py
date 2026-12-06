@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.10.0-codex.0
+Code version: v1.10.1-codex.0
 """
 
 from __future__ import annotations
@@ -359,6 +359,10 @@ def test_group_refresh_shows_member_snapshot_outcome_after_reload(
     requests = []
     try:
         page.goto(destination, wait_until="networkidle")
+        key_guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if key_guide.is_visible():
+            key_guide.get_by_role("button", name="Close key setup", exact=True).click()
+            expect(key_guide).to_be_hidden()
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
