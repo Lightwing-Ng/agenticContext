@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from contextlib import closing
@@ -784,7 +784,7 @@ def test_cross_source_server_conflicts_remain_classified_gaps_without_changing_a
     assert receipt["conflicts"] == 1
     assert receipt["known_conflicts"] == 0
     assert receipt["occurrences_added"] == 6
-    with sqlite3.connect(fixture.bank_path) as connection:
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
         gaps = connection.execute(
             "SELECT conversation_id,local_id,server_id,reason,content_sha256 FROM gaps"
         ).fetchall()
@@ -800,7 +800,7 @@ def test_cross_source_server_conflicts_remain_classified_gaps_without_changing_a
     replay = _publish(fixture, packets=[changed], name="repeated-cross-source-conflict")
     assert replay["conflicts"] == replay["known_conflicts"] == 1
     assert replay["added"] == replay["occurrences_added"] == 0
-    with sqlite3.connect(fixture.bank_path) as connection:
+    with closing(sqlite3.connect(fixture.bank_path)) as connection:
         assert connection.execute(
             "SELECT conversation_id,local_id,server_id,reason,content_sha256 FROM gaps"
         ).fetchall() == gaps

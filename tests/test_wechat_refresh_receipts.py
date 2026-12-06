@@ -1,6 +1,6 @@
 """Exercise durable web refresh status without reading native WeChat data.
 
-Code version: v1.0.4-codex.0
+Code version: v1.0.5-codex.0
 """
 
 from hashlib import sha256
@@ -132,7 +132,7 @@ def test_completed_receipt_preserves_verified_outcome_and_counts(tmp_path, monke
         service._update(token, phase="saving")
         service._update(
             token, state="succeeded", phase="complete", added=7, upgraded=3, reparsed=2,
-            conflicts=5, known_conflicts=4, partial=True,
+            conflicts=5, known_conflicts=4, partial=True, member_snapshot="partial",
             message="Chat history refreshed.",
         )
 
@@ -147,6 +147,7 @@ def test_completed_receipt_preserves_verified_outcome_and_counts(tmp_path, monke
     assert status.json["phase"] == "complete"
     assert (status.json["added"], status.json["upgraded"], status.json["reparsed"]) == (7, 3, 2)
     assert (status.json["conflicts"], status.json["known_conflicts"]) == (5, 4)
+    assert status.json["member_snapshot"] == "partial"
     assert "publication_unknown" not in status.json
 
 

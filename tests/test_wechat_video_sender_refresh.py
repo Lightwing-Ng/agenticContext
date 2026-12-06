@@ -1,6 +1,6 @@
 """Verify video evidence runs with the live scope and remains optional for publication.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -93,6 +93,8 @@ def test_repeated_account_refresh_collects_and_reuses_video_hint(group_refresh_a
     scope = projection.resolve_scope(root, session)
     registry = account.Registry(tmp_path)
     monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
+    # This fixture provides message databases without a configured member source.
+    monkeypatch.setattr(conversation.roster_source, "roster_source_available", lambda *a, **k: False)
     epoch = 1_700_001_000
     target = ("106", epoch + 1)
     member = conversation.MEMBER
@@ -132,6 +134,7 @@ def test_repeated_account_refresh_collects_and_reuses_video_hint(group_refresh_a
         for _ in range(2):
             result = conversation._wait(service, service.start_account(scope.account_id)["task_id"])
             assert result["state"] == "succeeded", result
+            assert result["member_snapshot"] == "unavailable"
             assert wechat_video_sender_cache.video_sender_candidates(
                 history, scope.account_id, scope.peer_id, [target],
             ) == {target: member}

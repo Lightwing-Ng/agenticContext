@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.4.0-codex.0`
+Documentation version: `v1.4.1-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -113,11 +113,28 @@ evidence. Its group listing, message links and subsequent conversation refreshes
 use the same session ID. A missing directory or unreadable message source can
 leave the account refresh partial.
 
+After a successful account comparison, the refresh also captures member snapshots
+for verified group scopes in its starting archive inventory. Groups in the same
+account share one authenticated contact database read. Each group must independently
+pass the complete-member-set checks. An unavailable group does not invalidate
+another group's verified snapshot or the completed message refresh. Membership
+comparisons stay within the same account and source stream. When a member is absent
+from a later complete list, the history shows the interval between observations
+with an unknown departure reason.
+
 The reader takes a stable in-memory group of main database, WAL, SHM and journal
 identities. It authenticates SQLCipher 4 pages and committed WAL transactions, then
 runs SQLite integrity checks. Account ownership, exact peer and known conversation
 anchors must agree before the target conversation can be published. Witness reads
 are limited to bounded, previously verified coordinates; they do not scan all bodies.
+
+Excluded message coordinates retain their exact account, conversation, source
+snapshot and local row identity. An authenticated committed database view can
+retain these coordinates even when the WAL has an unread tail. Source coverage
+remains incomplete. Targeted retries require matching signed coordinates. Older
+runs with incomplete coordinates need another authenticated source scan. Recovering
+an excluded sender requires a verified native identity mapping or another exact-event
+witness.
 
 Verified packets publish through the Mac recovery bank. The canonical archive is
 unchanged. Existing native and imported source occurrences retain their identities
@@ -129,6 +146,32 @@ the feature does not accumulate persistent plaintext source snapshots.
 
 Older external publishers already loaded before the publication-lock change cannot
 participate in that lock. Let those jobs finish before overlapping a UI refresh.
+
+## Explicit native text selection
+
+The resource-detail repair CLI accepts
+`--indexed --policy native_literal_over_corroborated_fts_v1` for a captured,
+exact-row manifest. It selects authenticated native plain text over a corroborated
+search-index reconstruction only when the owner, conversation, server identifier,
+message type and event time agree. A known sender or direction must also agree.
+Both bodies must match after Unicode NFKC normalization. Compatibility-normalized
+matches can have different original bytes. Simplified/traditional conversion and
+differing clocks are outside this policy.
+
+The separate derived index contains the selected native body, sender and typed
+text metadata. Its entry retains the original row digest, prior text metadata and
+authenticated native witness. Existing author-only entries can be superseded only
+after their complete proof is replayed. Replacing an existing index leaves its
+previous version available through the publication rollback copy.
+
+Explicit policies use index version 2 and a distinct review-report version. Legacy
+entries retain their original projection algorithm and hashes. Deploy a reader
+that supports version 2 before publishing such a candidate. Staging and publication
+both recheck the current input identities. A canonical bank whose only changed
+identity field is ctime may be rebound only after its complete file SHA-256 matches
+the proof captured before staging. The report and publication receipt preserve the
+identity audit. Other input changes require a new review. A source change after
+installation rolls back the candidate.
 
 ## Interpreter and shutdown
 

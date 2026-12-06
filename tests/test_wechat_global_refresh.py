@@ -1,6 +1,6 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.7.1-codex.0
+Code version: v1.7.2-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -15,19 +15,23 @@ from types import SimpleNamespace
 import pytest
 
 from app.core import wechat_global_refresh as global_refresh
+from app.core import wechat_group_roster_source as roster_source
 from app.core import wechat_mac_refresh as refresh_service
 from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_mac_refresh_worker as refresh_worker
 from app.core import wechat_macos_recovery_bank as bank
 from app.core.wechat_archive import WechatArchiveRepository, WechatTimelineProjectionError
+from app.core.wechat_group_rosters import WechatGroupRosterRepository
 from app.core.wechat_mac_refresh_source import (
     KeyReference, RefreshError, RefreshIssue, SourceSnapshotChanged,
 )
 from tests import test_wechat_mac_refresh as refresh_fixtures
+from tests.test_wechat_group_rosters import LATE, snapshot
 
 
 mac_archive = refresh_fixtures.mac_archive
 refresh_archive = refresh_fixtures.refresh_archive
+group_refresh_archive = refresh_fixtures.group_refresh_archive
 OWNER = refresh_fixtures.OWNER
 
 
@@ -303,6 +307,7 @@ def test_account_refresh_reads_one_owner_once_and_publishes_all_eligible_chats(
         state = refresh_fixtures._wait(service, service.start_account(OWNER)["task_id"])
         assert state["state"] == "succeeded", state
         assert (state["added"], state["total"], state["checked"], state["partial"]) == (4, 0, 8, True)
+        assert state["member_snapshot"] == "unavailable"
         assert list(dict.fromkeys(source_rows)) == [(0, 0), (0, 8), (4, 8), (8, 8)]
         assert (state["part_rows_processed"], state["part_rows_total"]) == (0, 0)
         assert attached_scopes.count(session) == attached_scopes.count(second.session_id) == 2
@@ -350,6 +355,155 @@ def test_account_refresh_receipt_preserves_safe_exclusion_reasons(
         assert reopened.status(token)["excluded_reasons"] == result["excluded_reasons"]
     finally:
         reopened.shutdown()
+
+
+@pytest.mark.parametrize("outcome,new_messages", [
+    ("saved", False), ("saved", True), ("unavailable", False), ("failed", False), ("inactive", False),
+])
+def test_account_refresh_captures_complete_member_lists_independently_of_new_messages(
+    group_refresh_archive, tmp_path, monkeypatch, outcome, new_messages,
+):
+    root, history, session, records = group_refresh_archive
+    scope = projection.resolve_scope(root, session)
+    repository = WechatGroupRosterRepository(root)
+    repository.save(snapshot(
+        ("wxid_absent_member", "Earlier member"), account=OWNER, peer=scope.peer_id,
+    ))
+    other_owner = "wxid_unselected_owner"
+    repository.save(snapshot(account=other_owner, peer=scope.peer_id))
+    registry = Registry(tmp_path)
+    service = refresh_service.WechatMacRefreshService(
+        root, key_registry=registry, platform="darwin", durable_status=True,
+    )
+    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
+    monkeypatch.setattr(
+        global_refresh, "read_database",
+        lambda *_args, **_kwargs: refresh_fixtures._database(scope, records if new_messages else records[:2]),
+    )
+    monkeypatch.setattr(
+        roster_source, "roster_source_available",
+        lambda owner, **_kwargs: owner == OWNER and outcome != "unavailable",
+    )
+    captures = []
+
+    def capture(owner, peers, *, registry, check_cancel):
+        check_cancel()
+        captures.append((owner, set(peers), registry))
+        if outcome == "failed":
+            raise RefreshError("Private contact source could not be authenticated.")
+        if outcome != "inactive":
+            yield scope.peer_id, snapshot(
+                (refresh_fixtures.MEMBER, "Current member"),
+                account=owner, peer=scope.peer_id, observed_at=LATE,
+            )
+
+    monkeypatch.setattr(roster_source, "iter_account_group_rosters", capture)
+    before = history.read_bytes()
+    try:
+        token = service.start_account(OWNER)["task_id"]
+        result = refresh_fixtures._wait(service, token)
+        assert result["state"] == "succeeded", result
+        assert result["added"] == (2 if new_messages else 0)
+        assert result["member_snapshot"] == ("unavailable" if outcome == "inactive" else outcome)
+        assert captures == ([] if outcome == "unavailable" else [(OWNER, {scope.peer_id}, registry)])
+    finally:
+        service.shutdown()
+    current = repository.project(OWNER, scope.peer_id)
+    assert current["snapshot_count"] == (2 if outcome == "saved" else 1)
+    if outcome == "saved":
+        assert current["current"]["observed_at"] == LATE
+        absent, = [change for change in current["changes"] if change["kind"] == "no_longer_listed"]
+        assert absent["username"] == "wxid_absent_member" and absent["reason"] == "unknown"
+    assert repository.project(other_owner, scope.peer_id)["snapshot_count"] == 1
+    assert history.read_bytes() == before
+    reopened = refresh_service.WechatMacRefreshService(
+        root, key_registry=registry, platform="darwin", durable_status=True,
+    )
+    try:
+        assert reopened.status(token)["member_snapshot"] == result["member_snapshot"]
+    finally:
+        reopened.shutdown()
+
+
+@pytest.mark.parametrize("fault", ("incomplete", "other_account", "other_group", "archive_changed"))
+def test_account_member_capture_keeps_saved_groups_and_rejects_unverified_following_rosters(
+    group_refresh_archive, tmp_path, monkeypatch, fault,
+):
+    root, history, session, _records = group_refresh_archive
+    first = projection.resolve_scope(root, session)
+    second_peer = "223456789@chatroom"
+    second = replace(first, peer_id=second_peer)
+    inventory = SimpleNamespace(
+        scopes=(first, second), history_path=history, history_identity=bank._identity(history),
+    )
+    service = refresh_service.WechatMacRefreshService(root, key_registry=Registry(tmp_path), platform="darwin")
+    updates = []
+    monkeypatch.setattr(service, "_update", lambda _token, **values: updates.append(values))
+    monkeypatch.setattr(roster_source, "roster_source_available", lambda *_args, **_kwargs: True)
+    closed = []
+
+    def capture(_owner, _peers, **_kwargs):
+        try:
+            yield first.peer_id, snapshot(account=OWNER, peer=first.peer_id)
+            value = snapshot(account=OWNER, peer=second_peer)
+            if fault == "incomplete":
+                value["complete"] = False
+            elif fault == "other_account":
+                value["account_id"] = "wxid_other_account"
+            elif fault == "other_group":
+                value["peer_id"] = "323456789@chatroom"
+            elif fault == "archive_changed":
+                inventory.history_identity = {}
+            yield second_peer, value
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(roster_source, "iter_account_group_rosters", capture)
+    try:
+        service._capture_account_member_snapshots("synthetic-token", OWNER, inventory)
+    finally:
+        service.shutdown()
+    assert updates[-1] == {"member_snapshot": "partial"}
+    assert closed == [True]
+    repository = WechatGroupRosterRepository(root)
+    assert repository.project(OWNER, first.peer_id)["snapshot_count"] == 1
+    assert repository.project(OWNER, second_peer)["snapshot_count"] == 0
+    assert repository.project("wxid_other_account", second_peer)["snapshot_count"] == 0
+
+
+def test_account_member_capture_cancellation_stops_before_saving_the_next_group(
+    group_refresh_archive, tmp_path, monkeypatch,
+):
+    root, history, session, _records = group_refresh_archive
+    first = projection.resolve_scope(root, session)
+    second = replace(first, peer_id="223456789@chatroom")
+    inventory = SimpleNamespace(
+        scopes=(first, second), history_path=history, history_identity=bank._identity(history),
+    )
+    service = refresh_service.WechatMacRefreshService(root, key_registry=Registry(tmp_path), platform="darwin")
+    updates, closed = [], []
+    monkeypatch.setattr(service, "_update", lambda _token, **values: updates.append(values))
+    monkeypatch.setattr(roster_source, "roster_source_available", lambda *_args, **_kwargs: True)
+
+    def capture(_owner, _peers, **_kwargs):
+        try:
+            yield first.peer_id, snapshot(account=OWNER, peer=first.peer_id)
+            service._shutdown.set()
+            yield second.peer_id, snapshot(account=OWNER, peer=second.peer_id)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(roster_source, "iter_account_group_rosters", capture)
+    try:
+        with pytest.raises(refresh_service.RefreshNotice) as stopped:
+            service._capture_account_member_snapshots("synthetic-token", OWNER, inventory)
+        assert stopped.value.issue is RefreshIssue.INTERRUPTED
+    finally:
+        service.shutdown()
+    assert closed == [True] and not any("member_snapshot" in update for update in updates)
+    repository = WechatGroupRosterRepository(root)
+    assert repository.project(OWNER, first.peer_id)["snapshot_count"] == 1
+    assert repository.project(OWNER, second.peer_id)["snapshot_count"] == 0
 
 
 @pytest.mark.parametrize(

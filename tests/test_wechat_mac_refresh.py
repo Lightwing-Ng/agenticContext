@@ -1,8 +1,9 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.7.1-codex.0
+Code version: v1.7.2-codex.0
 """
 
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
@@ -359,19 +360,27 @@ def test_repeated_refresh_reports_known_conflicts_without_changing_saved_message
             database.source.update(snapshot_id="synthetic-conflicting-snapshot", main_sha256="c" * 64)
         return database
 
+    def completed_refresh():
+        token = service.start(session)["task_id"]
+        result = _wait(service, token)
+        thread = service._tasks[token]["thread"]
+        thread.join(5)
+        assert not thread.is_alive()
+        return result
+
     monkeypatch.setattr(refresh, "read_database", native_source)
     try:
-        first = _wait(service, service.start(session)["task_id"])
+        first = completed_refresh()
         assert first["state"] == "succeeded" and first["added"] == 2
         assert first["conflicts"] == first["known_conflicts"] == 0
         records[2]["message_content"] = "A different body for the same server ID"
         changed_source = True
         for attempt in range(2):
-            result = _wait(service, service.start(session)["task_id"])
+            result = completed_refresh()
             assert result["state"] == "succeeded" and result["partial"] is True
             assert result["added"] == 0 and result["total"] == 4
             assert result["conflicts"] == 1 and result["known_conflicts"] == attempt
-            with sqlite3.connect(bank.mac_recovery_bank_path(root)) as connection:
+            with closing(sqlite3.connect(bank.mac_recovery_bank_path(root))) as connection:
                 assert connection.execute("SELECT COUNT(*) FROM gaps").fetchone()[0] == 1
                 assert connection.execute("SELECT text FROM messages ORDER BY ordinal").fetchall() == [
                     ("New literal message",), (records[3]["message_content"],),
