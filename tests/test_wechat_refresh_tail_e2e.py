@@ -83,6 +83,10 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
             scope["page"] = requested_page
         url = f"http://127.0.0.1:{server.server_port}/browser?" + urlencode(scope)
         page.goto(f"{url}#{fragment}" if fragment else url)
+        key_guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if key_guide.is_visible():
+            key_guide.get_by_role("button", name="Close key setup", exact=True).click()
+            expect(key_guide).to_be_hidden()
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()

@@ -1,6 +1,6 @@
 """Store larger resource detail batches with indexed, replayable native proof.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from contextlib import closing
@@ -63,7 +63,7 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def _read(connection, conversation_id):
+def _read(connection, conversation_id, conversation_ids=None):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version not in {1, VERSION}:
         raise ValueError("Unsupported resource detail index version.")
@@ -71,13 +71,16 @@ def _read(connection, conversation_id):
     if ("policy" in columns) != (version == 2):
         raise ValueError("The resource detail index schema differs from its declared version.")
     filters = " WHERE e.conversation_id=?" if conversation_id is not None else ""
+    parameters = (conversation_id,) if conversation_id is not None else ()
+    if conversation_ids is not None:
+        filters = " WHERE e.conversation_id IN (SELECT value FROM json_each(?))"
+        parameters = (_json(conversation_ids),)
     query = (
         "SELECT e.*,c.body AS scope,s.body AS source,w.body AS witness "
         "FROM entries e LEFT JOIN scopes c ON c.id=e.scope_key "
         "LEFT JOIN sources s ON s.id=e.source_key "
         "LEFT JOIN witnesses w ON w.id=e.witness_key" + filters + " ORDER BY e.message_id"
     )
-    parameters = (conversation_id,) if conversation_id is not None else ()
     headers, scopes = {}, {}
     for count, row in enumerate(connection.execute(query, parameters), start=1):
         if count > MAX_ENTRIES:
@@ -111,7 +114,7 @@ def _read(connection, conversation_id):
         yield entry, row["projected_sha256"], row["source_key"]
 
 
-def indexed_entries(path, identity, *, conversation_id=None):
+def indexed_entries(path, identity, *, conversation_id=None, conversation_ids=None):
     """Read only the selected scope while checking the immutable file pin."""
     if identity is None:
         return
@@ -119,7 +122,7 @@ def indexed_entries(path, identity, *, conversation_id=None):
         raise ValueError("Resource detail index changed before reading.")
     with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
-        yield from _read(connection, conversation_id)
+        yield from _read(connection, conversation_id, conversation_ids)
     if index_identity(path) != identity:
         raise ValueError("Resource detail index changed during validation.")
 

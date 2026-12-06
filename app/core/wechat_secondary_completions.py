@@ -1,6 +1,6 @@
 """Stage and read evidence-checked message completions in one derived SQL catalog.
 
-Code version: v1.3.3-codex.0
+Code version: v1.5.0-codex.0
 
 Original history, resource catalogs, account boundaries, and recovery-bank pins
 remain unchanged. Strategies produce either exact resource-row replacements or
@@ -54,7 +54,7 @@ from .wechat_resource_sender_evidence import (
 from .wechat_text import native_components_text
 
 
-CODE_VERSION = "v1.3.2-codex.0"
+CODE_VERSION = "v1.5.0-codex.0"
 PROOF_VERSION = "v1.0.0-codex.0"
 VERSION = PROOF_VERSION
 FILENAME = "secondary_message_completions.sqlite3"
@@ -79,6 +79,8 @@ COLUMNS = (
 CONVERSATION_COLUMNS = tuple(bank.legacy._CONVERSATION_COLUMNS)
 _SQL = re.compile(r"(?:(?:main|temp)\.)?[A-Za-z_][A-Za-z0-9_]*")
 _CACHE = {}
+_MAX_VALIDATION_GENERATIONS = 128
+_MAX_VALIDATED_SCOPES = 4096
 _VALIDATING = {}
 _LOCK = RLock()
 _FULL_VALIDATION_POOL = Lock()
@@ -1413,9 +1415,11 @@ def _validate_entries(
     operation=None,
     validate_append_uniqueness=True,
     rowid_range=None,
+    snapshots=None,
 ):
     register_json_codec(derived)
-    snapshots = _snapshot_resolver(history, catalog)
+    if snapshots is None:
+        snapshots = _snapshot_resolver(history, catalog)
     filters, parameters = [], []
     if conversation_id is not None:
         filters.append("conversation_id=?")
@@ -1443,6 +1447,7 @@ def _validate_entries(
         ).fetchone()
         if (
             stored is None
+            or stored["conversation_id"] != entry["conversation_id"]
             or _sha(_decoded_message(stored)) != entry["projected_sha256"]
         ):
             raise ValueError("A derived completion changed its projected message.")
@@ -1475,6 +1480,8 @@ def _validate_entries(
             raise ValueError("A derived native witness changed.")
         event = {**sources[entry["source_key"]], **message}
         conversation = load_json_cell(entry["conversation_row"])
+        if conversation["id"] != entry["conversation_id"]:
+            raise ValueError("A completion entry changed its conversation.")
         if entry["operation"] == "replace":
             original = load_json_cell(entry["original_row"])
             actual = catalog.execute(
@@ -1525,6 +1532,12 @@ def _validate_entries(
         else:
             raise ValueError("Unsupported derived message completion operation.")
 
+    if rowid_range is None and operation is None:
+        message_count = derived.execute(
+            "SELECT count(*) FROM messages" + condition, parameters
+        ).fetchone()[0]
+        if message_count != validated_count:
+            raise ValueError("The completion catalog contains unpaired projected messages.")
     if progress is not None:
         progress(validated_count)
     return validated_count
@@ -1611,6 +1624,8 @@ def _validate_parallel_completion_entries(derived, inputs):
     ))
     if workers < 2:
         return False
+    if derived.execute("SELECT count(*) FROM messages").fetchone()[0] != total:
+        raise ValueError("The completion catalog contains unpaired projected messages.")
     while not _FULL_VALIDATION_POOL.acquire(timeout=0.25):
         _check_validation_shutdown()
         inputs.require_current()
@@ -1655,51 +1670,91 @@ def _validate_parallel_completion_entries(derived, inputs):
         _FULL_VALIDATION_POOL.release()
 
 
+def _cache_validation(key, value):
+    """Retain recently published proofs without evicting every other generation."""
+    _CACHE.pop(key, None)
+    _CACHE[key] = value
+    if len(_CACHE) > _MAX_VALIDATION_GENERATIONS:
+        _CACHE.pop(next(iter(_CACHE)))
+
+
+def _validate_completion_scopes(derived, history, catalog, inputs, full_key, conversation_ids):
+    """Replay populated scopes once per immutable generation and share source setup."""
+    scopes = []
+    for scope, has_entry, has_message in derived.execute(
+        "SELECT s.value, EXISTS(SELECT 1 FROM entries WHERE conversation_id=s.value),"
+        " EXISTS(SELECT 1 FROM messages WHERE conversation_id=s.value) FROM json_each(?) s",
+        (_json(list(dict.fromkeys(conversation_ids))),),
+    ):
+        if has_entry != has_message:
+            raise ValueError("A completion conversation has unpaired entries or projected messages.")
+        if has_entry:
+            scopes.append(scope)
+
+    scoped_key = (full_key, _json(inputs.relocation))
+    with _LOCK:
+        if full_key in _CACHE:
+            return scopes
+        previous = _CACHE.get(scoped_key, {})
+        missing = [scope for scope in scopes if scope not in previous]
+    if missing:
+        snapshots = _snapshot_resolver(history, catalog)
+        for scope in missing:
+            _check_validation_shutdown()
+            inputs.require_current()
+            _validate_entries(derived, history, catalog, conversation_id=scope, snapshots=snapshots)
+        inputs.require_current()
+        with _LOCK:
+            previous = _CACHE.get(scoped_key, {})
+            previous.update(dict.fromkeys(missing))
+            while len(previous) > _MAX_VALIDATED_SCOPES:
+                previous.pop(next(iter(previous)))
+            _cache_validation(scoped_key, previous)
+    return scopes
+
+
 def _validate_completion_catalog(
     derived, history, catalog, *, target, history_path, target_identity, pins, relocation,
-    conversation_id=None,
+    conversation_ids=None,
 ):
-    """Share one full validation per pin while keeping scoped reads independent."""
+    """Return active input scopes only after their source evidence has been validated."""
     inputs = _CompletionValidationInputs(
         target.absolute(), history_path.absolute(), target_identity, pins, relocation,
     )
     inputs.require_current()
-    key = _validation_cache_key(target, target_identity, pins, conversation_id)
-    full_key = _validation_cache_key(target, target_identity, pins)
+    key = _validation_cache_key(target, target_identity, pins)
+    if conversation_ids is not None:
+        return _validate_completion_scopes(derived, history, catalog, inputs, key, conversation_ids)
     pending_key = (key, _json(relocation))
     future = None
     with _LOCK:
-        if key in _CACHE or full_key in _CACHE:
-            return
-        if conversation_id is None:
-            future = _VALIDATING.get(pending_key)
-            if future is None:
-                _VALIDATING[pending_key] = Future()
+        if key in _CACHE:
+            return (None,)
+        future = _VALIDATING.get(pending_key)
+        if future is None:
+            _VALIDATING[pending_key] = Future()
     if future is not None:
         inputs.require_current()
         future.result()
         inputs.require_current()
-        return
+        return (None,)
     try:
         inputs.require_current()
-        parallel = conversation_id is None and _validate_parallel_completion_entries(derived, inputs)
+        parallel = _validate_parallel_completion_entries(derived, inputs)
         if not parallel:
             inputs.require_current()
-            _validate_entries(derived, history, catalog, conversation_id=conversation_id)
+            _validate_entries(derived, history, catalog)
         inputs.require_current()
         with _LOCK:
-            if len(_CACHE) > 128:
-                _CACHE.clear()
-            _CACHE[key] = True
+            _cache_validation(key, True)
     except BaseException as error:
-        if conversation_id is None:
-            with _LOCK:
-                _VALIDATING.pop(pending_key).set_exception(error)
+        with _LOCK:
+            _VALIDATING.pop(pending_key).set_exception(error)
         raise
     else:
-        if conversation_id is None:
-            with _LOCK:
-                _VALIDATING.pop(pending_key).set_result(None)
+        with _LOCK:
+            _VALIDATING.pop(pending_key).set_result(None)
+        return (None,)
 
 
 def publish_secondary_message_completions(
@@ -1788,9 +1843,7 @@ def _validation_cache_key(path, identity, pins, conversation_id=None):
 
 def _remember_validation(path, identity, pins):
     with _LOCK:
-        if len(_CACHE) > 128:
-            _CACHE.clear()
-        _CACHE[_validation_cache_key(path, identity, pins)] = True
+        _cache_validation(_validation_cache_key(path, identity, pins), True)
 
 
 def _compaction_inputs(history_path):
@@ -2635,7 +2688,8 @@ def _summary_boundary(connection, conversation_id, previous_clock, *, newest):
 
 
 def attach_secondary_message_completions(
-    connection, history_path, conversation_table, message_table, *, conversation_id=None
+    connection, history_path, conversation_table, message_table, *, conversation_id=None,
+    conversation_ids=None,
 ):
     """Apply validated rows in SQL before paging, search, export, or event grouping."""
     history_path = Path(history_path)
@@ -2658,10 +2712,12 @@ def attach_secondary_message_completions(
         ):
             if not _matches_read_pins(derived, history_path, pins):
                 return conversation_table, message_table, "stale"
-            _validate_completion_catalog(
+            if conversation_id is not None and conversation_ids is None:
+                conversation_ids = (conversation_id,)
+            scopes = _validate_completion_catalog(
                 derived, history, catalog, target=target, history_path=history_path,
                 target_identity=target_identity, pins=pins, relocation=relocation,
-                conversation_id=conversation_id,
+                conversation_ids=conversation_ids,
             )
         attached = {
             row[1]: row[2] for row in connection.execute("PRAGMA database_list")
@@ -2683,7 +2739,8 @@ def attach_secondary_message_completions(
         from .wechat_completion_selection import BoundedActiveSelection
 
         with BoundedActiveSelection(connection, message_table) as active_selection:
-            active_selection.insert_browser_active_ids(conversation_id=conversation_id or None)
+            for scope in scopes:
+                active_selection.insert_browser_active_ids(conversation_id=scope)
         connection.execute("DROP VIEW IF EXISTS temp." + MESSAGE_TABLE)
         columns = ",".join('b."' + column + '"' for column in COLUMNS)
         projected = ",".join(

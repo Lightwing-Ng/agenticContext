@@ -1,4 +1,4 @@
-/* Code version: v1.4.0-codex.0 */
+/* Code version: v1.5.1-codex.0 */
 
 (function initializeWechatReadPage() {
     "use strict";
@@ -21,6 +21,8 @@
     const keepAccountPreview = root.dataset.wechatReadAccountPreview === "true";
     const primaryArchivePreview = root.dataset.wechatReadPrimaryPreview === "true";
     const signedAccountPreview = keepAccountPreview && !primaryArchivePreview;
+    const accountSearch = root.dataset.wechatAccountSearch === "true";
+    let searchResubscribed = false;
     let stopped = false;
     let reads = 0;
     let statusUrl = root.dataset.statusUrl;
@@ -95,13 +97,14 @@
             return;
         }
         const previous = window.history.state;
-        if (previous && typeof previous === "object" && previous[guardKey]?.url === originalUrl) {
-            fail("Saved records are still being checked. Try loading this view again.");
+        const guard = previous?.[guardKey];
+        if (guard?.url === originalUrl && (snapshot.expired || !guard.expired)) {
+            fail("Saved records are still being checked. Try loading this view again.", keepAccountPreview);
             return;
         }
         window.history.replaceState({
             ...(previous && typeof previous === "object" ? previous : {}),
-            [guardKey]: { url: originalUrl, task_id: snapshot.task_id, generation: snapshot.generation },
+            [guardKey]: { url: originalUrl, task_id: snapshot.task_id, generation: snapshot.generation, expired: Boolean(snapshot.expired) },
         }, "", originalUrl);
         stopped = true;
         resumable = false;
@@ -147,14 +150,18 @@
         const run = ++pollRun;
         let outageStart;
         while (!stopped && run === pollRun && window.location.href === originalUrl
-            && (signedAccountPreview || reads < 1_800)) {
+            && (signedAccountPreview || accountSearch || reads < 1_800)) {
             reads += 1;
             try {
                 const { status, ok, snapshot } = await requestTask(statusUrl);
                 if (stopped || run !== pollRun || window.location.href !== originalUrl) return;
                 if (status === 404) {
                     retryUrl = "";
-                    fail("The saved-view task expired. Try loading this view again.", true);
+                    if (accountSearch) {
+                        ready({ task_id: root.dataset.taskId, generation: Number(root.dataset.generation), expired: true });
+                    } else {
+                        fail("The saved-view task expired. Try loading this view again.", true);
+                    }
                     return;
                 }
                 if (!ok) throw new Error("The saved-view status is unavailable.");
@@ -163,9 +170,10 @@
                     return;
                 }
                 if (snapshot.state === "succeeded") { ready(snapshot); return; }
-                if (signedAccountPreview && snapshot.state === "failed"
+                if ((signedAccountPreview || (accountSearch && !searchResubscribed)) && snapshot.state === "failed"
                     && snapshot.reason === "source_generation_changed" && retryUrl) {
                     if (!await subscribeToCurrentSource(run)) return;
+                    searchResubscribed = true;
                 } else if (snapshot.state !== "running") {
                     fail(snapshot.message || "Saved records could not be checked. Try again.",
                         keepAccountPreview && snapshot.state === "failed");

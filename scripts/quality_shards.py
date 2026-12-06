@@ -1,6 +1,6 @@
 """Partition offline tests and verify complete, fresh branch-coverage artifacts.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+from xml.etree import ElementTree
 
 
 SHARD_COUNT = 8
@@ -28,6 +29,16 @@ SHARD_ENV = "AGENTIC_CONTEXT_TEST_SHARD"
 COUNT_ENV = "AGENTIC_CONTEXT_TEST_SHARD_COUNT"
 CONTEXT_KEYS = ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_OS")
 COVERAGE_CONFIG = "[run]\nbranch = True\nsource = app\nrelative_files = True\n"
+PROGRESS_BOUNDARY_CASES = {
+    "tests/test_sidebar_e2e.py": (
+        "test_cache_progress_reuses_training_track_and_lifecycle[1024-no-preference]",
+        "test_cache_progress_reuses_training_track_and_lifecycle[390-reduce]",
+    ),
+    "tests/test_cache_activity_e2e.py": (
+        "test_cache_activity_progress_follows_discovery_and_count_changes[no-preference]",
+        "test_cache_activity_progress_follows_discovery_and_count_changes[reduce]",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -142,6 +153,25 @@ def _validate_pytest_arguments(arguments: list[str]) -> str:
     return marker
 
 
+def _verify_progress_boundary_cases(report: Path, required: set[tuple[str, str]]) -> None:
+    """Require the progress cases to pass in the ordinary shard run."""
+    try:
+        suite = ElementTree.parse(report)
+    except (OSError, ElementTree.ParseError) as error:
+        raise ValueError("The shard did not produce a readable task progress test report.") from error
+    passed = set()
+    for case in suite.iter("testcase"):
+        identity = (case.get("file", "").replace("\\", "/"), case.get("name", ""))
+        if identity not in required:
+            continue
+        if identity in passed or any(result.tag in {"failure", "error", "skipped"} for result in case):
+            raise ValueError(f"Expected one passing task progress test: {'::'.join(identity)}")
+        passed.add(identity)
+    if missing := required - passed:
+        names = ", ".join("::".join(identity) for identity in sorted(missing))
+        raise ValueError(f"Required task progress tests are missing from the shard report: {names}")
+
+
 def run_shard(root: Path, arguments: list[str]) -> int:
     shard = shard_from_environment(dict(os.environ))
     if shard is None:
@@ -149,7 +179,10 @@ def run_shard(root: Path, arguments: list[str]) -> int:
     context = run_context(dict(os.environ))
     marker = _validate_pytest_arguments(arguments)
     inventory = test_inventory(root)
+    if missing := PROGRESS_BOUNDARY_CASES.keys() - {item["path"] for item in inventory}:
+        raise ValueError(f"Required task progress test files are missing: {', '.join(sorted(missing))}")
     selected = partition(inventory)[shard.index - 1]
+    required = {(path, case) for path in selected for case in PROGRESS_BOUNDARY_CASES.get(path, ())}
     bundle = root / "test-results" / f"quality-shard-{shard.index}"
     if bundle.exists():
         raise ValueError("Use a fresh checkout/output directory for each quality-shard attempt.")
@@ -158,6 +191,9 @@ def run_shard(root: Path, arguments: list[str]) -> int:
     configuration.write_text(COVERAGE_CONFIG, encoding="utf-8")
     coverage_file = bundle / "coverage.data"
     report = root / "test-results/coverage.json"
+    progress_report = bundle / "task-progress.xml"
+    # The xunit1 file attribute ties each outcome to its test module on both platforms.
+    progress_arguments = ["-o", "junit_family=xunit1", f"--junitxml={progress_report}"] if required else []
     started = time.time_ns()
     environment = {**os.environ, "COVERAGE_FILE": str(coverage_file), "PYTHONDONTWRITEBYTECODE": "1"}
     # Nested launcher contract tests must exercise their default full-run behavior.
@@ -165,7 +201,7 @@ def run_shard(root: Path, arguments: list[str]) -> int:
     environment.pop(COUNT_ENV, None)
     print(f"Quality shard {shard.index}/{shard.count}: {len(selected)} test files", flush=True)
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", *arguments, f"--cov-config={configuration}", *selected],
+        [sys.executable, "-m", "pytest", *arguments, f"--cov-config={configuration}", *progress_arguments, *selected],
         cwd=root,
         env=environment,
         check=False,
@@ -176,6 +212,9 @@ def run_shard(root: Path, arguments: list[str]) -> int:
         raise ValueError("The successful shard did not produce fresh coverage data and JSON.")
     if test_inventory(root) != inventory:
         raise ValueError("Test files changed while their shard was running.")
+    if required:
+        _verify_progress_boundary_cases(progress_report, required)
+        print(f"Verified {len(required)} required task progress tests.", flush=True)
     shutil.copyfile(report, bundle / "coverage.json")
     manifest = {
         "version": 1,

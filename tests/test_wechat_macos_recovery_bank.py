@@ -1,10 +1,11 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.1.2-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime
 import hashlib
 import json
 import sqlite3
@@ -229,6 +230,146 @@ def _detail(fixture, session):
     return WechatArchiveRepository(fixture.root).query(
         session=session, persist_event_cache=False
     )
+
+
+@pytest.fixture
+def new_group_packet(bank_archive):
+    from app.core import wechat_mac_group_discovery as discovery
+
+    fixture = bank_archive
+    peer = "987654321@chatroom"
+    with closing(sqlite3.connect(fixture.history)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        partition = connection.execute("SELECT id FROM partitions").fetchone()[0]
+        anchors = []
+        for session, original_peer, peer_row, sender, sender_row in (
+            (fixture.direct_session, PEER, 2, PEER, 2),
+            (fixture.group_session, ROOM, 10, OWNER, 1),
+        ):
+            row = connection.execute(
+                "SELECT * FROM messages WHERE conversation_id=? ORDER BY ordinal LIMIT 1", (session,),
+            ).fetchone()
+            clock = int(datetime.fromisoformat(row["timestamp_value"]).timestamp())
+            provenance = json.loads(row["provenance"])
+            provenance["unix_timestamp"] = clock
+            direction = "sent" if sender == OWNER else "received"
+            connection.execute(
+                "UPDATE messages SET sender_id=?,sender_label=?,direction=?,provenance=? WHERE id=?",
+                (sender, sender, direction, json.dumps(provenance), row["id"]),
+            )
+            anchors.append({
+                "archive_message_id": row["id"], "peer_id": original_peer,
+                "peer_proof": _proof(peer_row, original_peer, is_session=1),
+                "server_id": provenance["server_id"], "message_type": 1,
+                "create_time": clock, "direction": direction, "sender_id": sender,
+                "text_sha256": _hash(row["text"]), "table": projection._table(original_peer),
+                "local_id": 1, "content_sha256": _hash(row["text"]),
+                "real_sender_id": sender_row,
+                "sender_proof": _proof(sender_row, sender, is_session=0 if sender == OWNER else 1),
+            })
+    packet = deepcopy(fixture.group)
+    packet.update(
+        session_id="wechat:" + _identifier(partition, peer), peer_id=peer, anchors=[],
+        peer_proof=_proof(11, peer, is_session=1), messages=packet["messages"][:1],
+    )
+    def group_source(relative, table):
+        result = dict(
+            packet["source"], database_relative_path=relative, table=table,
+            source_id="macos-refresh-" + _hash(f"{OWNER}\0{relative}")[:32],
+            snapshot_id="committed-" + _hash(packet["source"]["main_sha256"] + packet["source"]["wal_sha256"]),
+        )
+        result.pop("account_directory", None)
+        return result
+
+    message_source = group_source(packet["source"]["database_relative_path"], projection._table(peer))
+    packet["source"] = dict(message_source, account_directory=OWNER + "_abcd")
+    packet["account_binding"] = {
+        "schema_version": 2, "account_id": OWNER,
+        "account_directory": packet["source"]["account_directory"],
+        "owner_proof": _proof(1, OWNER),
+        "source": {field: packet["source"][field] for field in projection._SOURCE_BINDING_FIELDS},
+        "anchors": anchors,
+    }
+    session_row = dict(
+        session_rowid=5, peer_id=peer, name_rowid=8, name_peer_id=peer, last_timestamp=1_700_000_020,
+    )
+    contact_row = dict(
+        room_id=7, peer_id=peer, title="Authenticated new group", is_in_chat_room=1,
+        delete_flag=0, name_rowid=7, name_peer_id=peer,
+        roster_owner=OWNER, membership_sha256="f" * 64,
+    )
+    proof = {
+        "schema_version": 1, "account_directory": packet["source"]["account_directory"],
+        "session": discovery._evidence(session_row, group_source(discovery._SESSION_PATH, "SessionTable"), "none"),
+        "contact": discovery._evidence(contact_row, group_source(discovery._CONTACT_PATH, "chat_room"), "none"),
+        "message": {
+            "source": message_source, "owner_proof": packet["account_binding"]["owner_proof"],
+            "peer_proof": packet["peer_proof"], "wal_tail_status": "none",
+        },
+    }
+    packet["new_conversation"] = {"schema_version": 1, "partition_id": partition, "discovery": proof}
+    return fixture, packet
+
+
+def test_bank_publishes_new_group_only_to_the_verified_owners_timeline(new_group_packet):
+    fixture, packet = new_group_packet
+    session = packet["session_id"]
+    before = fixture.history.read_bytes()
+    with pytest.raises(projection.RefreshNotice):
+        projection.resolve_scope(fixture.root, session)
+    assert _publish(fixture, packets=[packet])["added"] == 1
+    assert fixture.history.read_bytes() == before
+    scope = projection.resolve_scope(fixture.root, session)
+    assert scope == projection.ConversationScope(session, OWNER, packet["peer_id"], "group", True)
+
+    repository = WechatArchiveRepository(fixture.root)
+    account = "account:" + OWNER
+    listing = repository.query(account=account, kind="group", persist_event_cache=False)
+    assert {row["id"]: row["title"] for row in listing["conversations"]}[session] == "Authenticated new group"
+    detail = repository.query(account=account, kind="group", session=session, persist_event_cache=False)
+    assert detail["current"]["title"] == "Authenticated new group"
+    assert [row["text"] for row in detail["messages"]] == [packet["messages"][0]["text"]]
+    assert repository.query(account="account:wxid_other", session=session, persist_event_cache=False)["current"] is None
+    assert repository.query(account=account, kind="direct", session=session, persist_event_cache=False)["current"] is None
+    assert _publish(fixture, packets=[packet], name="replay")["added"] == 0
+    assert fixture.history.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["missing", "partition", "discovery", "account_binding", "owner_witness", "owner_row"])
+def test_bank_refuses_new_group_when_any_native_proof_is_missing(new_group_packet, change):
+    fixture, packet = new_group_packet
+    if change == "missing":
+        packet.pop("new_conversation")
+    elif change == "partition":
+        packet["new_conversation"]["partition_id"] = "ios-" + "f" * 32
+    elif change == "discovery":
+        packet["new_conversation"]["discovery"]["session"]["row"]["peer_id"] = ROOM
+    elif change == "account_binding":
+        packet["account_binding"]["schema_version"] = 1
+    elif change == "owner_row":
+        packet["new_conversation"]["discovery"]["message"]["owner_proof"] = _proof(9, OWNER)
+    else:
+        packet["account_binding"]["anchors"].pop()
+    before = fixture.history.read_bytes()
+    with pytest.raises(ValueError):
+        _stage(fixture, packets=[packet])
+    assert not fixture.bank_path.exists()
+    assert fixture.history.read_bytes() == before
+
+
+def test_bank_does_not_create_a_second_group_for_an_existing_account_peer(new_group_packet):
+    fixture, packet = new_group_packet
+    with closing(sqlite3.connect(fixture.history)) as connection, connection:
+        connection.execute(
+            "INSERT INTO conversations SELECT ?,partition_id,account_key,?,title,kind,"
+            "0,0,0,'','','' FROM conversations WHERE id=?",
+            ("wechat:" + _hash("independently archived group"), packet["peer_id"], fixture.group_session),
+        )
+    before = fixture.history.read_bytes()
+    with pytest.raises(ValueError, match="conflicts with its canonical archive scope"):
+        _stage(fixture, packets=[packet])
+    assert not fixture.bank_path.exists()
+    assert fixture.history.read_bytes() == before
 
 
 def test_bank_adds_authenticated_direct_and_group_events_without_changing_history(

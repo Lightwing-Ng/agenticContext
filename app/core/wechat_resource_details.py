@@ -1,6 +1,6 @@
 """Apply bounded, authenticated resource details without rewriting source catalogs.
 
-Code version: v1.9.0-codex.0
+Code version: v1.10.0-codex.0
 """
 
 from contextlib import contextmanager
@@ -838,6 +838,7 @@ def _indexed_detail_superseded(current, entry):
 
 def attach_resource_details(
     connection, history_path, conversation_table, message_table, *, conversation_id=None,
+    conversation_ids=None,
 ):
     """Apply verified replacements before SQL paging, search and session exports."""
     if (
@@ -890,10 +891,14 @@ def attach_resource_details(
                 raise ValueError("The stored native proof no longer yields its reviewed details.")
             replacements.append(projected)
 
+        selected = set(conversation_ids) if conversation_ids is not None else None
         for entry in entries:
-            if conversation_id is None or entry["conversation"]["id"] == conversation_id:
+            scope = entry["conversation"]["id"]
+            if (conversation_id is None or scope == conversation_id) and (selected is None or scope in selected):
                 replay(entry)
-        for entry, projected_sha, source_key in indexed_entries(indexed, index_pin, conversation_id=conversation_id):
+        for entry, projected_sha, source_key in indexed_entries(
+            indexed, index_pin, conversation_id=conversation_id, conversation_ids=conversation_ids,
+        ):
             replay(entry, projected_sha, source_key)
         if registry_identity(history_path) != identity or index_identity(indexed) != index_pin:
             raise ValueError("Resource detail inputs changed during validation.")

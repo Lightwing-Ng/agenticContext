@@ -1,6 +1,6 @@
 """Stream one complete source-scoped WeChat timeline from pinned local inputs.
 
-Code version: v1.7.0-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from __future__ import annotations
@@ -307,7 +307,15 @@ class WechatSessionExport:
             self.message_table = canonical_message_table(
                 self.connection, messages, events
             )
+            from .wechat_peer_history import peer_history_timeline
+
+            canonical = self.message_table
+            self.message_table = peer_history_timeline(self.connection, canonical, self.conversation)
             self.conversation["message_count"] = events["display_count"]
+            if self.message_table != canonical:
+                self.conversation["message_count"] = self.connection.execute(
+                    f"SELECT COUNT(*) FROM {self.message_table} WHERE conversation_id=?", (session_id,)
+                ).fetchone()[0]
             self._prepare_viewer_names(local_store_root)
             self._check_sources()
         except BaseException:

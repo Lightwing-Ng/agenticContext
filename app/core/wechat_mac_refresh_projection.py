@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.13.2-codex.0
+Code version: v1.14.1-codex.0
 """
 
 from __future__ import annotations
@@ -100,6 +100,7 @@ class ConversationScope:
     account_id: str
     peer_id: str
     kind: str
+    recovery_group: bool = False
 
 
 class ConversationComparison:
@@ -242,14 +243,25 @@ def resolve_scope(local_store_root, session_id):
         raise RefreshNotice(RefreshIssue.INVALID_CONVERSATION)
     path = wechat_archive_path(local_store_root)
     bank._identity(path)
-    with sqlite3.connect(
+    with closing(sqlite3.connect(
         path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
-    ) as history:
+    )) as history:
+        history.row_factory = sqlite3.Row
         row = history.execute(
             "SELECT c.account_key,c.peer_id,c.kind,p.account_id,p.account_key "
             "FROM conversations c JOIN partitions p ON p.id=c.partition_id WHERE c.id=?",
             (session_id,),
         ).fetchone()
+        if row is None:
+            try:
+                group = bank.recovered_group_scope(history, path, session_id)
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                raise RefreshNotice(RefreshIssue.INVALID_CONVERSATION) from None
+            if group is not None:
+                return ConversationScope(
+                    session_id, group["account_key"].removeprefix("account:"),
+                    group["peer_id"], "group", recovery_group=True,
+                )
     if (
         row is None
         or row[2] not in {"direct", "group"}
@@ -1051,6 +1063,7 @@ def prepare_packet(
     comparison=None,
     projection_executor=None,
     projection_in_flight=_PROJECTION_IN_FLIGHT,
+    new_group_proof=None,
     _window=None,
     _local_anchor_pool=None,
 ):
@@ -1083,6 +1096,13 @@ def prepare_packet(
         "anchors": [],
         "messages": [],
     }
+    if new_group_proof is not None:
+        owner_hash = hashlib.md5(scope.account_id.encode(), usedforsecurity=False).hexdigest()
+        packet["new_conversation"] = {
+            "schema_version": 1,
+            "partition_id": "ios-" + owner_hash,
+            "discovery": deepcopy(new_group_proof),
+        }
     history_path = wechat_archive_path(local_store_root)
     if comparison is not None:
         comparison.require_current(history_path, scope)
@@ -1199,7 +1219,11 @@ def prepare_packet(
             if comparison is not None:
                 comparison.require_current(history_path, scope)
             return None, counts
-        if len(local_anchors) >= 2:
+        if scope.recovery_group and new_group_proof is None:
+            raise SourceAccountBindingUnavailable(
+                "The recovery-only group needs current native session and contact proof."
+            )
+        if len(local_anchors) >= 2 and new_group_proof is None:
             packet["anchors"] = [
                 {
                     field: anchor[field]
@@ -1329,6 +1353,7 @@ def iter_prepare_packets(
     comparison=None,
     projection_executor=None,
     projection_in_flight=_PROJECTION_IN_FLIGHT,
+    new_group_proof=None,
     _native_count=None,
     _selected_local_ids=None,
     _anchor_local_ids=(),
@@ -1393,6 +1418,7 @@ def iter_prepare_packets(
             comparison=comparison,
             projection_executor=projection_executor,
             projection_in_flight=projection_in_flight,
+            new_group_proof=new_group_proof,
             _window=window,
             _local_anchor_pool=anchors,
         )

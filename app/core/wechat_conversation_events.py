@@ -1,6 +1,6 @@
 """Retain source occurrences while projecting proven same-session text events.
 
-Code version: v1.10.0-codex.0
+Code version: v1.11.0-codex.0
 """
 
 from __future__ import annotations
@@ -130,7 +130,7 @@ def _identity(path, *, optional=False):
     }
 
 
-def _inputs(repository, history_identity=None):
+def _inputs(repository, history_identity=None, *, require_contacts=True):
     history = repository.path
     actual = _identity(history)
     if history_identity is not None and any(
@@ -138,7 +138,7 @@ def _inputs(repository, history_identity=None):
     ):
         raise ValueError("The history changed before event projection.")
     contacts = history.with_name("contacts.sqlite3")
-    contact_identity = _identity(contacts)
+    contact_identity = _identity(contacts, optional=not require_contacts)
     # Validate original paths before canonicalizing keys; resolving first hides symlinks.
     result = {str(history.resolve()): actual, str(contacts.resolve()): contact_identity}
     resource = history.with_name("resource_references.sqlite3")
@@ -1091,7 +1091,25 @@ def _cached_summary(path, fingerprint, identity):
         return summary
 
 
-def cache_only_summaries(repository, history_identity=None):
+def search_count_fingerprint(repository, sessions):
+    """Pin present and missing count files for every chat matched by a search."""
+    directory = _directory(repository)
+    if directory.is_symlink():
+        raise ValueError("Conversation proofs must remain local.")
+    digest = hashlib.sha256()
+    for session in sessions:
+        path = _cache_path(repository, session)
+        try:
+            state = _identity(path, optional=True)
+        except ValueError:
+            state = "unavailable"
+        digest.update(_json((session, state)).encode())
+    if directory.is_symlink():
+        raise ValueError("Conversation proofs must remain local.")
+    return digest.hexdigest()
+
+
+def cache_only_summaries(repository, history_identity=None, *, sessions=None):
     """Read already-published counts only; never scan another conversation."""
     try:
         inputs = _inputs(repository, history_identity)
@@ -1101,7 +1119,10 @@ def cache_only_summaries(repository, history_identity=None):
             return {}
         result = {}
         scanned_bytes = 0
-        for path in directory.glob("*.json"):
+        paths = directory.glob("*.json") if sessions is None else (
+            _cache_path(repository, session) for session in sessions
+        )
+        for path in paths:
             try:
                 identity = _identity(path)
             except (OSError, ValueError):
@@ -1117,7 +1138,7 @@ def cache_only_summaries(repository, history_identity=None):
                 summary = _cached_summary(path, fingerprint, identity)
             except (OSError, ValueError):
                 continue
-            if summary is not None:
+            if summary is not None and (sessions is None or summary[0] == "wechat:" + path.stem):
                 result[summary[0]] = summary[1]
         return result if _inputs(repository, history_identity) == inputs else {}
     except (OSError, ValueError, TypeError):

@@ -5,13 +5,14 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.26.4-codex.0
+# Code version: v1.28.1-codex.0
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
 import re
+import sqlite3
 import time
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -228,6 +229,7 @@ def serialize_prompt_item(item) -> dict[str, Any]:
 
 def register_local_resource_routes(app: Flask, context: LocalResourceRouteContext) -> None:
     """Register the Local resources pages, media transport, and prompt API."""
+    from app.web import wechat_key_guide
     from app.core.storage import (
         ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService, WechatReadSourceChanged,
         account_summary_page_pin, account_summary_pin, read_account_summary, read_primary_account_summary,
@@ -262,7 +264,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     def primary_scoped_page(parameters):
         return read_primary_account_summary(
             root, account=parameters["account"], sort=parameters["sort"], page=parameters["page"],
-            chat_kind=parameters["chat_kind"],
+            chat_kind=parameters["chat_kind"], query=parameters["query"],
         )
 
     def await_scoped_page(parameters):
@@ -501,6 +503,35 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
         response.call_on_close(items.close)
         return response
 
+    @blueprint.get("/browser/wechat/conversations/<session>/notices")
+    def wechat_conversation_notices(session: str):
+        """Read a single page of saved notices only when the conversation link is opened."""
+        from app.core.storage import NoticeHistoryChanged, NoticeSourcesPending, notice_history
+
+        page, error, status = None, "", 200
+        full = request.args.get("full") == "1"
+        try:
+            page = notice_history(
+                root, session, before=request.args.get("before", ""),
+                snapshot=request.args.get("snapshot", ""), full=full,
+            )
+            if page is None:
+                error, status = "This conversation could not be found.", 404
+        except NoticeSourcesPending:
+            error, status = "This conversation requires supplemental source verification.", 503
+        except NoticeHistoryChanged:
+            error, status = "The archive changed. Open the latest notices to continue.", 409
+        except ValueError:
+            error, status = "This notice history link is invalid.", 400
+        except (sqlite3.Error, OSError):
+            error, status = "Saved notices are temporarily unavailable.", 503
+        response = app.make_response((render_template(
+            "wechat_notice_history.html", notice_page=page, error=error, status=status,
+            session=session, full=full, version=APP_VERSION,
+        ), status))
+        response.cache_control.no_store = True
+        return response
+
     @blueprint.get("/browser/wechat/messages/<message_id>")
     def wechat_message_source(message_id: str):
         """Open the exact source message, including its original account and page."""
@@ -595,16 +626,19 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                         "message": "Saved records are changing. Try loading this view again.",
                         "status_url": "", "retry_url": "",
                     }
+                account_search = bool(filters["account"] and filters["q"] and not filters["session"])
                 if (
                     text_page is None
                     and (
                         wechat_read_job["state"] == "running"
-                        or (scoped and wechat_read_job["state"] == "failed")
+                        or ((scoped or account_search) and wechat_read_job["state"] == "failed")
                     )
                     and not filters["session"]
-                    and not filters["q"]
+                    and (not filters["q"] or account_search)
                 ):
-                    if scoped:
+                    if account_search:
+                        preview = primary_scoped_page(parameters)
+                    elif scoped:
                         preview = scoped_page(parameters, previous=True)
                         if preview is None:
                             primary_preview = primary_scoped_page(parameters)
@@ -617,10 +651,10 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                             root, account=filters["account"], chat_kind=filters["chat_kind"],
                             sort=filters["sort"], page=filters["page"], previous_snapshot=True,
                         )
-                    if preview is not None and (preview.sessions or wechat_read_job["state"] == "running"):
+                    if preview is not None and (account_search or preview.sessions or wechat_read_job["state"] == "running"):
                         text_page = preview
                         wechat_read_preview = True
-                        wechat_read_account_preview = scoped and bool(preview.sessions)
+                        wechat_read_account_preview = account_search or (scoped and bool(preview.sessions))
                 if text_page is None:
                     text_page = ChatHistoryPage(
                         items=(), total_count=0, conversation_count=0,
@@ -732,6 +766,29 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                 filters["account"], text_page.messaging,
             )
         date_display = current_date_display()
+        key_guide = None
+        if (
+            is_loopback_address(request.remote_addr)
+            and filters["view"] == "text"
+            and filters["source"] == "wechat"
+            and not wechat_read_job
+        ):
+            messaging = text_page.messaging if text_page is not None else {}
+            account_ids = tuple(
+                account["key"].removeprefix("account:")
+                for account in (messaging or {}).get("accounts", ())
+                if isinstance(account, dict)
+                and isinstance(account.get("key"), str)
+                and account["key"].startswith("account:")
+            )
+            selected_account = wechat_account_refresh_id
+            if text_page and text_page.current_session:
+                selected_account = (text_page.current_session.messaging or {}).get("account_id", "")
+            key_guide = wechat_key_guide.key_guide_context(
+                app.extensions[WECHAT_REFRESH_EXTENSION],
+                account_ids=account_ids,
+                account_id=selected_account,
+            )
         return render_template(
             "browser.html",
             **local_resource_source_context(),
@@ -741,6 +798,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             wechat_read_preview=wechat_read_preview,
             wechat_read_account_preview=wechat_read_account_preview,
             wechat_account_refresh_id=wechat_account_refresh_id,
+            wechat_key_guide=key_guide,
             wechat_account_refresh_available=bool(
                 wechat_account_refresh_id
                 and app.extensions[WECHAT_REFRESH_EXTENSION].account_available(wechat_account_refresh_id)
@@ -1078,6 +1136,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
 
     register_wechat_exchange_routes(blueprint, context)
     register_wechat_refresh_routes(blueprint)
+    wechat_key_guide.register_wechat_key_guide_routes(blueprint)
     app.register_blueprint(blueprint)
 
 

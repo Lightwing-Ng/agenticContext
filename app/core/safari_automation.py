@@ -1,6 +1,6 @@
 """Minimal Safari automation primitives backed by Apple Events."""
 
-# Code version: v2.18.1-codex.0
+# Code version: v2.18.3-codex.0
 
 from __future__ import annotations
 
@@ -2869,20 +2869,25 @@ class SafariContext:
         """Persist Safari's window baseline before asking it to create a window."""
         if self._context_lock_handle is None:
             return
-        inventory = _safari_window_inventory()
         process_identity = _safari_process_identity(allow_not_running=True)
+        if process_identity is None:
+            # Start Safari before recording a creation attempt. Any windows Safari
+            # opens on launch belong in the baseline, and a failed launch needs no lease.
+            run_applescript('launch application "Safari"', retry_transient=False)
+            process_identity = _safari_process_identity()
+        inventory = _safari_window_inventory()
+        if _safari_process_identity() != process_identity:
+            raise RuntimeError("Safari restarted before creating its task window. Try again.")
         self._creation_baseline_inventory = inventory
-        payload = {
+        self._write_context_lease_state({
             "version": SAFARI_CONTEXT_LEASE_VERSION,
             "state": "creating",
             "ownership_token": self._ownership_token,
             "owner_pid": os.getpid(),
             "baseline_windows": self._serialized_window_inventory(inventory),
             "creation_started_at_ns": time.time_ns(),
-        }
-        if process_identity is not None:
-            payload["safari_process_identity"] = process_identity
-        self._write_context_lease_state(payload)
+            "safari_process_identity": process_identity,
+        })
         self._durable_lease_started = True
 
     def _mark_context_window_owned(self, window_id: int) -> None:
@@ -3157,7 +3162,10 @@ class SafariContext:
                     raw_window_id = self._create_window(url)
                 if not raw_window_id.isdigit():
                     raise RuntimeError("Safari did not return a usable window identifier.")
-                page = SafariPage(self, int(raw_window_id), tab_index=1)
+                window_id = int(raw_window_id)
+                if window_id in self._creation_baseline_inventory:
+                    raise RuntimeError("Safari returned a pre-existing window for its new task.")
+                page = SafariPage(self, window_id, tab_index=1)
         self.pages.append(page)
         try:
             if len(self.pages) == 1:
@@ -3235,29 +3243,35 @@ class SafariContext:
         # A loop item is a positional reference ("item 1 of every window"). The new window
         # is bound by its ID instead, so restoring the user's front window while Safari is
         # frontmost cannot retarget the script to that user window.
+        existing_window_ids = ", ".join(str(window_id) for window_id in self._creation_baseline_inventory)
+        bind_target_window = """
+        repeat with candidateWindow in every window
+            try
+                set candidateWindowId to id of candidateWindow
+                if baselineWindowIds does not contain candidateWindowId then
+                    if (count of tabs of candidateWindow) > 0 then
+                        if (document of candidateWindow) is targetDocument then
+                            set targetWindow to first window whose id is candidateWindowId
+                            exit repeat
+                        end if
+                    end if
+                end if
+            end try
+        end repeat
+""".strip()
         source = f"""
 tell application "Safari"
     set targetWindow to missing value
     set targetDocument to missing value
+    set baselineWindowIds to {{{existing_window_ids}}}
     set previousFrontmostProcessName to ""
     set previousWindowId to 0
     set previousWindowWasVisible to false
     set previousWindowWasMiniaturized to false
     {SAFARI_CAPTURE_FRONT_WINDOW_APPLESCRIPT}
     try
-        launch
         set targetDocument to make new document
-        repeat with candidateWindow in every window
-            try
-                if (count of tabs of candidateWindow) > 0 then
-                    if (document of candidateWindow) is targetDocument then
-                        set targetWindowId to id of candidateWindow
-                        set targetWindow to first window whose id is targetWindowId
-                        exit repeat
-                    end if
-                end if
-            end try
-        end repeat
+        {bind_target_window}
         if targetWindow is missing value then error "Safari did not create an owned window." number -1719
         set URL of current tab of targetWindow to "{escape_applescript_text(url)}"
         {SAFARI_BACKGROUND_WINDOW_APPLESCRIPT}
@@ -3266,17 +3280,7 @@ tell application "Safari"
         set failedWindowId to 0
         set failedWindowStillOpen to false
         if targetWindow is missing value and targetDocument is not missing value then
-            repeat with candidateWindow in every window
-                try
-                    if (count of tabs of candidateWindow) > 0 then
-                        if (document of candidateWindow) is targetDocument then
-                            set targetWindowId to id of candidateWindow
-                            set targetWindow to first window whose id is targetWindowId
-                            exit repeat
-                        end if
-                    end if
-                end try
-            end repeat
+            {bind_target_window}
         end if
         if targetWindow is not missing value then
             try
@@ -3313,7 +3317,7 @@ end tell
                 rf"{re.escape(SAFARI_OWNED_WINDOW_REMAINS_MARKER)}(\d+):",
                 str(exc),
             )
-            if marker:
+            if marker and int(marker.group(1)) not in self._creation_baseline_inventory:
                 page = SafariPage(self, int(marker.group(1)), tab_index=1)
                 self.pages.append(page)
                 try:

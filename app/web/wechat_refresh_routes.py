@@ -1,6 +1,6 @@
 """Expose account-scoped local WeChat refresh jobs without exposing credentials.
 
-Code version: v1.4.0-codex.0
+Code version: v1.5.0-codex.0
 """
 
 from __future__ import annotations
@@ -93,6 +93,20 @@ def selected_refresh_account(account_key, messaging):
 
 def register_wechat_refresh_routes(blueprint):
     """Keep refresh execution and its opaque job status on this computer."""
+
+    @blueprint.get("/api/browser/wechat/live/status")
+    def browser_wechat_live_status():
+        if not is_loopback_address(request.remote_addr):
+            return _response({"error": "Live capture status is local to this computer."}, 403)
+        account = request.args.get("account_id", "")
+        if not _ACCOUNT.fullmatch(account):
+            return _response({"error": "Choose a WeChat account."}, 400)
+        service = current_app.extensions.get("wechat_live_capture")
+        result = service.status(account) if service is not None else None
+        state = result.get("state") if isinstance(result, dict) else None
+        if state not in ("live", "catching_up", "paused", "unavailable"):
+            state = "unavailable"
+        return _response({"state": state})
 
     @blueprint.post("/api/browser/wechat/refresh")
     def browser_wechat_refresh():

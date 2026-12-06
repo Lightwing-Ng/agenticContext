@@ -1,4 +1,4 @@
-/* Code version: v1.28.0-codex.0 */
+/* Code version: v1.29.0-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -299,6 +299,22 @@
 .wechat-message--time-measuring details[data-collapse-motion="close"] > .ui-collapse-body { display: none !important; }
 
 .wechat-message-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+.wechat-message-header--recalled {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+.wechat-message-header--recalled > .wechat-speaker { grid-area: 1 / 1; }
+.wechat-message-header--recalled > .wechat-kind-badge { grid-area: 1 / 2; }
+.wechat-message-header--recalled > :is(time, .wechat-time-slot) {
+    grid-area: 2 / 1 / auto / -1;
+    justify-self: end;
+}
+/* A detached clock outside the bubble can share the sender's baseline. */
+.wechat-message:not(.wechat-message--sent, .wechat-message--time-contained) .wechat-message-header--recalled > .wechat-time-slot {
+    grid-area: 1 / 1;
+    inline-size: 0;
+    overflow: hidden;
+}
 .wechat-speaker { font-size: var(--wechat-message-speaker-font-size); font-weight: 500; overflow-wrap: anywhere; }
 .wechat-contact-link { color: inherit; text-decoration: none; }
 .wechat-contact-link:hover { color: var(--theme-accent-primary); text-decoration: underline; }

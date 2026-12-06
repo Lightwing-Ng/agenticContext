@@ -1,10 +1,11 @@
 """Read supplied SQLCipher 4 bytes using authenticated pages and committed WAL.
 
-Code version: v1.2.0-codex.0. Python 3.13+; AES uses macOS CommonCrypto only.
+Code version: v1.3.0-codex.0. Python 3.13+; AES uses macOS CommonCrypto only.
 Derived from the locally verified mac_sqlcipher_read_v1 v1.0.1 reader.
 This module performs no file, database, process, network, or key discovery I/O.
-Callers must provide a stable main/WAL snapshot. Raw 32-byte keys are accepted;
-passphrase derivation, SQLCipher compatibility modes, and SHM recovery are absent.
+Callers must provide a stable main/WAL snapshot and a derived 32-byte page key.
+An explicitly supplied raw database key can be derived and checked separately.
+SQLCipher compatibility modes and SHM recovery are absent.
 The 80 reserved bytes of every decrypted page are zeroed deliberately.
 """
 
@@ -14,7 +15,7 @@ import hmac
 import struct
 import sys
 
-__version__ = "1.2.0-codex.0"
+__version__ = "1.3.0-codex.0"
 PAGE_SIZE = 4096
 LOCK_BYTE_PAGE_NUMBER = 0x40000000 // PAGE_SIZE + 1
 MAX_DATABASE_BYTES = 2 * 1024 * 1024 * 1024
@@ -24,6 +25,7 @@ _WAL_HEADER_SIZE = 32
 _FRAME_SIZE = 24 + PAGE_SIZE
 _UINT32_MASK = 0xFFFFFFFF
 _COMMON_CRYPTO = None
+_MACOS_KDF_ITERATIONS = 256_000
 
 
 class RecoveryError(ValueError):
@@ -118,6 +120,18 @@ def _authenticate_page(authentication_key, encrypted4096, page_number):
     expected = hmac.new(authentication_key, authenticated, hashlib.sha512).digest()
     if not hmac.compare_digest(expected, encrypted4096[4032:4096]):
         raise RecoveryError("Encrypted page authentication failed")
+
+
+def derive_verified_database_key(raw_key, first_page):
+    """Derive the page key for a supplied raw macOS key and authenticate page one."""
+    _valid_key(raw_key)
+    _require_bytes(first_page, "encrypted page")
+    if len(first_page) != PAGE_SIZE or first_page[:16] == _SQLITE_HEADER:
+        raise RecoveryError("Expected the first page of an encrypted SQLCipher database")
+    salt = first_page[:16]
+    page_key = hashlib.pbkdf2_hmac("sha512", raw_key, salt, _MACOS_KDF_ITERATIONS, 32)
+    _authenticate_page(_authentication_key(page_key, salt), first_page, 1)
+    return page_key
 
 
 def decrypt_page(key32, encrypted4096, page_number, db_salt16):

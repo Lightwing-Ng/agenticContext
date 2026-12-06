@@ -1,0 +1,51 @@
+{# Code version: v1.1.0-codex.0 #}
+<dialog class="browser-dialog workspace-modal-dialog wechat-key-guide" id="wechat_key_guide_dialog"
+    aria-labelledby="wechat_key_guide_title"
+    data-wechat-key-guide data-account-id="{{ wechat_key_guide.account_id }}"
+    data-setup-status="{{ wechat_key_guide.status }}"
+    data-status-url="{{ url_for('local_resources.browser_wechat_key_setup') }}">
+    <button type="button" class="workspace-modal-close dismiss-button" aria-label="Close key setup" data-wechat-key-guide-close>
+        <span class="cache-wait-modal-close-icon" aria-hidden="true"></span>
+    </button>
+    <h2 class="workspace-modal-title" id="wechat_key_guide_title">Set up WeChat keys</h2>
+    <div class="wechat-key-guide-body">
+        <p class="wechat-key-guide-step" aria-live="polite" data-wechat-key-guide-progress>Step 1 of 3 · Find your account</p>
+        <section data-wechat-key-guide-panel data-step-title="Find your account">
+            {% if wechat_key_guide.account_id %}
+            <h3 tabindex="-1">Find this account on your Mac</h3>
+            <p>Archive account <code>{{ wechat_key_guide.account_id }}</code></p>
+            <p>In Mac WeChat, check the ID under <strong>Settings → My Account</strong>. If you need to sign in, scan the Mac login code with that account on your phone.</p>
+            {% else %}
+            <h3 tabindex="-1">Choose a WeChat account</h3>
+            <p>Select a single account in the Local resources sidebar, then open key setup again.</p>
+            {% endif %}
+            <p role="status" aria-live="polite" data-wechat-key-guide-source-status hidden></p>
+        </section>
+        <section data-wechat-key-guide-panel data-step-title="Check for keys" hidden>
+            <h3 tabindex="-1">Check for saved keys</h3>
+            <p>We found local message databases for <code>{{ wechat_key_guide.account_id }}</code>. Check whether their keys are configured.</p>
+            <p role="status" aria-live="polite" data-wechat-key-guide-status hidden></p>
+            <details data-wechat-key-guide-existing>
+                <summary>I already have a database key</summary>
+                <p>Run this command in Terminal from the project folder. Enter your key at the hidden Terminal prompt. The command saves keys only for databases it verifies.</p>
+                <pre><code data-wechat-key-guide-command></code></pre>
+                <p>When Terminal finishes, select <strong>Check for keys</strong> below.</p>
+            </details>
+        </section>
+        <section data-wechat-key-guide-panel data-step-title="Finish setup" hidden>
+            <h3 tabindex="-1">Keys are configured</h3>
+            <p>Return to chats and choose <strong>{{ 'Refresh chat history' if filters.session else 'Refresh WeChat account' }}</strong> to verify the current databases and read available messages.</p>
+        </section>
+    </div>
+    <div class="wechat-key-guide-actions">
+        <button type="button" class="secondary-button" data-wechat-key-guide-close>Not now</button>
+        <button type="button" class="secondary-button" data-wechat-key-guide-choose>
+            {{ 'Change account' if wechat_key_guide.account_id else 'Choose account' }}
+        </button>
+        <button type="button" class="secondary-button" data-wechat-key-guide-back hidden>Back</button>
+        <button type="button" class="secondary-button" data-wechat-key-guide-copy hidden>Copy import command</button>
+        <button type="button" class="primary-button" data-wechat-key-guide-source-check {% if not wechat_key_guide.account_id %}hidden{% endif %}>Find local databases</button>
+        <button type="button" class="primary-button" data-wechat-key-guide-check hidden>Check for keys</button>
+        <button type="button" class="primary-button" data-wechat-key-guide-return hidden>Return to chats</button>
+    </div>
+</dialog>

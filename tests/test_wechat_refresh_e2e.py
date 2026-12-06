@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.8.1-codex.0
+Code version: v1.10.0-codex.0
 """
 
 from __future__ import annotations
@@ -85,6 +85,48 @@ def _open_chat(browser, server, *, width=1280, kind="group", official=False):
     if toggle.get_attribute("aria-expanded") == "true":
         toggle.click()
     return context, page
+
+
+def test_account_refresh_marker_requires_current_health(disposable_browser, wechat_server):
+    context = disposable_browser.new_context(reduced_motion="reduce")
+    page = context.new_page()
+    current_state = "live"
+    accounts = []
+
+    def status(route):
+        accounts.append(parse_qs(urlsplit(route.request.url).query)["account_id"])
+        if current_state:
+            route.fulfill(json={"state": current_state})
+        else:
+            route.abort()
+
+    page.route("**/api/browser/wechat/live/status?*", status)
+    try:
+        page.goto(wechat_server + "/browser?view=text&source=wechat&account=account:wxid_account_a&chat_kind=direct",
+                  wait_until="networkidle")
+        button = page.get_by_role("button", name="Refresh WeChat account", exact=True)
+        marker = button.locator("[data-wechat-live-status-url]")
+        expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+        expect(marker).to_be_visible()
+        assert marker.evaluate("el => getComputedStyle(el, '::after').animationName") == "none"
+        page.emulate_media(reduced_motion="no-preference")
+        assert marker.evaluate("el => getComputedStyle(el, '::after').animationName") == "live-marker-breath"
+        page.clock.install()
+        current_state = "catching_up"
+        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        expect(marker).to_be_hidden()
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        expect(button).to_have_attribute("aria-description", "Live capture is catching up.")
+        expect(marker).to_be_hidden()
+        current_state = "live"
+        page.clock.run_for(10_001)
+        expect(marker).to_be_visible()
+        current_state = None
+        page.clock.run_for(10_001)
+        expect(marker).to_be_hidden()
+        assert len(accounts) >= 4 and all(account == ["wxid_account_a"] for account in accounts)
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize(

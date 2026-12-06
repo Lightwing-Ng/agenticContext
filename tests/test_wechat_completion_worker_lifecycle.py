@@ -1,6 +1,6 @@
 """Exercise the ownership and cancellation boundaries of completion workers.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from concurrent.futures import Future
@@ -61,6 +61,7 @@ def pool(monkeypatch):
         connection.executemany(
             "INSERT INTO entries(rowid,id,operation) VALUES(?,?,'replace')", ((1, "a"), (3, "b")),
         )
+        connection.execute("CREATE TABLE messages AS SELECT id FROM entries")
         completion.register_json_codec(connection)
         yield connection, pin, executor
 

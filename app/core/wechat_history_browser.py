@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.49.1-codex.0
+# Code version: v1.51.1-codex.0
 
 from __future__ import annotations
 
@@ -1263,7 +1263,8 @@ def _primary_conversation_page(root, result, *, filtered):
             stable_id=session, source="wechat", conversation_id=session, conversation_url="",
             conversation_title=title, message_count=current["message_count"],
             first_seen_at=current["first_time"], last_seen_at=current["last_time"], latest_message="",
-            latest_role="", latest_author_label="", model_label="", source_links=(), messaging=origin,
+            latest_role="", latest_author_label="", model_label="", source_links=(),
+            messaging={**origin, "archive_copies": current.get("archive_copies", [])},
         ),
         messaging={
             "accounts": projected, "account_options": options, "selected_account": account["key"],
@@ -1396,6 +1397,8 @@ def query_wechat_history(
 
     def conversation(row):
         messaging = context(row)
+        if row.get("archive_copies"):
+            messaging["archive_copies"] = row["archive_copies"]
         if group_name_history := row.get("group_name_history"):
             messaging["group_name_history"] = group_name_history
         if "group_membership_history" in row:
@@ -1469,6 +1472,8 @@ def query_wechat_history(
         effective_provenance = supplement["provenance"] if supplement else provenance
         metadata = {
             **context(result["current"]),
+            "is_recalled": row.get("is_recalled") is True,
+            "recalled_notice_ids": row.get("recalled_notice_ids", []),
             "direction": row["direction"],
             "sender_id": row["sender_id"] or "",
             "timestamp_label": row["timestamp_label"],
@@ -1935,6 +1940,7 @@ def query_wechat_history(
         sessions=tuple(conversation(row) for row in result["conversations"]),
         session_id=session if current else "",
         current_session=current,
+        _wechat_search_counts=result.get("search_count_proofs"),
         messaging={
             "accounts": projected_accounts,
             "account_options": tuple(account_options),

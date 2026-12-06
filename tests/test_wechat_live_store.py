@@ -1,0 +1,136 @@
+"""Exercise checkpoint atomicity and the normal timeline using synthetic accounts.
+
+Code version: v1.1.1-codex.0
+"""
+
+from contextlib import closing
+import hashlib
+import sqlite3
+
+import pytest
+
+from app.core.wechat_contact_analysis import message_source_location
+from app.core.wechat_live_store import LiveStore, session_revision
+from app.core.wechat_notice_history import notice_history
+from tests import test_wechat_conversation_events as fixture
+
+
+event_store = fixture.event_store
+
+
+def _event(body, *, recall=False):
+    sender = "" if recall else fixture.PEER
+    metadata = (
+        {"text_extraction_kind": "system_text", "system_message_subtype": "revokemsg",
+         "system_source_ids": {"newmsgid": "127"}}
+        if recall else {"text_extraction_kind": "plain_text"}
+    )
+    return {
+        "peer_id": fixture.PEER, "session_id": fixture.SESSION,
+        "message": {
+            "local_id": 321, "local_type": 10000 if recall else 1,
+            "server_id": "127", "sender_id": sender, "sender_label": sender or "System Message",
+            "create_time": 1800000010, "direction": "unknown" if recall else "received",
+            "content_sha256": hashlib.sha256(body.encode()).hexdigest(),
+            "native_text": {**metadata, "text": body}, "text": body,
+        },
+    }
+
+
+def test_transaction_rolls_back_and_replay_is_unique(event_store):
+    args = fixture.OWNER, "message/message_6.db"
+    event = _event("before recall")
+    with closing(LiveStore(event_store.store)) as store:
+        assert store.publish(*args, {"frame": 1}, [event], expected=None) == 1
+        assert store.publish(*args, {"frame": 1}, [event], expected={"frame": 1}) == 0
+        with pytest.raises(KeyError):
+            store.publish(*args, {"frame": 2}, [_event("different"), {}], gap=True)
+        assert store.checkpoint(*args) == {"frame": 1}
+        assert store.last_gap(*args) is None
+        with pytest.raises(ValueError, match="checkpoint changed"):
+            store.publish(*args, {"frame": 3}, [], expected=None)
+    with closing(LiveStore(event_store.store)) as store:
+        assert store.checkpoint(*args) == {"frame": 1}
+        assert session_revision(event_store.repository.path, fixture.SESSION) == 1
+        assert store.publish(*args, {"frame": 2}, [], gap=True) == 0
+    with closing(LiveStore(event_store.store)) as store:
+        assert store.last_gap(*args) == {"frame": 2}
+
+
+def test_paired_notice_link_opens_the_retained_original(event_store):
+    repo = event_store.repository
+    with closing(sqlite3.connect(repo.path)) as db, db:
+        db.execute("UPDATE conversations SET partition_id=?", (fixture.NATIVE,))
+    with closing(LiveStore(event_store.store)) as store:
+        store.publish(fixture.OWNER, "message/message_0.db", {"frame": 2}, [
+            _event("Original text"), _event('"Sender" recalled a message', recall=True),
+        ])
+        result = repo.query(session=fixture.SESSION, strict_timeline=True)
+        rows = [r for r in result["messages"] if r["ordinal"] in (642, 643)]
+        assert [r["text"] for r in rows] == ["Original text"]
+        original = rows[0]
+        assert original["is_recalled"]
+        assert result["current"]["message_count"] == result["count"]
+        notices = notice_history(event_store.store, fixture.SESSION)
+        recall = next(item for item in notices["events"] if item.get("original_message_id") == original["id"])
+        assert original["recalled_notice_ids"] == [recall["message_id"]]
+        for identifier in (original["id"], recall["message_id"]):
+            link = message_source_location(event_store.store, identifier, page_size=1)
+            assert link["conversation_id"] == fixture.SESSION
+            assert link["anchor_id"] == "wechat_message_" + original["id"]
+            page = repo.query(session=fixture.SESSION, strict_timeline=True, page_size=1, page=link["page"])
+            assert [r["id"] for r in page["messages"]] == [original["id"]]
+        other = _event("wrong scope")
+        store.publish("wxid_another", "message/message_0.db", {"frame": 3}, [other])
+        result = repo.query(session=fixture.SESSION, strict_timeline=True)
+        assert "wrong scope" not in [r["text"] for r in result["messages"]]
+
+
+def test_archive_publication_deduplicates_and_preserves_live_link(event_store):
+    repo = event_store.repository
+    with closing(LiveStore(event_store.store)) as store:
+        store.publish(fixture.OWNER, "message/message_0.db", {"frame": 2}, [_event("Preserved")])
+        result = repo.query(session=fixture.SESSION)
+        live = next(row for row in result["messages"] if row["text"] == "Preserved")
+        with closing(sqlite3.connect(repo.path)) as conn, conn:
+            archived = dict(live)
+            archived["id"] = hashlib.sha256(b"another-publication").hexdigest()
+            archived["provenance"] = '{"message_type":1,"text_extraction_kind":"plain_text","server_id":"127"}'
+            names = [col[1] for col in conn.execute("PRAGMA table_info(messages)")]
+            conn.execute("INSERT INTO messages VALUES(" + ",".join("?" for _ in names) + ")",
+                         [archived[key] for key in names])
+            conn.execute("UPDATE conversations SET message_count=message_count+1 WHERE id=?", (fixture.SESSION,))
+        merged = repo.query(session=fixture.SESSION)
+        assert [r["id"] for r in merged["messages"] if r["text"] == "Preserved"] == [archived["id"]]
+        link = message_source_location(event_store.store, live["id"])
+        assert link["anchor_id"] == "wechat_message_" + archived["id"]
+
+
+def test_discovered_group_events_retain_identity_through_legacy_route_repair(event_store):
+    from app.core.wechat_archive import _identifier
+    from app.core.wechat_live_store import live_message_conversation
+
+    owner = fixture.OWNER
+    room = "12345@chatroom"
+    session = "wechat:" + _identifier(fixture.NATIVE, room)
+    history = event_store.repository.path
+    def scoped(peer, body):
+        return dict(_event(body), peer_id=peer, session_id="")
+
+    with closing(LiveStore(event_store.store)) as store:
+        store.publish(owner, "message/message_0.db", {"frame": 1}, [
+            scoped(room, "Group row"), scoped("wxid_unmapped", "Private row"),
+        ])
+        store.publish("other_account", "message/message_0.db", {"frame": 2}, [scoped(room, "Other account")])
+        assert session_revision(history, session) == 1
+        with closing(sqlite3.connect(store.path)) as conn, conn:
+            identifier = conn.execute("SELECT id FROM events WHERE conversation_id=?", (session,)).fetchone()[0]
+            conn.execute("UPDATE events SET conversation_id='' WHERE peer=?", (room,))
+        assert live_message_conversation(history, identifier) is None
+        assert store.route_saved_groups(owner) == 1
+        assert store.route_saved_groups(owner) == 0
+        assert live_message_conversation(history, identifier) == session
+        assert session_revision(history, session) == 1
+        assert store.checkpoint(owner, "message/message_0.db") == {"frame": 1}
+        with closing(sqlite3.connect(store.path)) as conn:
+            assert conn.execute("SELECT count(*) FROM events WHERE conversation_id=''").fetchone()[0] == 2

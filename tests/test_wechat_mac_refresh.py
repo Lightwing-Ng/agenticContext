@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.7.1-codex.0
+Code version: v1.7.2-codex.0
 """
 
 from contextlib import closing

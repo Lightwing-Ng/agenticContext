@@ -1,10 +1,10 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.16.0-codex.0
+# Code version: v1.20.1-codex.0
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import Future
 from contextlib import closing
 import gzip
@@ -78,6 +78,10 @@ class WechatTimelineProjectionError(ValueError):
 
 class WechatResourceTimelineProjectionError(WechatTimelineProjectionError):
     """Identify a failure in the selected conversation's native resource index."""
+
+
+class WechatSearchCountChanged(WechatTimelineProjectionError):
+    """The matched conversations changed during both attempts to read their counts."""
 
 
 _SCHEMA = """
@@ -161,6 +165,17 @@ def _message_page_rows(
     return [rows[identifier] for identifier in identifiers]
 
 
+def _account_keyword_matches(connection, message_table, candidates, terms):
+    """Bind each conversation so SQLite pushes its ID into every verified message source."""
+    lookup = f"SELECT 1 FROM {message_table} WHERE conversation_id=? AND instr(search_text,?)>0 LIMIT 1"
+    for conversation_id, title in candidates:
+        if all(
+            term in (title or "") or connection.execute(lookup, (conversation_id, term)).fetchone()
+            for term in terms
+        ):
+            yield (conversation_id,)
+
+
 def wechat_history_partition_fingerprint(connection: sqlite3.Connection) -> str:
     """Identify the exact source-account partitions shared by a resource index."""
     rows = [
@@ -188,6 +203,45 @@ def _identifier(*parts: str) -> str:
 
 
 _HTML_COMPLETION_SUFFIX = "-text-completion-v1"
+
+
+def _archive_copies(connection, current):
+    """Link independently archived sessions of this exact account, peer, and kind."""
+    owner, peer, kind = current["account_id"], current["peer_id"], current["kind"]
+    if (not owner or not peer or current["account_key"] != "account:" + owner
+            or kind not in {"direct", "group"} or peer.startswith("gh_")
+            or (kind == "group") != peer.endswith(("@chatroom", "@im.chatroom"))):
+        return []
+    native = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    candidates = connection.execute(
+        "SELECT c.id,c.title,c.partition_id,c.first_time,c.last_time,p.source_label,p.source_file "
+        "FROM main.conversations c JOIN main.partitions p ON p.id=c.partition_id "
+        "AND p.account_key=c.account_key WHERE c.account_key=? AND p.account_id=? "
+        "AND c.kind=? AND c.peer_id=? AND ((p.identity_status='Verified archive ID' AND p.id=?) "
+        "OR (p.identity_status='Corroborated export ID' AND p.source_label='HTML export')) "
+        "ORDER BY c.first_sort,c.id LIMIT 129",
+        (current["account_key"], owner, kind, peer, native),
+    ).fetchall()
+    if len(candidates) > 128:
+        return []
+    candidates = [row for row in candidates
+                  if re.fullmatch(r"wechat:[0-9a-f]{64}", row["id"])
+                  and (row["partition_id"] == native or re.fullmatch(
+                      r"html-[0-9a-f]{24}(?:-text-completion-v1)?", row["partition_id"]
+                  ))]
+    if not any(row["id"] == current["id"] for row in candidates):
+        return []
+    sources = {row["partition_id"] for row in candidates}
+    selected = current["partition_id"].removesuffix(_HTML_COMPLETION_SUFFIX)
+    copies = []
+    for row in candidates:
+        source = row["partition_id"]
+        base = source.removesuffix(_HTML_COMPLETION_SUFFIX)
+        if base == selected or source != base and base in sources:
+            continue
+        copies.append({key: row[key] for key in
+                       ("id", "title", "source_label", "source_file", "first_time", "last_time")})
+    return copies
 
 
 def _html_group_supplements(connection, conversation_table, account):
@@ -871,6 +925,11 @@ class WechatArchiveRepository:
         ).fetchone()
         if row is not None:
             return row[0]
+        from .wechat_live_store import live_message_conversation
+
+        live_session = live_message_conversation(self.path, message_id)
+        if live_session:
+            return live_session
         from .wechat_ipad_supplement import ipad_message_conversation
 
         ipad_conversation = ipad_message_conversation(self.path, message_id)
@@ -993,6 +1052,8 @@ class WechatArchiveRepository:
         include_secondary=True,
         include_resource_details=True,
         include_ipad=True,
+        search_account="",
+        search_kind="all",
     ):
         """Share source-bound metadata placeholders across browsing and export."""
         from .wechat_media_event_index import attach_media_event_index
@@ -1049,6 +1110,16 @@ class WechatArchiveRepository:
                 raise WechatTimelineProjectionError(bank_status)
             status = bank_status
         completion_status = "absent"
+        search_scopes = None
+        if search_account:
+            # This upstream already includes Mac-only conversations. The iPad layer
+            # selects its own account rows later, including newly introduced peers.
+            scope_sql = f"SELECT id FROM {conversations} WHERE account_key=?"
+            scope_params = [search_account]
+            if search_kind != "all":
+                scope_sql += " AND kind=?"
+                scope_params.append(search_kind)
+            search_scopes = tuple(row[0] for row in connection.execute(scope_sql, scope_params))
         if include_secondary:
             conversations, messages, completion_status = attach_secondary_message_completions(
                 connection,
@@ -1056,6 +1127,7 @@ class WechatArchiveRepository:
                 conversations,
                 messages,
                 conversation_id=conversation_id,
+                **({"conversation_ids": search_scopes} if search_scopes is not None else {}),
             )
         if completion_status not in {"ready", "absent"}:
             if strict:
@@ -1066,6 +1138,7 @@ class WechatArchiveRepository:
             conversations, messages, detail_status = attach_resource_details(
                 connection, self.path, conversations, messages,
                 conversation_id=conversation_id or status_conversation_id,
+                **({"conversation_ids": search_scopes} if search_scopes is not None else {}),
             )
             if detail_status not in {"ready", "absent"}:
                 if strict:
@@ -1107,6 +1180,7 @@ class WechatArchiveRepository:
                 conversations, messages, _ = attach_ipad_supplement(
                     connection, self.path, conversations, messages,
                     conversation_id=conversation_id or status_conversation_id,
+                    **({"account": search_account, "kind": search_kind} if search_account else {}),
                 )
         return conversations, messages, status
 
@@ -1586,8 +1660,8 @@ class WechatArchiveRepository:
         """Reuse bounded source-pinned list pages; details retain live validation."""
         from .wechat_browser_cache import conversation_page
 
-        if strict_timeline and not session:
-            raise ValueError("Strict archive queries need an exact conversation.")
+        if strict_timeline and not (session or (account and str(query or "").strip())):
+            raise ValueError("Strict archive queries need a conversation or account search.")
         parameters = {
             "account": account,
             "kind": kind,
@@ -1600,6 +1674,10 @@ class WechatArchiveRepository:
             "include_membership_history": include_membership_history,
             "strict_timeline": strict_timeline,
         }
+        if strict_timeline and not session:
+            # The browser read service caches this search with its matched
+            # count files; the generic list cache inventories every room.
+            return self._query_uncached(**parameters)
         return conversation_page(
             self, parameters, lambda: self._query_uncached(**parameters)
         )
@@ -1661,6 +1739,7 @@ class WechatArchiveRepository:
                 ):
                     return None
                 current = dict(row)
+                current["archive_copies"] = _archive_copies(connection, current)
                 terms = str(query or "").casefold().split()[:12]
                 message_where = " WHERE m.conversation_id=?" + " AND instr(m.search_text,?)>0" * len(terms)
                 message_params = [session, *terms]
@@ -1754,6 +1833,8 @@ class WechatArchiveRepository:
                     else None,
                     status_conversation_id=session or None,
                     strict=strict_timeline,
+                    search_account=account if not session and str(query or "").strip() else "",
+                    search_kind=kind,
                     include_resource_details=strict_timeline or bool(session or str(query or "").strip()),
                 )
                 if strict_timeline and resource_status not in {"ready", "absent"}:
@@ -1798,6 +1879,7 @@ class WechatArchiveRepository:
                 if row is None:
                     return {**empty, "accounts": accounts}
                 current = dict(row)
+                current["archive_copies"] = _archive_copies(connection, current)
                 from .wechat_conversation_events import (
                     canonical_message_table,
                     conversation_events,
@@ -1817,6 +1899,13 @@ class WechatArchiveRepository:
                     connection, message_table, events
                 )
                 current["message_count"] -= events["count_delta"]
+                from .wechat_live_store import live_timeline
+
+                archived_table = message_table
+                message_table = live_timeline(
+                    connection, self.path, archived_table, current,
+                    verified_events=events if strict_timeline else None,
+                )
                 group_name = group_name_projections(
                     connection, message_table, (current,)
                 ).get(session)
@@ -1835,6 +1924,11 @@ class WechatArchiveRepository:
                     "INSERT INTO temp.conversation_event_links VALUES(?,?)",
                     events["preferred_by_id"].items(),
                 )
+                from .wechat_message_recall_status import recalled_message_timeline
+
+                message_table, recall_pairs = recalled_message_timeline(
+                    connection, archived_table, message_table, current, events
+                )
                 message_where = " WHERE m.conversation_id=?"
                 message_params = [session]
                 for term in terms:
@@ -1850,6 +1944,12 @@ class WechatArchiveRepository:
                     f"SELECT COUNT(*) FROM {message_table} m" + message_where,
                     message_params,
                 ).fetchone()[0]
+                if message_table != archived_table:
+                    current["message_count"] = (
+                        connection.execute(
+                            f"SELECT COUNT(*) FROM {message_table} WHERE conversation_id=?", (session,)
+                        ).fetchone()[0] if terms else total
+                    )
                 pages = max(1, math.ceil(total / page_size))
                 safe_page = min(pages, max(1, int(page)))
                 messages = [
@@ -1870,6 +1970,13 @@ class WechatArchiveRepository:
                 from .wechat_ipad_supplement import mark_source_context
 
                 mark_source_context(connection, messages)
+                recall_notices = defaultdict(list)
+                for notice_id, original_id in recall_pairs.items():
+                    recall_notices[original_id].append(notice_id)
+                for message in messages:
+                    if message["id"] in recall_notices:
+                        message["is_recalled"] = True
+                        message["recalled_notice_ids"] = sorted(recall_notices[message["id"]])
                 quote_originals = self._quoted_resource_originals(
                     connection, messages, session, message_table=source_message_table,
                 )
@@ -1895,21 +2002,28 @@ class WechatArchiveRepository:
                     "pages": pages,
                 }
             if terms:
-                for term in terms:
-                    filters += (
-                        " AND (instr(lower(c.title),?)>0 OR EXISTS(SELECT 1 FROM "
-                        + message_table
-                        + " m WHERE m.conversation_id=c.id AND instr(m.search_text,?)>0))"
-                    )
-                    params.extend((term, term))
                 # All three page queries share one exact conversation membership scan.
                 connection.execute(
                     "CREATE TEMP TABLE wechat_search_matches(id TEXT PRIMARY KEY) WITHOUT ROWID"
                 )
-                connection.execute(
-                    "INSERT INTO temp.wechat_search_matches SELECT c.id" + join + filters,
-                    params,
-                )
+                if strict_timeline and account:
+                    candidates = connection.execute("SELECT c.id,lower(c.title)" + join + filters, params)
+                    connection.executemany(
+                        "INSERT INTO temp.wechat_search_matches VALUES(?)",
+                        _account_keyword_matches(connection, message_table, candidates, terms),
+                    )
+                else:
+                    for term in terms:
+                        filters += (
+                            " AND (instr(lower(c.title),?)>0 OR EXISTS(SELECT 1 FROM "
+                            + message_table
+                            + " m WHERE m.conversation_id=c.id AND instr(m.search_text,?)>0))"
+                        )
+                        params.extend((term, term))
+                    connection.execute(
+                        "INSERT INTO temp.wechat_search_matches SELECT c.id" + join + filters,
+                        params,
+                    )
                 join += " JOIN temp.wechat_search_matches s ON s.id=c.id "
                 filters = ""
                 params = []
@@ -1957,10 +2071,26 @@ class WechatArchiveRepository:
                     )
                     join += " LEFT JOIN temp.wechat_group_titles g ON g.id=c.id "
                     title_order = "COALESCE(g.title,c.title)"
+            search_counts = None
             if not previous_snapshot:
-                from .wechat_conversation_events import cache_only_summaries
+                from .wechat_conversation_events import cache_only_summaries, search_count_fingerprint
 
-                summaries = cache_only_summaries(self, history_identity)
+                if strict_timeline and account and terms:
+                    # Matches cover every page. Only these files can affect
+                    # the adjusted per-chat counts and the aggregate total.
+                    matched = tuple(row[0] for row in connection.execute(
+                        "SELECT id FROM temp.wechat_search_matches ORDER BY id"
+                    ) if re.fullmatch(r"wechat:[0-9a-f]{64}", row[0]))
+                    for _ in range(2):
+                        pin = search_count_fingerprint(self, matched)
+                        summaries = cache_only_summaries(self, history_identity, sessions=matched)
+                        if search_count_fingerprint(self, matched) == pin:
+                            break
+                    else:
+                        raise WechatSearchCountChanged("stale")
+                    search_counts = {"sessions": matched, "fingerprint": pin}
+                else:
+                    summaries = cache_only_summaries(self, history_identity)
                 connection.execute(
                     "CREATE TEMP TABLE conversation_event_counts("
                     "session_id TEXT PRIMARY KEY,delta INTEGER NOT NULL) WITHOUT ROWID"
@@ -2022,6 +2152,7 @@ class WechatArchiveRepository:
                 "conversation_count": total,
                 "page": safe_page,
                 "pages": pages,
+                **({"search_count_proofs": search_counts} if search_counts is not None else {}),
             }
         finally:
             connection.close()

@@ -1,4 +1,4 @@
-"""Isolated Cache activity disclosure coverage. Code version: v1.2.3-codex.0."""
+"""Isolated Cache activity disclosure coverage. Code version: v1.2.5-codex.0."""
 
 from __future__ import annotations
 
@@ -27,14 +27,15 @@ def _task(
     total: int = 1_428,
     content_mode: str = "media",
     unit: str = "images",
+    phase: str = "running",
 ) -> dict:
     return {
         "id": f"{source}:{content_mode}",
         "source": source,
         "label": {"chatgpt": "ChatGPT", "grok": "Grok"}[source],
         "content_mode": content_mode,
-        "phase": "running",
-        "message": "Caching images from the selected project.",
+        "phase": phase,
+        "message": "Saving cached items." if phase == "committing" else "Caching images from the selected project.",
         "processed": processed,
         "total": total,
         "unit": unit,
@@ -142,9 +143,10 @@ def _assert_progress_geometry(row: Locator, expected_fraction: float) -> dict:
     assert geometry["right"] == pytest.approx(geometry["rowRight"], abs=1), geometry
     assert geometry["fillLeft"] == pytest.approx(geometry["left"], abs=1), geometry
     assert geometry["fillRight"] <= geometry["right"] + 1, geometry
-    assert geometry["fillWidth"] / geometry["width"] == pytest.approx(
-        expected_fraction, abs=0.002
-    ), geometry
+    expected_width = geometry["width"] * expected_fraction
+    if expected_fraction < 1:
+        expected_width = min(expected_width, geometry["width"] - 1)
+    assert geometry["fillWidth"] == pytest.approx(expected_width, abs=geometry["width"] * 0.002), geometry
     return geometry
 
 
@@ -406,22 +408,24 @@ def test_cache_activity_progress_follows_discovery_and_count_changes(
         meter_handle = meter.element_handle()
         assert row_handle is not None and meter_handle is not None
 
-        for processed, total, fraction in (
-            (0, 0, 0.4),
-            (0, 90, 0),
-            (45, 90, 0.5),
-            (120, 90, 1),
-            (12, 0, 0.4),
+        for phase, processed, total, fraction, value, percentage in (
+            ("running", 0, 0, 0.4, None, None),
+            ("running", 0, 90, 0, "0", "0%"),
+            ("running", 45, 90, 0.5, "50", "50%"),
+            ("running", 2_498, 2_510, 0.9952, "99.52", "99%"),
+            ("running", 120, 90, 1, "100", "100%"),
+            ("running", 12, 0, 0.4, None, None),
+            ("running", 99_999_999, 100_000_000, 0.9999, "99.99", "99%"),
+            ("committing", 100_000_000, 100_000_000, 0.9999, "99.99", "99%"),
+            ("finished", 100_000_000, 100_000_000, 1, "100", "100%"),
         ):
-            activity["tasks"] = [_task(processed=processed, total=total, unit="sessions")]
+            activity["tasks"] = [_task(phase=phase, processed=processed, total=total, unit="sessions")]
             expected_text = (
-                f"{processed} / {total} sessions processed" if total
+                f"{processed:,} / {total:,} sessions processed ({percentage})" if total
                 else f"{processed} sessions processed" if processed
                 else "Waiting for a work-item total."
             )
-            expect(row.locator(".cache-activity-progress")).to_contain_text(
-                expected_text, timeout=7_000
-            )
+            expect(row.locator(".cache-activity-progress")).to_have_text(expected_text, timeout=7_000)
             expect(meter).to_have_attribute("aria-valuemin", "0")
             expect(meter).to_have_attribute("aria-valuemax", "100")
             assert meter.get_attribute("aria-label")
@@ -429,10 +433,11 @@ def test_cache_activity_progress_follows_discovery_and_count_changes(
             assert meter_handle.evaluate("element => element.isConnected")
             if total:
                 expect(meter).not_to_have_class(re.compile(r"\bis-indeterminate\b"))
-                expect(meter).to_have_attribute("aria-valuenow", str(int(fraction * 100)))
-                value_text = meter.get_attribute("aria-valuetext") or ""
-                assert expected_text in value_text, value_text
-                assert f"{int(fraction * 100)}%" in value_text, value_text
+                expect(meter).to_have_attribute("aria-valuenow", value)
+                accessible_text = expected_text
+                if phase == "committing":
+                    accessible_text += ". Saving cached items."
+                expect(meter).to_have_attribute("aria-valuetext", accessible_text)
             else:
                 expect(meter).to_have_class(re.compile(r"\bis-indeterminate\b"))
                 assert meter.get_attribute("aria-valuenow") is None
@@ -441,9 +446,18 @@ def test_cache_activity_progress_follows_discovery_and_count_changes(
                 assert meter.locator(".status-progress-fill").evaluate(
                     "element => getComputedStyle(element).animationName"
                 ) == "none"
-            _assert_progress_geometry(row, fraction)
+            geometry = _assert_progress_geometry(row, fraction)
+            if total:
+                gap = geometry["right"] - geometry["fillRight"]
+                if value == "100":
+                    assert gap == pytest.approx(0, abs=0.02), geometry
+                else:
+                    assert gap >= 1, geometry
             _assert_panel_geometry(page)
 
+        activity["tasks"] = []
+        expect(trigger).to_be_hidden(timeout=7_000)
+        expect(row).to_have_count(0)
         assert all(method != "POST" for method, _url in requests), requests
     finally:
         context.close()

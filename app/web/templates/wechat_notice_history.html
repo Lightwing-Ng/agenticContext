@@ -1,0 +1,75 @@
+{# Code version: v1.0.0-codex.0 #}
+{% from "_wechat_timestamp.html" import wechat_timestamp %}
+{% set room = notice_page.conversation if notice_page else none %}
+{% set title = 'Departures and recalls' if room and room.kind == 'group' else 'Recalled messages' if room else 'Conversation notices' %}
+<!doctype html>
+<html lang="en-US">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="robots" content="noindex, nofollow">
+    <title>{{ title }}{% if room %} · {{ room.title }}{% endif %} · Local resources</title>
+    <script src="{{ url_for('static', filename='theme-mode.js', v='theme-mode-v1.0.0-codex.1') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version ~ '-style-v2.162.1-codex.0') }}">
+    <style>
+        .notice-history { position: relative; height: 100%; overflow: auto; }
+        .notice-history > article { max-width: 56rem; margin: 0 auto; padding: 1rem clamp(1rem, 4vw, 3rem); overflow-wrap: anywhere; }
+        .notice-history ol { list-style: none; padding: 0; }
+        .notice-history li { padding-block: 1rem; border-block-start: 1px solid var(--theme-glass-border); }
+        .notice-history li p { margin-block: .4rem; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+<main class="notice-history">
+    <article>
+        {% if room %}
+        <a href="{{ url_for('local_resources.browser', view='text', source='wechat', account=room.account_key, session=room.id, chat_kind=room.kind, sort='newest') }}">Back to {{ room.title }}</a>
+        {% else %}
+        <a href="{{ url_for('local_resources.browser', view='text', source='wechat', session_view=1) }}">WeChat conversations</a>
+        {% endif %}
+        <h1 class="report-heading">{{ title }}</h1>
+        {% if error %}
+        <p role="status">{{ error }}</p>
+        {% if status == 503 and not full %}
+        <a href="{{ url_for('local_resources.wechat_conversation_notices', session=session, full='1') }}">Check all saved sources</a>
+        {% endif %}
+        {% if status in (400, 409, 503) %}
+        <a href="{{ url_for('local_resources.wechat_conversation_notices', session=session, full='1' if full else none) }}">Open latest notices</a>
+        {% endif %}
+        {% else %}
+        {% if notice_page.coverage == 'partial' %}
+        <p role="status">Only part of this conversation’s archive could be checked. Additional sources may contain more notices.
+            <a href="{{ url_for('local_resources.wechat_conversation_notices', session=session, full='1') }}">Check all saved sources</a>
+        </p>
+        {% endif %}
+        {% if notice_page.events %}
+        <ol aria-label="{{ title }}">
+            {% for event in notice_page.events %}
+            <li>
+                <strong>{{ {'left': 'Left the group', 'removed': 'Removed from the group', 'recalled': 'Message recalled'}[event.kind] }}</strong>
+                <time datetime="{{ event.timestamp_value }}">{{ wechat_timestamp(event.timestamp_value, event.timestamp_label) }}</time>
+                <p dir="auto">{{ event.text }}</p>
+                <a href="{{ url_for('local_resources.wechat_message_source', message_id=event.message_id) }}">View notice in conversation</a>
+                {% if event.kind == 'recalled' %}
+                {% if event.original_message_id %}
+                · <a href="{{ url_for('local_resources.wechat_message_source', message_id=event.original_message_id) }}">View original message</a>
+                {% else %}
+                <p>A matching original message could not be verified in this conversation.</p>
+                {% endif %}
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ol>
+        {% elif notice_page.next_before %}
+        <p>No matching notices were found in this part of the conversation.</p>
+        {% else %}
+        <p>No matching notices were found in the remaining records.</p>
+        {% endif %}
+        {% if notice_page.next_before %}
+        <a rel="next" href="{{ url_for('local_resources.wechat_conversation_notices', session=session, before=notice_page.next_before, snapshot=notice_page.snapshot, full='1' if full else none) }}">Older notices</a>
+        {% endif %}
+        {% endif %}
+    </article>
+</main>
+</body>
+</html>

@@ -10,7 +10,7 @@ registered first because it owns the access gate and the exclusive-browser rule 
 Tunnel, Jury, iPhone, and Cache blueprints borrow through :class:`AgentSurface`.
 """
 
-# Code version: v2.12.3-codex.0
+# Code version: v2.13.0-codex.0
 
 from __future__ import annotations
 
@@ -344,7 +344,16 @@ def create_app(
 
     wechat_summary = WechatSummaryWorker(media_catalog.local_store_root)
     app.extensions[WECHAT_SUMMARY_EXTENSION] = wechat_summary
-    app.extensions["runtime_start"] = wechat_summary.start
+    from app.core.wechat_live_capture import LiveCapture
+
+    live_capture = LiveCapture(media_catalog.local_store_root)
+    app.extensions["wechat_live_capture"] = live_capture
+
+    def start_local_services():
+        wechat_summary.start()
+        live_capture.start()
+
+    app.extensions["runtime_start"] = start_local_services
     prompt_store = PromptStore(media_catalog.local_store_root)
     app.extensions["prompt_store"] = prompt_store
     agent_source_cache = AgentSourceCache(media_catalog.local_store_root)
@@ -556,6 +565,7 @@ def create_app(
             if runtime_shutdown_started:
                 return
             runtime_shutdown_started = True
+        live_capture.shutdown()
         youtube_cache_shutdown = app.extensions.get("youtube_cache_shutdown")
         if callable(youtube_cache_shutdown):
             try:

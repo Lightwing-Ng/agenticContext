@@ -1,4 +1,4 @@
-/* Code version: v1.18.1-codex.0 */
+/* Code version: v1.19.0-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";

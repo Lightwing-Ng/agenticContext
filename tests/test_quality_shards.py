@@ -1,6 +1,6 @@
 """Prove complete test partitions and fail-closed branch-coverage aggregation.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -284,6 +284,8 @@ def test_real_shard_produces_a_success_receipt_only_after_fresh_branch_data(proj
     for key, value in {**CONTEXT, shards.SHARD_ENV: "1", shards.COUNT_ENV: "8"}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    required_file = shards.partition(shards.test_inventory(project))[0][0]
+    monkeypatch.setattr(shards, "PROGRESS_BOUNDARY_CASES", {required_file: ("test_probe",)})
     assert shards.run_shard(project, ARGUMENTS) == 0
     bundle = project / "test-results/quality-shard-1"
     manifest = json.loads((bundle / "manifest.json").read_text())
@@ -291,8 +293,28 @@ def test_real_shard_produces_a_success_receipt_only_after_fresh_branch_data(proj
     assert manifest["selected_files"] == shards.partition(shards.test_inventory(project))[0]
     assert manifest["coverage_sha256"] == shards._digest(bundle / "coverage.data")
     assert json.loads((bundle / "coverage.json").read_text())["meta"]["branch_coverage"]
+    assert (bundle / "task-progress.xml").is_file()
     with pytest.raises(ValueError, match="fresh checkout"):
         shards.run_shard(project, ARGUMENTS)
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "missing"])
+def test_shard_rejects_required_progress_tests_that_did_not_pass(project, monkeypatch, outcome):
+    for key, value in {**CONTEXT, shards.SHARD_ENV: "1", shards.COUNT_ENV: "8"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    required_file = shards.partition(shards.test_inventory(project))[0][0]
+    if outcome == "skipped":
+        (project / required_file).write_text(
+            "import pytest\n@pytest.mark.skip\ndef test_boundary():\n    pass\n", encoding="utf-8",
+        )
+    assignment = shards.partition(shards.test_inventory(project))
+    shard_index = next(index for index, paths in enumerate(assignment, 1) if required_file in paths)
+    monkeypatch.setenv(shards.SHARD_ENV, str(shard_index))
+    monkeypatch.setattr(shards, "PROGRESS_BOUNDARY_CASES", {required_file: ("test_boundary",)})
+    with pytest.raises(ValueError, match="task progress test"):
+        shards.run_shard(project, ARGUMENTS)
+    assert not (project / f"test-results/quality-shard-{shard_index}/manifest.json").exists()
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
@@ -300,6 +322,7 @@ def test_failed_or_noop_pytest_cannot_publish_a_success_manifest(project, monkey
     for key, value in {**CONTEXT, shards.SHARD_ENV: "1", shards.COUNT_ENV: "8"}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setattr(shards, "PROGRESS_BOUNDARY_CASES", {})
     monkeypatch.setattr(shards.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], exit_code))
     if exit_code:
         assert shards.run_shard(project, ARGUMENTS) == exit_code

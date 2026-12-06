@@ -1,4 +1,4 @@
-/* Code version: v1.27.0-codex.0 */
+/* Code version: v1.28.1-codex.0 */
 
 (() => {
     "use strict";
@@ -11,7 +11,6 @@
     const statusUrl = page.dataset.cacheStatusUrl || "";
     const progressStrategyName = page.dataset.cacheProgressStrategy || "queue";
     const statusPollIntervalMs = 3_000;
-    const terminalPhases = new Set(["finished", "completed", "success", "stopped"]);
     const successfulTerminalPhases = new Set(["finished", "completed", "success"]);
     const runningMaximumFields = Object.freeze({
         "zhihu:downloaded_posts": "processed_tweets",
@@ -230,7 +229,14 @@
     }
 
     function clampPercent(value) {
-        return Math.min(Math.max(Math.round(Number(value) || 0), 0), 100);
+        const bounded = Math.min(Math.max(Number(value) || 0, 0), 100);
+        return bounded === 100 ? 100 : Math.min(99, Math.round(bounded));
+    }
+
+    function progressPercentFromCounts(processed, total) {
+        if (total <= 0) return 0;
+        // Decide completion from the original counts, before floating-point rounding.
+        return processed >= total ? 100 : Math.min(99.99, processed / total * 100);
     }
 
     function formatMetricNumber(value) {
@@ -391,7 +397,7 @@
                 ? `YouTube ${snapshot.stream} stream` : "YouTube media";
             const total = snapshot.total_bytes;
             const measured = Number.isSafeInteger(total) && total > 0 && downloaded <= total;
-            const percent = measured ? Math.floor(downloaded / total * 100) : null;
+            const percent = measured ? Math.floor(progressPercentFromCounts(downloaded, total)) : null;
             const downloadedLabel = numberFormatter.format(downloaded);
             const transferred = measured
                 ? `${downloadedLabel} / ${numberFormatter.format(total)} bytes (${percent}%)`
@@ -772,9 +778,12 @@
         let isIndeterminate = false;
         if (["collecting", "starting", "stopping"].includes(data.phase)) {
             isIndeterminate = true;
-        } else if (["downloading", "failed"].includes(data.phase)) {
-            completePercent = (processed / Math.max(discovered, processed, 1)) * 100;
-        } else if (terminalPhases.has(data.phase)) {
+        } else if (
+            ["downloading", "failed", "stopped"].includes(data.phase)
+            || (successfulTerminalPhases.has(data.phase) && discovered > 0)
+        ) {
+            completePercent = progressPercentFromCounts(processed, Math.max(discovered, processed, 1));
+        } else if (successfulTerminalPhases.has(data.phase)) {
             completePercent = 100;
         }
         return {
@@ -793,7 +802,7 @@
         const current = Number(match[1]);
         const total = Number(match[2]);
         if (!Number.isFinite(current) || !Number.isFinite(total) || total <= 0) return null;
-        return { current, total, percent: clampPercent((current / total) * 100) };
+        return { current, total, percent: progressPercentFromCounts(current, total) };
     }
 
     function grokAuditProgress(data) {
@@ -814,12 +823,12 @@
                 ? `Discovery is still running. ${formatMetricNumber(processed)} of ${formatMetricNumber(queued)} scheduled downloads processed; the total may increase.`
                 : "Scanning the Grok library. The final download total is not known yet.";
         } else if (queued > 0) {
-            completePercent = (processed / queued) * 100;
+            completePercent = progressPercentFromCounts(processed, queued);
             const pending = Math.max(queued - processed, 0);
             detail = pending > 0
                 ? `${formatMetricNumber(processed)} of ${formatMetricNumber(queued)} scheduled downloads processed; ${formatMetricNumber(pending)} pending.`
                 : `${formatMetricNumber(processed)} of ${formatMetricNumber(queued)} scheduled downloads processed.`;
-        } else if (terminalPhases.has(data.phase)) {
+        } else if (successfulTerminalPhases.has(data.phase)) {
             completePercent = 100;
             detail = "No new Grok downloads were required for this run.";
         }
@@ -885,8 +894,9 @@
         }
         const hasMeasuredProgress = queued > 0;
         const isIndeterminate = Boolean(data.running && !hasMeasuredProgress);
-        let completePercent = hasMeasuredProgress ? (processed / queued) * 100 : 0;
-        if (sourceKey === "copilot" && data.running) completePercent = Math.min(completePercent, 99);
+        const saving = data.running && data.phase === "committing";
+        let completePercent = progressPercentFromCounts(processed, queued);
+        if (saving || (sourceKey === "copilot" && data.running)) completePercent = Math.min(completePercent, 99);
         let label = "Ready";
         let detail = `No ${sourceLabel} sync is active.`;
 
@@ -908,9 +918,11 @@
                 Number(metrics.unavailable_answers) || (reported - available),
                 0,
             );
-            completePercent = 100;
-            label = "100%";
-            detail = `${formatMetricNumber(processed)} / ${formatMetricNumber(available)} available answers cached (100%).`;
+            const pending = available - processed;
+            completePercent = progressPercentFromCounts(processed, available);
+            label = `${clampPercent(completePercent)}%`;
+            detail = `${formatMetricNumber(processed)} / ${formatMetricNumber(available)} available answers cached (${label}).`;
+            if (pending > 0) detail += ` ${formatMetricNumber(pending)} pending.`;
             if (unavailable > 0) {
                 detail += ` Zhihu reports ${formatMetricNumber(reported)} answers; ${formatMetricNumber(unavailable)} are unavailable in its answer list (for example, removed or restricted) and cannot be cached.`;
             }
@@ -921,10 +933,14 @@
             detail = pending > 0
                 ? `${formatMetricNumber(processed)} / ${formatMetricNumber(queued)} ${progressUnit} processed (${percent}%); ${formatMetricNumber(pending)} pending.`
                 : `${formatMetricNumber(processed)} / ${formatMetricNumber(queued)} ${progressUnit} processed (${percent}%).`;
-        } else if (terminalPhases.has(data.phase)) {
+            if (saving && pending === 0) detail += " Saving cached items.";
+        } else if (successfulTerminalPhases.has(data.phase)) {
             completePercent = 100;
             label = "100%";
             detail = `No new ${sourceLabel} resources were required for this run.`;
+        } else if (data.phase === "stopped") {
+            label = "Stopped";
+            detail = `${sourceLabel} sync stopped before a work-item total was established.`;
         } else if (data.phase === "failed") {
             label = "Failed";
             detail = `${sourceLabel} sync failed before a work-item total was established.`;
@@ -934,7 +950,7 @@
             completePercent,
             auditPercent: 0,
             isIndeterminate,
-            hasMeasuredProgress: hasMeasuredProgress || terminalPhases.has(data.phase),
+            hasMeasuredProgress: hasMeasuredProgress || successfulTerminalPhases.has(data.phase),
             label,
             detail,
         };

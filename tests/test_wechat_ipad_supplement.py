@@ -96,6 +96,30 @@ def test_ipad_append_repair_scopes_and_verified_labels(tmp_path):
         assert repo._timeline_conversation_id(db, added["id"]) == scope["id"]
 
 
+def test_account_keyword_search_includes_conversations_only_present_on_ipad(tmp_path):
+    history, scope, fresh, *_ = fixture(tmp_path)
+    repository = archive.WechatArchiveRepository(tmp_path)
+    reference = repository.query(kind="direct", query="A new conversation")
+    scoped = repository.query(
+        account=scope["account_key"], kind="direct", query="A new conversation",
+        strict_timeline=True,
+    )
+    assert [row["id"] for row in scoped["conversations"]] == [fresh["id"]]
+    assert scoped["conversations"] == reference["conversations"]
+    assert scoped["message_count"] == reference["message_count"] == 1
+    across_messages = repository.query(
+        account=scope["account_key"], kind="direct", query="VERIFIED recovered ipad", strict_timeline=True,
+    )
+    assert [row["id"] for row in across_messages["conversations"]] == [scope["id"]]
+    assert across_messages["message_count"] == 3
+    pages = [repository.query(
+        account=scope["account_key"], kind="direct", query="Verified", page=page, page_size=1,
+        strict_timeline=True,
+    ) for page in (1, 2)]
+    assert {page["conversations"][0]["id"] for page in pages} == {fresh["id"], scope["id"]}
+    assert all(page["count"] == 2 and page["pages"] == 2 and page["message_count"] == 4 for page in pages)
+
+
 def test_newer_upstream_record_wins_and_duplicate_is_suppressed(tmp_path):
     history, scope, fresh, old, added, readable = fixture(tmp_path)
     with closing(sqlite3.connect(history)) as db:

@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.9.5-codex.0
+Code version: v1.9.6-codex.0
 """
 
 from __future__ import annotations
@@ -193,6 +193,10 @@ def _open_pending(browser, fixture, *, width=1280, detail=False, scenario=None, 
     if detail:
         parameters.update(session=fixture.session, session_page="7", page="2")
     page.goto(fixture.url + "/browser?" + urlencode(parameters), wait_until="domcontentloaded")
+    key_guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+    if key_guide.is_visible():
+        key_guide.get_by_role("button", name="Close key setup", exact=True).click()
+        expect(key_guide).to_be_hidden()
     expect(page.locator("[data-wechat-read-pending]")).to_be_visible()
     expect(page.get_by_role("region", name="Saved chat history")).to_have_attribute("aria-busy", "true")
     expect(page.locator("#cache_wait_modal")).to_be_hidden()

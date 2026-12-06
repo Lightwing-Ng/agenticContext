@@ -1,6 +1,6 @@
 """Publish and read authenticated, account-scoped WeChat conversation summaries.
 
-Code version: v1.3.2-codex.0
+Code version: v1.5.0-codex.0
 """
 
 from contextlib import closing
@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sqlite3
+from time import monotonic
 
 from .. import wechat_browser_snapshot as snapshot
 from .. import wechat_conversation_events as events
@@ -28,6 +29,9 @@ SUMMARY_VERSION = 2
 MANIFEST = "direct-summary-manifest.snapshot"
 ACCOUNT_SUMMARY_KINDS = frozenset({"all", "direct", "group", "unclassified"})
 _MAX_PRIMARY_ACCOUNTS = 1_024
+_PRIMARY_SEARCH_SECONDS = 0.75
+_PRIMARY_SEARCH_OPCODES = 4_000
+_PRIMARY_SEARCH_SAMPLE = 48
 _ASCII_NOCASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _KIND_LABELS = {"direct": "Private chat", "group": "Group chat", "unclassified": "Unclassified chat"}
 _PARTITION_FIELDS = (
@@ -278,8 +282,64 @@ def _primary_partitions(connection):
     return partitions
 
 
-def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct"):
-    """List one verified native account's archived conversations without overlays."""
+def _primary_search_rows(connection, rows, terms, deadline):
+    """Prove matches cheaply across rooms before spending the budget on exclusions."""
+    terms = tuple(dict.fromkeys(terms))
+    matches, pending, remainder = [], [], []
+    for row in rows:
+        # SQLite lower() folds ASCII for the title clause in the full search.
+        title = row[4].translate(_ASCII_NOCASE)
+        missing = tuple(term for term in terms if term not in title)
+        if missing:
+            pending.append((row, missing))
+        else:
+            matches.append(row)
+    checked = len(matches)
+    try:
+        # Newest first gives active rooms a chance even when one large room
+        # would otherwise consume the entire request with a negative scan.
+        for row, missing in sorted(pending, key=lambda pair: -pair[0][8]):
+            if monotonic() >= deadline:
+                break
+            checks = ",".join("max(instr(search_text,?)>0)" for _ in missing)
+            observed = connection.execute(
+                "SELECT count(*)," + checks + " FROM (SELECT search_text FROM main.messages "
+                "WHERE conversation_id=? ORDER BY time_sort DESC,ordinal DESC LIMIT ?)",
+                (*missing, row[0], _PRIMARY_SEARCH_SAMPLE),
+            ).fetchone()
+            missing = tuple(term for term, hit in zip(missing, observed[1:]) if not hit)
+            if not missing:
+                matches.append(row)
+            elif observed[0] == _PRIMARY_SEARCH_SAMPLE:
+                remainder.append((row, missing))
+                continue
+            checked += 1
+        # A missing word must be absent throughout the entire room before
+        # rejecting it. Exhaust small rooms first and retain prior positives.
+        for row, missing in sorted(remainder, key=lambda pair: pair[0][6]):
+            if monotonic() >= deadline:
+                break
+            if all(
+                connection.execute(
+                    "SELECT 1 FROM main.messages WHERE conversation_id=? "
+                    "AND instr(search_text,?)>0 LIMIT 1", (row[0], term),
+                ).fetchone()
+                for term in missing
+            ):
+                matches.append(row)
+            checked += 1
+    except sqlite3.OperationalError as error:
+        if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+            raise
+    return matches, {
+        "primary_search_checked": checked,
+        "primary_search_total": len(rows),
+        "primary_search_incomplete": checked < len(rows),
+    }
+
+
+def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct", query=""):
+    """Preview exact matches in a verified account while the full search runs."""
     if (
         chat_kind not in ACCOUNT_SUMMARY_KINDS
         or not isinstance(account, str)
@@ -297,14 +357,17 @@ def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct
             partition = partitions.get(account)
             if partition is None:
                 return None
-            kind_filter = "" if chat_kind == "all" else " AND kind=?"
-            native = partition[4]
-            scope = (native, account) if chat_kind == "all" else (native, account, chat_kind)
-            columns = ",".join(snapshot._COLUMNS[:-1])
+            filters = ["c.partition_id=?", "c.account_key=?"]
+            parameters = [partition[4], account]
+            if chat_kind != "all":
+                filters.append("c.kind=?")
+                parameters.append(chat_kind)
+            terms = str(query or "").casefold().split()[:12]
+            columns = ",".join("c." + field for field in snapshot._COLUMNS[:-1])
             rows, byte_count = [], 0
             for raw in connection.execute(
-                f"SELECT {columns},'' FROM main.conversations WHERE partition_id=? AND account_key=?"
-                + kind_filter + " LIMIT ?", (*scope, snapshot.MAX_ROWS + 1),
+                f"SELECT {columns},'' FROM main.conversations c WHERE " + " AND ".join(filters)
+                + " LIMIT ?", (*parameters, snapshot.MAX_ROWS + 1),
             ):
                 row = list(raw)
                 if not snapshot._valid_row(row):
@@ -313,6 +376,27 @@ def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct
                 if len(rows) >= snapshot.MAX_ROWS or byte_count > snapshot.MAX_SNAPSHOT_BYTES:
                     return None
                 rows.append(row)
+            progress = {}
+            if terms:
+                deadline = monotonic() + _PRIMARY_SEARCH_SECONDS
+                connection.set_progress_handler(lambda: monotonic() >= deadline, _PRIMARY_SEARCH_OPCODES)
+                rows, progress = _primary_search_rows(connection, rows, terms, deadline)
+                if rows and chat_kind in {"all", "group"} and not progress["primary_search_incomplete"]:
+                    from ..wechat_group_names import latest_group_titles
+
+                    connection.row_factory = sqlite3.Row
+                    groups = ({"id": row[0], "peer_id": row[3], "kind": row[5]} for row in rows)
+                    try:
+                        titles = latest_group_titles(connection, "main.messages", groups)
+                    except sqlite3.OperationalError as error:
+                        if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+                            raise
+                        # The primary titles still identify each proven match.
+                        # Sorting by time and the membership result remain exact.
+                        progress["primary_search_titles_pending"] = True
+                    else:
+                        for row in rows:
+                            row[4] = titles.get(row[0], row[4])
         manifest = {
             "partitions": [partition], "resource_status": "absent", "resource_index_accounts": None,
             "account_options": tuple(
@@ -323,6 +407,8 @@ def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct
             root, account, chat_kind, sort, page, rows, manifest, {}, {},
             previous=False, primary_only=True,
         )
+        if progress:
+            result.messaging.update(progress)
         if _primary_account_summary_pin(root) == pin:
             return result
     except (OSError, ValueError, TypeError, RecursionError, sqlite3.DatabaseError):

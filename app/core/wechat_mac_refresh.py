@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.15.2-codex.0
+Code version: v1.18.0-codex.0
 """
 
 from __future__ import annotations
@@ -251,7 +251,7 @@ class WechatMacRefreshService:
             return False
 
     def start_account(self, account_id):
-        """Refresh only existing conversations belonging to one canonical account."""
+        """Refresh one canonical account and discover its authenticated groups."""
         self._check_running()
         if not self.account_available(account_id):
             raise RefreshNotice(RefreshIssue.ACCOUNT_UNAVAILABLE)
@@ -587,6 +587,16 @@ class WechatMacRefreshService:
                 raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
             history = wechat_archive_path(self.root)
             baseline = bank.FrozenMacBankInputs(history, self._check_running)
+            group_candidate = None
+            if scope.recovery_group:
+                from .wechat_mac_group_discovery import authenticate_group, discover_mac_groups
+
+                group_candidate = discover_mac_groups(
+                    scope.account_id, self.registry, only_peers={scope.peer_id},
+                    check_cancel=self._check_running,
+                ).get(scope.peer_id)
+                if group_candidate is None:
+                    raise RefreshNotice(RefreshIssue.CONFIGURATION_UNAVAILABLE)
             if scope.kind == "group":
                 self._capture_member_snapshot(token, scope)
             references = self.registry.references(scope.account_id, load_keys=True)
@@ -645,6 +655,16 @@ class WechatMacRefreshService:
                                 prepare_source_context(scope.account_id, database)
                                 if scope.kind == "group" else None
                             )
+                            group_options = {}
+                            if group_candidate is not None and native_count:
+                                new_group_proof = authenticate_group(
+                                    group_candidate, database, context=context,
+                                )
+                                if new_group_proof is None:
+                                    raise SourceAccountBindingUnavailable(
+                                        "The source has no current authenticated recovery-only group mapping."
+                                    )
+                                group_options["new_group_proof"] = new_group_proof
                             source_packets = _conversation_part_packets(
                                 self.root, scope, database, native_count, part_counts,
                                 context=context, check_cancel=self._check_running,
@@ -652,6 +672,7 @@ class WechatMacRefreshService:
                                 projection_in_flight=in_flight,
                                 on_excluded=count_exclusion,
                                 on_scan_started=scan_started, on_rows_scanned=rows_scanned,
+                                **group_options,
                             )
                             with closing(source_packets):
                                 for packet in source_packets:
@@ -833,6 +854,8 @@ class WechatMacRefreshService:
                 values["unavailable_sources"] or values["skipped_sources"]
                 or values["skipped_scopes"] or values["excluded"]
                 or values["reason_codes"].get("source_incomplete_wal_coverage")
+                or values["reason_codes"].get("account_group_directory_unavailable")
+                or values["reason_codes"].get("account_group_messages_unavailable")
             )
             total = values["selected_sources"]
             completed = values["completed_sources"]
@@ -887,7 +910,7 @@ class WechatMacRefreshService:
         with closing(iter_global_refresh_packets(
             self.root, registry=self.registry, inventory=inventory,
             check_cancel=self._check_running, on_progress=update_coverage,
-            checkpoints=checkpoints,
+            checkpoints=checkpoints, discover_groups=True,
             on_excluded=exclusions.record if exclusions else None,
             on_compared_group=_observe_compared_video_source,
         )) as packets:
@@ -935,7 +958,7 @@ class WechatMacRefreshService:
         partial = bool(
             self.status(token)["partial"] or receipt.get("conflicts")
             or receipt.get("variants")
-            or coverage.get("processed_scopes", 0) < len(inventory.scopes)
+            or coverage.get("processed_scopes", 0) < len(inventory.scopes) + coverage.get("discovered_scopes", 0)
         )
         self._update(
             token,

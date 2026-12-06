@@ -1,4 +1,4 @@
-/* Code version: v1.4.0-codex.0 */
+/* Code version: v1.4.2-codex.0 */
 
 (() => {
     "use strict";
@@ -174,8 +174,13 @@
             const units = { sessions: "sessions", conversations: "sessions", images: "images", answers: "answers", resources: "resources", items: "items", sources: "sources" };
             const unit = units[task.unit] || "items";
             const measured = total > 0;
-            const percent = measured ? Math.min(100, processed / total * 100) : 0;
-            const displayPercent = unit === "sources" ? Math.floor(percent) : Math.round(percent);
+            const countsComplete = measured && processed >= total;
+            const saving = task.phase === "committing";
+            const complete = countsComplete && !saving;
+            // Keep the two-decimal accessibility value below 100 while work remains.
+            const percent = measured ? Math.min(complete ? 100 : 99.99, processed / total * 100) : 0;
+            const rounded = unit === "sources" ? Math.floor(percent) : Math.round(percent);
+            const displayPercent = complete ? 100 : Math.min(99, rounded);
             const progressText = measured
                 ? `${formatter.format(processed)} / ${formatter.format(total)} ${unit} processed (${displayPercent}%)`
                 : processed > 0 ? `${formatter.format(processed)} ${unit} processed` : "Waiting for a work-item total.";
@@ -183,11 +188,13 @@
             const progressLabel = unit === "sources" ? "source processing progress" : "cache progress";
             item.track.setAttribute("aria-label", `${label} ${progressLabel}`);
             item.track.classList.toggle("is-indeterminate", !measured);
-            item.track.setAttribute("aria-valuetext", !measured && processed > 0
-                ? `${progressText}; total not yet known.` : progressText);
+            let accessibleText = progressText;
+            if (!measured && processed > 0) accessibleText += "; total not yet known.";
+            if (countsComplete && saving) accessibleText += ". Saving cached items.";
+            item.track.setAttribute("aria-valuetext", accessibleText);
             if (measured) {
                 item.track.setAttribute("aria-valuenow", String(Math.round(percent * 100) / 100));
-                item.fill.style.width = `${percent}%`;
+                item.fill.style.width = complete ? "100%" : `min(${percent}%, calc(100% - 1px))`;
             } else {
                 item.track.removeAttribute("aria-valuenow");
                 item.fill.style.removeProperty("width");

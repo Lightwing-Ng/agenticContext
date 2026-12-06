@@ -1,13 +1,13 @@
 """Read cached text sessions for the local browser."""
 
-# Code version: v1.31.3-codex.0
+# Code version: v1.32.0-codex.0
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit, urlunsplit
@@ -133,6 +133,7 @@ class ChatHistoryPage:
     project_options: tuple[ChatHistoryProjectOption, ...] = ()
     selected_project: str = ""
     messaging: dict[str, Any] | None = None
+    _wechat_search_counts: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def session_detail(self) -> bool:

@@ -1,6 +1,6 @@
 """Validate bounded, presentation-only WeChat refresh progress.
 
-Code version: v1.7.1-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from __future__ import annotations

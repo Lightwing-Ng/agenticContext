@@ -1,6 +1,6 @@
 """Read configured Mac WeChat sources into authenticated memory-only snapshots.
 
-Code version: v1.4.2-codex.0
+Code version: v1.5.1-codex.0
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from time import sleep
 
 from . import wechat_mac_refresh_cipher as cipher
 from .compute_resources import discover_compute_resources
@@ -30,10 +31,15 @@ MAX_KEY_FILES = 32
 MAX_KEY_RECORDS = 512
 MAX_NAMES = 1_000_000
 _DATABASE = re.compile(r"db_storage/message/message_[0-9]+\.db")
+DISCOVERY_DATABASE_PATHS = frozenset({
+    "db_storage/session/session.db",
+    "db_storage/contact/contact.db",
+})
 _DIRECTORY = re.compile(r"[A-Za-z0-9_.-]{1,256}")
 _ACCOUNT_DIRECTORY_SUFFIX = re.compile(r"[0-9a-fA-F]{4}")
 _HEX_KEY = re.compile(r"[0-9a-fA-F]{64}")
 _GROUP_SUFFIXES = ("", "-wal", "-shm", "-journal")
+_SNAPSHOT_RETRY_DELAYS = (0.2, 0.4)
 
 
 class RefreshError(ValueError):
@@ -261,7 +267,9 @@ class KeyRegistry:
             )
         )
 
-    def references(self, account_id, *, load_keys=False, account_directory=None):
+    def references(
+        self, account_id, *, load_keys=False, account_directory=None, discovery=False,
+    ):
         if not _valid_native_component(account_id):
             return []
         if account_directory is not None and not _valid_native_component(account_directory):
@@ -293,11 +301,22 @@ class KeyRegistry:
                 relative = row.get("relative_path")
                 if account_directory is not None and directory != account_directory:
                     continue
-                if not isinstance(relative, str) or _DATABASE.fullmatch(relative) is None:
+                if not isinstance(relative, str):
+                    continue
+                if discovery:
+                    if (
+                        relative not in DISCOVERY_DATABASE_PATHS
+                        or not matches_native_account_directory(account_id, directory)
+                    ):
+                        continue
+                elif _DATABASE.fullmatch(relative) is None:
                     continue
                 if "archive_account_id" in row:
                     declared_account = row["archive_account_id"]
-                    if declared_account != account_id and account_directory is None:
+                    if (
+                        declared_account != account_id and account_directory is None
+                        and not discovery
+                    ):
                         continue
                     if not matches_native_account_directory(declared_account, directory):
                         raise RefreshError("A configured key lost its explicit account binding.")
@@ -463,3 +482,18 @@ def read_database(reference, *, check_cancel=None):
     except BaseException:
         connection.close()
         raise
+
+
+def read_database_with_retry(reference, *, check_cancel=None, reader=None, wait=None):
+    """Retry transient encrypted-source identity changes before using any rows."""
+    check_cancel = check_cancel if check_cancel is not None else lambda: None
+    reader = read_database if reader is None else reader
+    wait = sleep if wait is None else wait
+    for delay in _SNAPSHOT_RETRY_DELAYS:
+        try:
+            return reader(reference, check_cancel=check_cancel)
+        except SourceSnapshotChanged:
+            check_cancel()
+            wait(delay)
+            check_cancel()
+    return reader(reference, check_cancel=check_cancel)

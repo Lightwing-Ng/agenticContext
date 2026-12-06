@@ -1,6 +1,6 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.2.2-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -233,6 +233,128 @@ def test_stage_is_review_only_and_retains_complete_original_rows(completion_fixt
             ]
             == "app"
         )
+
+
+def test_account_keyword_search_reads_complete_scoped_overlay_once(completion_fixture, monkeypatch):
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    repository = WechatArchiveRepository(fixture["root"])
+    reference = repository.query(kind="group", query="Verified reply")
+    assert [row["id"] for row in reference["conversations"]] == [fixture["conversation"]["id"]]
+
+    plans = []
+    connect = sqlite3.connect
+
+    class PlanConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.startswith("SELECT 1 FROM secondary_completion_timeline_messages WHERE conversation_id="):
+                plans.append([row[3] for row in super().execute("EXPLAIN QUERY PLAN " + sql, parameters)])
+            return super().execute(sql, parameters)
+
+    def record_query_plan(*args, **kwargs):
+        kwargs.setdefault("factory", PlanConnection)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", record_query_plan)
+    scopes = []
+    validate = completions._validate_completion_catalog
+
+    def observe(*args, **kwargs):
+        validated = validate(*args, **kwargs)
+        scopes.extend(validated)
+        return validated
+
+    monkeypatch.setattr(completions, "_validate_completion_catalog", observe)
+    actual = repository.query(
+        account="account:" + sender.PRIMARY, kind="group", query="Verified reply",
+        strict_timeline=True,
+    )
+    assert scopes == [fixture["conversation"]["id"]]
+    assert actual["conversations"] == reference["conversations"]
+    assert actual["message_count"] == reference["message_count"]
+    assert actual["count"] == reference["count"] == 1
+    assert plans
+    for plan in plans:
+        assert any("message_conversation_time" in step and "conversation_id=?" in step for step in plan)
+        assert not any("SCAN main.messages" in step or "AUTOMATIC" in step for step in plan)
+    scopes.clear()
+    empty = repository.query(
+        account="account:wxid_another", kind="group", query="Verified reply", strict_timeline=True,
+    )
+    assert empty["count"] == 0 and scopes == []
+
+
+def test_many_scopes_share_one_snapshot_resolver_and_reuse_pinned_proofs(monkeypatch):
+    populated = [f"room-{n}" for n in range(180)]
+    empty = [f"empty-{n}" for n in range(300)]
+    replayed = []
+    snapshots = []
+    monkeypatch.setattr(completions, "_CACHE", {})
+
+    def resolve(*_args):
+        snapshots.append(object())
+        return snapshots[-1]
+
+    def replay(*_args, conversation_id, snapshots):
+        replayed.append((conversation_id, snapshots))
+
+    class Pins:
+        relocation = None
+
+        def require_current(self):
+            pass
+
+    monkeypatch.setattr(completions, "_snapshot_resolver", resolve)
+    monkeypatch.setattr(completions, "_validate_entries", replay)
+    with closing(sqlite3.connect(":memory:")) as catalog:
+        for table in ("entries", "messages"):
+            # Only the directory columns are relevant to indexed presence probes.
+            catalog.execute("CREATE TABLE " + table + "(conversation_id TEXT PRIMARY KEY)")
+            catalog.executemany(
+                "INSERT INTO " + table + " VALUES(?)", [(key,) for key in populated]
+            )
+
+        def validate(scopes, generation="first"):
+            return completions._validate_completion_scopes(catalog, None, None, Pins(), generation, scopes)
+
+        assert validate(empty) == [] and snapshots == []
+        scopes = [*empty, *populated, populated[0]]
+        assert validate(scopes) == populated
+        assert replayed == [(key, snapshots[0]) for key in populated]
+        replayed.clear()
+        assert validate(reversed(populated)) == populated[::-1]
+        assert not replayed and len(snapshots) == 1
+        assert "first" not in completions._CACHE
+        assert validate(populated[:2], generation="changed") == populated[:2]
+        assert replayed == [(key, snapshots[1]) for key in populated[:2]]
+
+
+@pytest.mark.parametrize("malformation", ["entries_only", "messages_only", "extra_message", "wrong_scope"])
+def test_scoped_read_rejects_unpaired_and_misplaced_rows(completion_fixture, malformation):
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    target = completions.completion_path(fixture["root"])
+    scope = fixture["conversation"]["id"]
+    with closing(sqlite3.connect(target)) as altered, altered:
+        if malformation == "entries_only":
+            altered.execute("DELETE FROM messages WHERE conversation_id=?", (scope,))
+        elif malformation == "messages_only":
+            altered.execute("DELETE FROM entries WHERE conversation_id=?", (scope,))
+        elif malformation == "extra_message":
+            altered.execute("DELETE FROM entries WHERE id=?", (fixture["quote"]["id"],))
+        else:
+            scope = "another-room"
+            altered.execute("UPDATE entries SET conversation_id=?", (scope,))
+            altered.execute("UPDATE messages SET conversation_id=?", (scope,))
+    with closing(completions._readonly(fixture["history"])) as connection:
+        _, _, status = completions.attach_secondary_message_completions(
+            connection, fixture["history"], "main.conversations", "main.messages",
+            conversation_ids=["empty", scope],
+        )
+        assert status == "invalid"
+        assert connection.execute(
+            "SELECT 1 FROM temp.sqlite_master WHERE name=?", (completions.MESSAGE_TABLE,)
+        ).fetchone() is None
 
 
 def test_published_overlay_drives_sql_paging_search_and_complete_export(

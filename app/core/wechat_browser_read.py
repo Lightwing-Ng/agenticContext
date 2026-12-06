@@ -1,13 +1,14 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.6.1-codex.0
+Code version: v1.9.0-codex.0
 """
 
 from collections import OrderedDict, deque
 from contextlib import closing
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 import json
 from itertools import islice
+import logging
 from pathlib import Path
 import secrets
 import sqlite3
@@ -16,7 +17,7 @@ import sys
 from threading import Condition, Event, Lock, Thread
 import time
 
-from .wechat_archive import WechatResourceTimelineProjectionError, WechatTimelineProjectionError
+from .wechat_archive import WechatResourceTimelineProjectionError, WechatSearchCountChanged, WechatTimelineProjectionError
 
 
 MAX_TASKS = 16
@@ -167,6 +168,16 @@ class WechatBrowserReadService:
             raise ValueError("Saved-view inputs changed during identity collection.")
         return json.dumps((inputs, managed, fingerprint, code), sort_keys=True)
 
+    def _request_pin(self, parameters):
+        pin = self._pin()
+        if self._pin_override is not None or not parameters.get("session"):
+            return pin
+        from .wechat_archive import wechat_archive_path
+        from .wechat_live_store import session_revision
+
+        revision = session_revision(wechat_archive_path(self.root), parameters["session"])
+        return (pin, revision) if revision else pin
+
     def _proofs(self):
         if self._pin_override is not None:
             return ()
@@ -186,7 +197,12 @@ class WechatBrowserReadService:
             raise ValueError("Saved-view proofs changed during checking.")
         return before, tuple(sorted(files))
 
-    def _view_proofs(self, parameters):
+    def _view_proofs(self, parameters, counts=None):
+        if counts is not None:
+            from .wechat_archive import WechatArchiveRepository
+            from .wechat_conversation_events import search_count_fingerprint
+
+            return search_count_fingerprint(WechatArchiveRepository(self.root), counts["sessions"])
         session = parameters.get("session")
         if not session or self._pin_override is not None:
             return self._proofs()
@@ -390,7 +406,7 @@ class WechatBrowserReadService:
     def acquire(self, parameters, *, wait=True, _restart=True, _consume=True):
         """Return the exact verified view or a bounded nonblocking job handle."""
         parameters = dict(parameters)
-        pin = self._pin()
+        pin = self._request_pin(parameters)
         key = (pin, json.dumps(parameters, sort_keys=True))
         with self._condition:
             if self._closing:
@@ -442,6 +458,7 @@ class WechatBrowserReadService:
         with self._condition:
             candidate = task.get("result")
             previous_video_pin = task.get("video_pin")
+            search_counts = task.get("search_counts")
         projected, video_pin = self._refresh_video_hints(candidate, previous_video_pin)
         projected_size = None
         if projected is not candidate:
@@ -452,8 +469,8 @@ class WechatBrowserReadService:
 
                 projected = refresh_video_sender_hints(self.root, candidate, available=False)
                 video_pin = None
-        current_proofs = self._view_proofs(parameters) if candidate is not None else None
-        current_pin = self._pin() if candidate is not None else None
+        current_proofs = self._view_proofs(parameters, search_counts) if candidate is not None else None
+        current_pin = self._request_pin(parameters) if candidate is not None else None
         may_follow = candidate is not None and current_pin != task["pin"] and self._may_follow_source(parameters)
         drift = competing_video_update = False
         with self._condition:
@@ -482,8 +499,11 @@ class WechatBrowserReadService:
                     elif task["video_pin"] != video_pin:
                         competing_video_update = True
                     ready_public = self._public(task)
-                    if parameters.get("session"):
-                        # The exact detail stays reusable under its source and proof pins.
+                    if parameters.get("session") or (
+                        parameters.get("account") and str(parameters.get("query") or "").strip()
+                    ):
+                        # Every open rechecks the source and count proofs. Keep costly
+                        # verified searches and details within the same LRU and byte limits.
                         task["retained"] = True
                         self._tasks.move_to_end(task["task_id"])
                     else:
@@ -522,6 +542,7 @@ class WechatBrowserReadService:
     def _discard(self, task):
         self._result_bytes -= task.get("size", 0)
         task["result"], task["size"] = None, 0
+        task.pop("search_counts", None)
 
     def _run(self, queue):
         while True:
@@ -532,12 +553,16 @@ class WechatBrowserReadService:
                     return
                 task = self._tasks[queue.popleft()]
             try:
-                if self._pin() != task["pin"]:
+                if self._request_pin(task["parameters"]) != task["pin"]:
                     raise WechatReadSourceChanged
                 parameters = task["parameters"]
                 loader = self._load if self.loader is None else self.loader
+                account_search = bool(
+                    parameters.get("account") and str(parameters.get("query") or "").strip()
+                    and not parameters.get("session")
+                )
                 strict_timeline = (
-                    bool(parameters.get("session"))
+                    (parameters.get("session") or account_search)
                     and loader == self._load and self.validator == self._validate
                 )
                 page = None
@@ -549,14 +574,20 @@ class WechatBrowserReadService:
                     if self._closing:
                         raise RuntimeError("The saved-view reader is shutting down.")
                 # A conversation read may publish counts while a list page is built.
-                list_proofs = self._proofs() if not parameters.get("session") else None
+                scoped_counts = account_search and strict_timeline and self._history_required
+                list_proofs = self._proofs() if not parameters.get("session") and not scoped_counts else None
                 video_pin = (
                     self._video_evidence_pin() if parameters.get("session")
                     and parameters.get("chat_kind") != "direct" else None
                 )
                 # Reuse the loader's strict connection instead of building and discarding its timeline.
                 if page is None:
-                    page = self._load_conversation(parameters) if strict_timeline else loader(parameters)
+                    if strict_timeline and account_search:
+                        page = self._load(parameters, strict_timeline=True)
+                    elif strict_timeline:
+                        page = self._load_conversation(parameters)
+                    else:
+                        page = loader(parameters)
                 metadata = page.messaging or {}
                 if metadata.get("resource_index_status") in {"stale", "invalid"}:
                     raise _UnverifiedResourceIndex
@@ -567,10 +598,14 @@ class WechatBrowserReadService:
                     raise ValueError("The saved message projection is not verified.")
                 page, video_pin = self._refresh_video_hints(page, video_pin)
                 size = _result_size(page)
-                proofs = self._view_proofs(parameters)
-                if list_proofs is not None and list_proofs != proofs:
+                counts = getattr(page, "_wechat_search_counts", None)
+                proofs = self._view_proofs(parameters, counts)
+                if scoped_counts:
+                    if counts is None or counts["fingerprint"] != proofs:
+                        raise WechatReadSourceChanged
+                elif list_proofs is not None and list_proofs != proofs:
                     raise ValueError("Conversation counts changed while building the saved list.")
-                if self._pin() != task["pin"]:
+                if self._request_pin(task["parameters"]) != task["pin"]:
                     raise WechatReadSourceChanged
                 with self._condition:
                     if self._closing:
@@ -581,9 +616,12 @@ class WechatBrowserReadService:
                         if previous is not task and previous.get("result") is not None:
                             self._expire_result(previous, "This saved view expired. Try loading it again.")
                     self._result_bytes += size
+                    if counts is not None:
+                        task["search_counts"] = counts
+                        page = replace(page, _wechat_search_counts=None)
                     task.update(result=page, size=size, proofs=proofs, video_pin=video_pin, finished=time.monotonic(),
                                 state="succeeded", message="Saved records are ready.")
-            except WechatReadSourceChanged:
+            except (WechatReadSourceChanged, WechatSearchCountChanged):
                 may_follow = self._may_follow_source(task["parameters"])
                 with self._condition:
                     task.update(state="failed", message="Saved records changed while this view was being checked.")
@@ -592,7 +630,16 @@ class WechatBrowserReadService:
             except (_UnverifiedResourceIndex, WechatResourceTimelineProjectionError):
                 with self._condition:
                     task.update(state="failed", message=_RESOURCE_INDEX_WARNING)
-            except Exception:
+            except Exception as error:
+                # Log the failing code location without recording the query or archive contents.
+                trace = error.__traceback__
+                while trace.tb_next is not None:
+                    trace = trace.tb_next
+                logging.getLogger(__name__).warning(
+                    "Saved-view read failed at %s.%s:%d (%s).",
+                    trace.tb_frame.f_globals.get("__name__"), trace.tb_frame.f_code.co_name,
+                    trace.tb_lineno, getattr(error, "sqlite_errorname", type(error).__name__),
+                )
                 with self._condition:
                     task.update(state="failed", message="Saved records could not be checked. Try loading this view again.")
             finally:

@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.17.4-codex.0
+Code version: v1.19.1-codex.0
 """
 
 from __future__ import annotations
@@ -42,8 +42,8 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.17.4-codex.0"
-WRITER_VERSION = "v1.6.0-codex.0"
+CODE_VERSION = "v1.19.0-codex.0"
+WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
 MAX_PACKET_MESSAGES = 100_000
@@ -589,11 +589,49 @@ def _app_card_metadata(resource):
     }
 
 
+def _new_group_identity(packet):
+    from .wechat_mac_group_discovery import validate_group_discovery_proof
+
+    proof = packet["new_conversation"]
+    owner, peer = packet["account_id"], packet["peer_id"]
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    binding = packet.get("account_binding")
+    if (
+        not isinstance(proof, dict)
+        or set(proof) != {"schema_version", "partition_id", "discovery"}
+        or type(proof["schema_version"]) is not int
+        or proof["schema_version"] != 1
+        or proof["partition_id"] != partition
+        or packet["session_id"] != "wechat:" + _identifier(partition, peer)
+        or packet["conversation_kind"] != "group"
+        or not peer.endswith(("@chatroom", "@im.chatroom"))
+        or packet["anchors"] != []
+        or not isinstance(binding, dict)
+        or binding.get("schema_version") != 2
+    ):
+        raise ValueError("A new Mac group needs independent native account and group proofs.")
+    _account_binding_shape(packet)
+    if any(anchor["peer_id"] == peer for anchor in binding["anchors"]):
+        raise ValueError("A new Mac group cannot supply its own account witness.")
+    title = validate_group_discovery_proof(
+        proof["discovery"], account_id=owner, peer_id=peer,
+        source=packet["source"], peer_proof=packet["peer_proof"],
+    )
+    if proof["discovery"]["message"]["owner_proof"] != binding["owner_proof"]:
+        raise ValueError("A new Mac group conflicts with the authenticated message-source owner.")
+    return {
+        "id": packet["session_id"], "partition_id": partition,
+        "account_key": "account:" + owner, "peer_id": peer, "title": title,
+        "kind": "group", "message_count": 0, "first_sort": 0, "last_sort": 0,
+        "first_time": "", "last_time": "", "latest_text": "",
+    }
+
+
 def _validate_packet(packet, accounts):
     required = legacy._PACKET_FIELDS | {"conversation_kind", "peer_proof"}
     if (
         not isinstance(packet, dict)
-        or set(packet) - (required | {"account_binding"})
+        or set(packet) - (required | {"account_binding", "new_conversation"})
         or required - set(packet)
         or packet.get("schema_version") != 2
         or type(packet["schema_version"]) is not int
@@ -642,6 +680,8 @@ def _validate_packet(packet, accounts):
         raise ValueError(
             "The Mac conversation kind conflicts with its native peer namespace."
         )
+    if "new_conversation" in packet:
+        _new_group_identity(packet)
     seen = {}
     for message in packet["messages"]:
         required_message = legacy._MESSAGE_FIELDS - {
@@ -816,8 +856,28 @@ def _binding(connection, packet):
         "JOIN main.partitions p ON p.id=c.partition_id WHERE c.id=?",
         (packet["session_id"],),
     ).fetchone()
+    new_group = _new_group_identity(packet) if "new_conversation" in packet else None
+    if new_group is not None:
+        owner = packet["account_id"]
+        partition = connection.execute(
+            "SELECT 1 FROM main.partitions WHERE id=? AND account_id=? AND account_key=? "
+            "AND identity_status='Verified archive ID'",
+            (new_group["partition_id"], owner, new_group["account_key"]),
+        ).fetchone()
+        another = connection.execute(
+            "SELECT 1 FROM main.conversations c JOIN main.partitions p ON p.id=c.partition_id "
+            "WHERE c.peer_id=? AND c.account_key=? AND p.account_id=? AND c.id<>? "
+            "AND p.account_key=c.account_key AND p.identity_status IN "
+            "('Verified archive ID','Corroborated export ID') LIMIT 1",
+            (new_group["peer_id"], new_group["account_key"], owner, new_group["id"]),
+        ).fetchone()
+        if partition is None or another is not None:
+            raise ValueError("The new Mac group conflicts with its canonical archive scope.")
     if row is None:
-        raise ValueError("Mac recovery bank cannot create an unproved conversation.")
+        if new_group is None:
+            raise ValueError("Mac recovery bank cannot create an unproved conversation.")
+        _validate_account_binding(connection, packet)
+        return new_group
     value = dict(row)
     if (
         value["peer_id"] != packet["peer_id"]
@@ -2223,6 +2283,11 @@ def stage_mac_recovery_bank(
                 "INSERT OR IGNORE INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 tuple(conversation[key] for key in legacy._CONVERSATION_COLUMNS),
             )
+            if "new_conversation" in packet:
+                output.execute(
+                    "UPDATE conversations SET title=? WHERE id=?",
+                    (conversation["title"], session),
+                )
             if progress is not None:
                 progress(
                     {
@@ -2436,6 +2501,7 @@ def _validate_bank(
             "v1.5.0-codex.0",
             "v1.5.1-codex.0",
             "v1.5.2-codex.0",
+            "v1.6.0-codex.0",
             VERSION,
         ),
         "4": (
@@ -2446,6 +2512,7 @@ def _validate_bank(
             "v1.5.0-codex.0",
             "v1.5.1-codex.0",
             "v1.5.2-codex.0",
+            "v1.6.0-codex.0",
             VERSION,
         ),
     }
@@ -2816,31 +2883,38 @@ def _remember_published_bank(history, target, candidate_identity, receipt, metad
         return
 
 
-def _validated_bank_metadata(path, history, identity, inputs):
-    """Share the complete pinned proof between ordinary reads and staging."""
+def _validated_bank_metadata(path, history, identity, inputs, *, verified_only=False):
+    """Share a pinned proof. A verified-only read never starts or waits for a bank scan."""
+    from . import wechat_macos_bank_validation_cache as proof_cache
+
     key = _validation_key(path, identity, inputs)
+
+    def unchanged():
+        return (
+            _identity(path) == identity and _inputs(Path(history)) == inputs
+            and _validation_key(path, identity, inputs) == key
+        )
+
     with _LOCK:
         metadata = _VALIDATED.get(key)
         pending = _VALIDATING.get(key) if metadata is None else None
-        owner = metadata is None and pending is None
+        owner = metadata is None and pending is None and not verified_only
         if owner:
             pending = Future()
             _VALIDATING[key] = pending
+    if metadata is None and verified_only:
+        pin = proof_cache.proof_pin(path, history, identity, inputs)
+        metadata = proof_cache.read_proof(path.parent / "browser_cache", pin, unchanged)
+        if metadata is None:
+            return None
+        _remember_validated_bank(key, metadata)
     if metadata is None:
         if not owner:
             metadata = pending.result()
         else:
             try:
-                from . import wechat_macos_bank_validation_cache as proof_cache
-
                 directory = path.parent / "browser_cache"
                 pin = proof_cache.proof_pin(path, history, identity, inputs)
-
-                def unchanged():
-                    return (
-                        _identity(path) == identity and _inputs(Path(history)) == inputs
-                        and _validation_key(path, identity, inputs) == key
-                    )
 
                 metadata = proof_cache.read_proof(directory, pin, unchanged)
                 if metadata is None:
@@ -2870,7 +2944,7 @@ def _validated_bank_metadata(path, history, identity, inputs):
     return metadata
 
 
-def _attach(connection, history):
+def _attach(connection, history, *, verified_only=False):
     history = Path(history)
     path = history.with_name("macos_recovery.sqlite3")
     identity = _identity(path, optional=True)
@@ -2881,6 +2955,8 @@ def _attach(connection, history):
         "ATTACH DATABASE ? AS macos_recovery_bank",
         (path.resolve().as_uri() + "?mode=ro&immutable=1",),
     )
+    if verified_only:
+        return _validated_bank_metadata(path, history, identity, inputs, verified_only=True)
     return _validated_bank_metadata(path, history, identity, inputs)
 
 
@@ -3118,8 +3194,44 @@ def _validate_shadow_scope(connection, history, inputs):
         raise ValueError("A Mac shadow input changed during source validation.")
 
 
+_CONVERSATION_IDENTITY = ("id", "partition_id", "account_key", "peer_id", "kind")
+
+
+def _proved_bank_group(connection, row):
+    """Revalidate joined source proofs before admitting the bank's scope metadata."""
+    titles = set()
+    for source_id, recorded in connection.execute(
+        "SELECT source_id,proof FROM macos_recovery_bank.conversation_proofs WHERE conversation_id=?",
+        (row["id"],),
+    ):
+        proof = json.loads(recorded)
+        bound = _binding(connection, proof)
+        if any(bound[key] != row[key] for key in _CONVERSATION_IDENTITY):
+            raise ValueError("A Mac bank conversation differs from its authenticated scope.")
+        if "new_conversation" in proof:
+            retained = connection.execute(
+                "SELECT proof FROM macos_recovery_bank.sources WHERE id=?", (source_id,),
+            ).fetchone()
+            if retained is None or recorded != retained[0] or source_id != _sha(proof):
+                raise ValueError("A new Mac group has an inconsistent source proof.")
+            titles.add(bound["title"])
+    return row["title"] in titles
+
+
+def recovered_group_scope(connection, history_path, session):
+    """Resolve one authenticated recovery-only group for another scoped refresh."""
+    if _attach(connection, history_path) is None:
+        return None
+    row = connection.execute(
+        "SELECT * FROM macos_recovery_bank.conversations WHERE id=? AND kind='group'", (session,),
+    ).fetchone()
+    if row is None or not _proved_bank_group(connection, row):
+        return None
+    return row
+
+
 def attach_mac_recovery_bank(
-    connection, history_path, conversation_table, message_table, *, conversation_id=None
+    connection, history_path, conversation_table, message_table, *, conversation_id=None, verified_only=False
 ):
     """Attach an indexed bank while retaining existing JSON and native timeline rows."""
     default = (conversation_table, message_table)
@@ -3129,7 +3241,14 @@ def attach_mac_recovery_bank(
             for value in default
         ):
             raise ValueError("Unsupported Mac bank input timeline tables.")
-        metadata = _attach(connection, history_path)
+        if verified_only:
+            if not conversation_id:
+                raise ValueError("A verified-only bank read needs an exact conversation.")
+            metadata = _attach(connection, history_path, verified_only=True)
+            if metadata is None and Path(history_path).with_name("macos_recovery.sqlite3").exists():
+                return *default, "pending"
+        else:
+            metadata = _attach(connection, history_path)
         if metadata is None:
             return *default, "absent"
         rows = connection.execute(
@@ -3138,6 +3257,12 @@ def attach_mac_recovery_bank(
             (conversation_id,) if conversation_id else (),
         ).fetchall()
         if not rows:
+            if conversation_id:
+                # The bank metadata passed verification. Other source sessions
+                # may own authenticated events for this exact account and peer.
+                connection.execute(
+                    "CREATE TEMP TABLE macos_recovery_bank_validated(ready INTEGER)"
+                )
             return *default, "absent"
         connection.execute(
             "CREATE TEMP TABLE macos_recovery_bank_scopes(id TEXT PRIMARY KEY) WITHOUT ROWID"
@@ -3146,17 +3271,22 @@ def attach_mac_recovery_bank(
             "INSERT INTO macos_recovery_bank_scopes VALUES(?)",
             [(row["id"],) for row in rows],
         )
-        for row in rows:
-            for record in connection.execute(
-                "SELECT proof FROM macos_recovery_bank.conversation_proofs WHERE conversation_id=?",
-                (row["id"],),
-            ):
-                _binding(connection, json.loads(record[0]))
+        proved_groups = {row["id"] for row in rows if _proved_bank_group(connection, row)}
         shadow_filter = ""
         if metadata["schema_version"] in {"2", "3", "4"}:
-            _validate_shadow_sources(
-                connection, history_path, conversation_id=conversation_id
-            )
+            if verified_only:
+                has_shadows = connection.execute(
+                    "SELECT 1 FROM macos_recovery_bank.shadow_replacements WHERE conversation_id=? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if has_shadows:
+                    bank = Path(history_path).with_name("macos_recovery.sqlite3")
+                    prefix = (str(bank.resolve()), _json(_identity(bank)), _json(_inputs(Path(history_path))))
+                    with _LOCK:
+                        if not any((*prefix, scope) in _SHADOW_VALIDATED for scope in (conversation_id, None)):
+                            return *default, "pending"
+            else:
+                _validate_shadow_sources(connection, history_path, conversation_id=conversation_id)
             shadow_filter = (
                 " WHERE NOT EXISTS(SELECT 1 FROM macos_recovery_bank.shadow_replacements s "
                 "WHERE s.original_id=m.id AND s.conversation_id IN "
@@ -3192,22 +3322,23 @@ def attach_mac_recovery_bank(
                 "SELECT * FROM temp.macos_recovery_bank_input_conversations WHERE id=?", (row["id"],)
             ).fetchone()
             if existing is None:
-                raise ValueError(
-                    "A Mac bank cannot create an unproved source conversation."
+                if row["id"] not in proved_groups:
+                    raise ValueError("A Mac bank cannot create an unproved source conversation.")
+                value = dict(row)
+            else:
+                value = dict(existing)
+                first_new = row["first_sort"] > 0 and (
+                    value["first_sort"] == 0 or row["first_sort"] < value["first_sort"]
                 )
-            value = dict(existing)
-            first_new = row["first_sort"] > 0 and (
-                value["first_sort"] == 0 or row["first_sort"] < value["first_sort"]
-            )
-            last_new = row["last_sort"] >= value["last_sort"]
-            value.update(
-                message_count=value["message_count"] + row["message_count"],
-                first_sort=row["first_sort"] if first_new else value["first_sort"],
-                first_time=row["first_time"] if first_new else value["first_time"],
-                last_sort=row["last_sort"] if last_new else value["last_sort"],
-                last_time=row["last_time"] if last_new else value["last_time"],
-                latest_text=row["latest_text"] if last_new else value["latest_text"],
-            )
+                last_new = row["last_sort"] >= value["last_sort"]
+                value.update(
+                    message_count=value["message_count"] + row["message_count"],
+                    first_sort=row["first_sort"] if first_new else value["first_sort"],
+                    first_time=row["first_time"] if first_new else value["first_time"],
+                    last_sort=row["last_sort"] if last_new else value["last_sort"],
+                    last_time=row["last_time"] if last_new else value["last_time"],
+                    latest_text=row["latest_text"] if last_new else value["latest_text"],
+                )
             connection.execute(
                 "INSERT INTO macos_recovery_bank_conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 tuple(value[key] for key in legacy._CONVERSATION_COLUMNS),

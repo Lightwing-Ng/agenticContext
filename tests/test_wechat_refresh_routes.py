@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from types import SimpleNamespace
@@ -110,6 +110,27 @@ def test_member_snapshot_outcome_remains_independent_of_successful_message_refre
     assert response.json == {
         "state": "succeeded", "added": 0, "total": 0, "member_snapshot": outcome, "partial": False,
     }
+
+
+def test_live_status_reads_only_selected_account_health(refresh_client):
+    client, _, calls = refresh_client
+    endpoint = "/api/browser/wechat/live/status"
+    assert client.get(endpoint, query_string={"account_id": ACCOUNT}).json == {"state": "unavailable"}
+    service = Mock()
+    client.application.extensions["wechat_live_capture"] = service
+    for state in ("live", "catching_up", "paused", "unrecognized"):
+        service.status.return_value = {"state": state, "key": "private", "text": "private"}
+        result = client.get(endpoint, query_string={"account_id": ACCOUNT})
+        assert result.json == {"state": "unavailable" if state == "unrecognized" else state}
+        assert result.cache_control.no_store
+        service.status.assert_called_with(ACCOUNT)
+    service.reset_mock()
+    assert client.get(endpoint, query_string={"account_id": "../x"}).status_code == 400
+    remote = client.get(endpoint, query_string={"account_id": ACCOUNT},
+                        environ_overrides={"REMOTE_ADDR": "198.51.100.1"})
+    assert remote.status_code == 403
+    service.status.assert_not_called()
+    assert calls == []
 
 
 @pytest.mark.parametrize(("endpoint", "payload", "method"), [

@@ -1,0 +1,283 @@
+"""Store authenticated local changes and reader checkpoints in one transaction.
+
+Code version: v1.3.0-codex.0
+"""
+
+from contextlib import closing
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from threading import RLock
+
+from .wechat_archive import _identifier, _time_fields, wechat_archive_path
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS checkpoints(
+ account TEXT NOT NULL, shard TEXT NOT NULL, cursor TEXT NOT NULL,
+ PRIMARY KEY(account,shard)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS last_gaps(
+ account TEXT NOT NULL, shard TEXT NOT NULL, cursor TEXT NOT NULL,
+ PRIMARY KEY(account,shard)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS events(
+ sequence INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+ account TEXT NOT NULL, peer TEXT NOT NULL, conversation_id TEXT NOT NULL,
+ server TEXT NOT NULL, ordinal INTEGER NOT NULL, sender_id TEXT NOT NULL,
+ sender_label TEXT NOT NULL, direction TEXT NOT NULL, text TEXT NOT NULL,
+ time_sort REAL NOT NULL, timestamp_value TEXT NOT NULL, timestamp_label TEXT NOT NULL,
+ time_basis TEXT NOT NULL, provenance TEXT NOT NULL, quality_flags TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS live_session_sequence ON events(conversation_id,sequence);
+CREATE INDEX IF NOT EXISTS live_session_time ON events(conversation_id,time_sort,ordinal,id);
+CREATE INDEX IF NOT EXISTS live_server ON events(account,peer,server);
+CREATE INDEX IF NOT EXISTS live_recall_notices ON events(conversation_id,sequence)
+ WHERE ordinal % 2 = 1;
+"""
+_SESSION = re.compile(r"wechat:[0-9a-f]{64}")
+_TABLE = re.compile(r"(?:(?:main|temp)\.)?[a-zA-Z_][a-zA-Z0-9_]*")
+_UNSET = object()
+_MATCH = (
+    "a.conversation_id=m.conversation_id AND a.time_sort=m.time_sort AND a.text=m.text "
+    "AND CASE WHEN json_valid(a.provenance) THEN "
+    "CAST(json_extract(a.provenance,'$.server_id') AS TEXT)=m.server "
+    "AND json_extract(a.provenance,'$.message_type')=json_extract(m.provenance,'$.message_type') END"
+)
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _path(history):
+    return Path(history).parent.parent / "wechat_live" / "capture.sqlite3"
+
+
+def _private(path, *, directory=False):
+    value = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    return (expected(value.st_mode) and not value.st_mode & 0o077
+            and (not hasattr(os, "getuid") or value.st_uid == os.getuid()))
+
+
+def _reader_uri(path):
+    if not path.exists():
+        return None
+    if not _private(path.parent, directory=True) or not _private(path):
+        raise PermissionError("Live capture requires private local storage.")
+    return path.absolute().as_uri() + "?mode=ro"
+
+
+def _native_group_session(owner, peer):
+    """Return the discovery coordinate; timeline readers still verify the room."""
+    from .wechat_contacts import classify_wechat_identifier
+
+    if not isinstance(peer, str) or len(peer) > 1024 or classify_wechat_identifier(peer)["kind"] != "group":
+        return ""
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    return "wechat:" + _identifier(partition, peer)
+
+
+def _event(owner, shard, commit_id, event):
+    from .wechat_mac_refresh_projection import is_native_server_id
+    from .wechat_recall_notices import recall_notice
+
+    peer, session, msg = event["peer_id"], event["session_id"], event["message"]
+    if (not owner or not peer or (session and not _SESSION.fullmatch(session))
+            or not is_native_server_id(msg["server_id"])):
+        raise ValueError("Invalid live message identity.")
+    if not session:
+        session = _native_group_session(owner, peer)
+    native = msg.get("native_text", {})
+    server = msg["server_id"]
+    message_type = msg["local_type"] & 0xffffffff
+    stamp = datetime.fromtimestamp(msg["create_time"], UTC).isoformat()
+    proof = {
+        **{k: v for k, v in native.items() if k not in {"text", "flags"}},
+        "message_type": message_type, "source_time": stamp, "unix_timestamp": msg["create_time"],
+        "server_id": server, "text_extraction_kind": native.get("text_extraction_kind", "resource_placeholder"),
+        "live_capture": {
+            "shard": shard, "local_id": msg["local_id"], "content_sha256": msg["content_sha256"],
+            "commit_id": commit_id,
+        },
+    }
+    if "resource" in msg:
+        proof["resource_reference"] = {**msg["resource"], "availability": "metadata_only"}
+    recall = recall_notice(msg["text"], proof, peer_id=peer)
+    # A recall can replace the very same native row and server ID as its original.
+    key = [owner, peer, server, message_type, "recall" if recall else "message", msg["text"]]
+    message_id = hashlib.sha256(("wechat-live-v1\0" + _json(key)).encode()).hexdigest()
+    ordering, value, label, basis = _time_fields({"sent_at_utc_iso": stamp})
+    return (
+        message_id, owner, peer, session, server, msg["local_id"] * 2 + bool(recall), msg["sender_id"],
+        msg.get("sender_label", msg["sender_id"]), msg["direction"], msg["text"],
+        ordering, value, label, basis, _json(proof), _json(native.get("flags", [])),
+    )
+
+
+class LiveStore:
+    def __init__(self, local_store_root):
+        self.path = _path(wechat_archive_path(local_store_root))
+        self._writer = None
+        self._lock = RLock()
+
+    def _connection(self):
+        if self._writer is not None:
+            return self._writer
+        path = self.path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _private(path.parent, directory=True):
+            raise PermissionError("Live capture requires an owner-private directory.")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.close(fd)
+        if not _private(path):
+            raise PermissionError("Live capture requires an owner-private database.")
+        conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.executescript(_SCHEMA)
+        except BaseException:
+            conn.close()
+            raise
+        self._writer = conn
+        return conn
+
+    def checkpoint(self, account_id, shard):
+        with self._lock:
+            row = self._connection().execute(
+                "SELECT cursor FROM checkpoints WHERE account=? AND shard=?", (account_id, shard)
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def route_saved_groups(self, account_id):
+        """Backfill only the routing field on this verified account's unfiled group events."""
+        with self._lock:
+            conn = self._connection()
+            with conn:
+                peers = conn.execute(
+                    "SELECT DISTINCT peer FROM events WHERE conversation_id='' AND account=?",
+                    (account_id,),
+                ).fetchall()
+                routes = [(session, account_id, peer) for peer, in peers
+                          if (session := _native_group_session(account_id, peer))]
+                before = conn.total_changes
+                conn.executemany(
+                    "UPDATE events SET conversation_id=? WHERE conversation_id='' AND account=? AND peer=?",
+                    routes,
+                )
+                return conn.total_changes - before
+
+    def last_gap(self, account_id, shard):
+        with self._lock:
+            row = self._connection().execute(
+                "SELECT cursor FROM last_gaps WHERE account=? AND shard=?", (account_id, shard)
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def publish(self, account_id, shard, checkpoint, events, *, expected=_UNSET, gap=False):
+        with self._lock:
+            conn = self._connection()
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if expected is not _UNSET and self.checkpoint(account_id, shard) != expected:
+                    raise ValueError("Live capture checkpoint changed.")
+                cursor = _json(checkpoint)
+                commit_id = hashlib.sha256(cursor.encode()).hexdigest()
+                start = conn.total_changes
+                conn.executemany(
+                    "INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO NOTHING",
+                    (_event(account_id, shard, commit_id, event) for event in events),
+                )
+                added = conn.total_changes - start
+                conn.execute(
+                    "INSERT INTO checkpoints VALUES(?,?,?) ON CONFLICT(account,shard) "
+                    "DO UPDATE SET cursor=excluded.cursor WHERE cursor!=excluded.cursor",
+                    (account_id, shard, cursor),
+                )
+                if gap:
+                    conn.execute(
+                        "INSERT INTO last_gaps VALUES(?,?,?) ON CONFLICT(account,shard) "
+                        "DO UPDATE SET cursor=excluded.cursor WHERE cursor!=excluded.cursor",
+                        (account_id, shard, cursor),
+                    )
+                return added
+
+    def close(self):
+        with self._lock:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
+
+
+def _lookup(history, sql, argument):
+    uri = _reader_uri(_path(history))
+    if not uri:
+        return None
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        row = conn.execute(sql, (argument,)).fetchone()
+        return row[0] if row else None
+
+
+def session_revision(history, session):
+    return _lookup(history, "SELECT MAX(sequence) FROM events WHERE conversation_id=?", session)
+
+
+def live_message_conversation(history, identifier):
+    return _lookup(history, "SELECT conversation_id FROM events WHERE id=?", identifier) or None
+
+
+def live_timeline(connection, history, upstream, conversation, *, verified_events=None):
+    """Overlay authenticated changes only after resolving the archived session."""
+    if not _TABLE.fullmatch(upstream):
+        raise ValueError("Invalid live timeline source.")
+    from .wechat_peer_history import peer_history_timeline
+
+    upstream = peer_history_timeline(connection, upstream, conversation, verified_events=verified_events)
+    session = conversation["id"]
+    path = _path(history)
+    owner = conversation["account_id"]
+    peer = conversation["peer_id"]
+    if not owner or conversation["account_key"] != "account:" + owner or not peer:
+        return upstream
+    revision = session_revision(history, session)
+    if not revision:
+        return upstream
+    if not any(row[1] == "live_capture" for row in connection.execute("PRAGMA database_list")):
+        connection.execute("ATTACH DATABASE ? AS live_capture", (_reader_uri(path),))
+        connection.execute("CREATE TEMP TABLE live_scope(session TEXT,owner TEXT,peer TEXT,revision INTEGER)")
+        connection.execute("INSERT INTO temp.live_scope VALUES(?,?,?,?)", (session, owner, peer, revision))
+        connection.create_function("live_casefold", 1, str.casefold, deterministic=True)
+    connection.execute("DROP VIEW IF EXISTS temp.live_timeline")
+    connection.execute(
+        "CREATE TEMP VIEW live_timeline AS SELECT * FROM " + upstream +
+        " UNION ALL SELECT m.id,m.conversation_id,m.ordinal,m.sender_id,m.sender_label,m.direction,"
+        "m.text,m.time_sort,m.timestamp_value,m.timestamp_label,m.time_basis,m.provenance,"
+        "m.quality_flags,live_casefold(m.text) AS search_text FROM live_scope s "
+        "JOIN live_capture.events m ON m.conversation_id=s.session AND m.account=s.owner AND m.peer=s.peer "
+        "AND m.sequence<=s.revision WHERE NOT EXISTS(SELECT 1 FROM " + upstream + " a "
+        "WHERE " + _MATCH + ")"
+    )
+    return "temp.live_timeline"
+
+
+def archived_live_id(connection, upstream, conversation, identifier):
+    """Resolve a previously linked live event after a matching archive publication."""
+    if not _TABLE.fullmatch(upstream):
+        raise ValueError("Invalid live timeline source.")
+    if not any(row[1] == "live_capture" for row in connection.execute("PRAGMA database_list")):
+        return None
+    if connection.execute(
+        "SELECT 1 FROM temp.sqlite_master WHERE type='view' AND name='peer_history_timeline'"
+    ).fetchone():
+        upstream = "temp.peer_history_timeline"
+    matches = connection.execute(
+        "SELECT a.id FROM live_capture.events m JOIN " + upstream + " a ON " + _MATCH
+        + " WHERE m.id=? AND m.conversation_id=? AND m.peer=? AND m.account=? LIMIT 2",
+        (identifier, conversation["id"], conversation["peer_id"], conversation["account_id"]),
+    ).fetchall()
+    return matches[0][0] if len(matches) == 1 else None
