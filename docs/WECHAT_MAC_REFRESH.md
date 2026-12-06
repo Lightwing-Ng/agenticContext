@@ -7,8 +7,10 @@ or group conversation when local, owner-private database-key metadata matches it
 verified native account. It does not expose the action for official accounts,
 unclassified conversations, unconfigured accounts or nonlocal requests.
 
-The action starts one bounded background job for the canonical conversation ID.
-Duplicate activation reuses that job; another conversation waits until it finishes.
+A refresh for the same account or conversation reuses its queued or running job.
+The service accepts up to 32 jobs, including the active one. Queued jobs start in
+submission order after the preceding job finishes. Each reads the latest archive
+before comparing or saving changes.
 The existing centered waiting card reports progress, followed by a result notice.
 Success reloads the exact current URL and retains unrelated history state. Partial
 source coverage is explicit and does not establish complete account recovery.
