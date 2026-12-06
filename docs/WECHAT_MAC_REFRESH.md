@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.4.1-codex.0`
+Documentation version: `v1.4.2-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -73,6 +73,8 @@ account in that browser. The overview only opens it automatically when none of i
 known native accounts has configured message keys. Unreadable metadata is reported
 as unavailable rather than as a first-use setup. Existing configured accounts keep
 the manual entrypoint without an automatic interruption.
+While a saved view is loading on macOS, the page reserves the entrypoint's space.
+The guide becomes available after the view loads and its account can be selected.
 
 The account step looks for a single matching local directory with resident message
 databases. The directory match establishes local availability, without proving the

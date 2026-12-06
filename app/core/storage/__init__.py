@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.10.0-codex.0
+# Code version: v1.10.1-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -61,7 +61,7 @@ _LAZY_EXPORTS = {
     "wechat_history_browser": frozenset({"query_wechat_history"}),
     "wechat_html_export": frozenset({"normalize_html_clock"}),
     "wechat_mac_refresh": frozenset({"WechatMacRefreshService"}),
-    "wechat_mac_refresh_source": frozenset({"RefreshNotice"}),
+    "wechat_mac_refresh_source": frozenset({"RefreshNotice", "matches_native_account_directory"}),
     "wechat_session_export": frozenset({"WechatSessionExport", "WechatSessionSourceChanged"}),
     "storage.wechat_summary_read": frozenset({
         "ACCOUNT_SUMMARY_KINDS", "account_summary_page_pin", "account_summary_pin", "read_account_summary",
@@ -76,6 +76,8 @@ _LAZY_EXPORTS = {
 }
 # Facade names that differ from the member they expose.
 _LAZY_ALIASES = {
+    "WechatLiveCapture": ("wechat_live_capture", "LiveCapture"),
+    "checked_wechat_native_path": ("wechat_mac_refresh_source", "_checked_path"),
     "recover_wechat_exchange_import": ("wechat_exchange_import", "recover_interrupted_import"),
     "resolve_wechat_refresh_scope": ("wechat_mac_refresh_projection", "resolve_scope"),
     "WECHAT_REFRESH_BUSY_MESSAGE": ("wechat_global_guard", "BUSY_MESSAGE"),

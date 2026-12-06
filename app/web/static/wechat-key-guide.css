@@ -1,7 +1,11 @@
-/* Code version: v1.0.2-codex.0 */
+/* Code version: v1.0.3-codex.0 */
 /* This product adapter keeps the shared Workspace modal material and controls. */
 .wechat-key-guide-entry {
     margin-block: 8px;
+}
+
+.wechat-key-guide-entry[data-wechat-read-placeholder] {
+    visibility: hidden;
 }
 
 .browser-dialog.wechat-key-guide {

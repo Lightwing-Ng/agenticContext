@@ -1,6 +1,6 @@
 """Read committed native WAL changes without opening WeChat's SQLite connection.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from collections import Counter
@@ -24,7 +24,8 @@ MAX_BATCH_FRAMES = 256
 @contextmanager
 def _open(path):
     before = identity(_checked_path(path))
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
     try:
         info = os.fstat(fd)
         if (info.st_dev, info.st_ino) != before[:2]:
@@ -32,6 +33,14 @@ def _open(path):
         yield fd, before
     finally:
         os.close(fd)
+
+
+def _read_at(fd, size, offset):
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, offset)
+    # Each read pass owns its descriptors, so a seek cannot race another reader.
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
 
 
 def _digest(data):
@@ -61,7 +70,7 @@ def _commits(fd, header, start, seed, size, *, stop=None, max_batch=None):
     commits = []
     for i in range(start + 1, frames + 1):
         off = 32 + (i - 1) * FRAME_SIZE
-        data = os.pread(fd, FRAME_SIZE, off)
+        data = _read_at(fd, FRAME_SIZE, off)
         if len(data) != FRAME_SIZE or data[8:16] != header[16:24]:
             break
         n, size_after = struct.unpack(">II", data[:8])
@@ -96,7 +105,7 @@ class LiveShard:
 
     def _read_image(self, wfd, locator, key, salt, n):
         off, fingerprint = locator
-        raw = os.pread(wfd, 4096, off)
+        raw = _read_at(wfd, 4096, off)
         if _digest(raw) != fingerprint:
             raise SourceSnapshotChanged("The live WAL generation changed.")
         return cipher.decrypt_page(key, raw, n, salt)
@@ -114,7 +123,7 @@ class LiveShard:
                 mfd, main = stack.enter_context(_open(path))
                 if not 0 < main[2] <= cipher.MAX_DATABASE_BYTES or main[2] % 4096:
                     raise RefreshError("Unsupported live database size.")
-                first = os.pread(mfd, 4096, 0)
+                first = _read_at(mfd, 4096, 0)
                 salt = first[:16]
                 cipher._validate_plaintext_header(cipher.decrypt_page(ref.key, first, 1, salt))
                 wid = identity(wal, optional=True)
@@ -124,7 +133,7 @@ class LiveShard:
                 header = b""
                 if wid and wid[2]:
                     wfd, wid = stack.enter_context(_open(wal))
-                    header = os.pread(wfd, 32, 0)
+                    header = _read_at(wfd, 32, 0)
                     _wal_header(header)
 
                 def stable():
@@ -133,7 +142,7 @@ class LiveShard:
                     now = identity(wal, optional=True)
                     if (now or ())[:2] != (wid or ())[:2]:
                         raise SourceSnapshotChanged("The live WAL was replaced.")
-                    if wfd is not None and header != os.pread(wfd, 32, 0):
+                    if wfd is not None and header != _read_at(wfd, 32, 0):
                         raise SourceSnapshotChanged("The live WAL was reset.")
                     if wfd is None and now and now[2]:
                         raise SourceSnapshotChanged("The live WAL appeared.")
@@ -167,7 +176,7 @@ class LiveShard:
                 self._page_count = 0
         if frame:
             seed = tuple(cp["checksum"])
-            previous = os.pread(wfd, 24, 32 + (frame - 1) * FRAME_SIZE)
+            previous = _read_at(wfd, 24, 32 + (frame - 1) * FRAME_SIZE)
             if (len(previous) != 24 or previous[8:16] != header[16:24]
                     or struct.unpack(">II", previous[16:24]) != seed):
                 raise SourceSnapshotChanged("The acknowledged live WAL frame changed.")
@@ -203,7 +212,7 @@ class LiveShard:
                 def current(n):
                     if n in self._overlay:
                         return self._read_image(wfd, self._overlay[n], self.reference.key, salt, n)
-                    raw = os.pread(mfd, 4096, (n - 1) * 4096)
+                    raw = _read_at(mfd, 4096, (n - 1) * 4096)
                     return cipher.decrypt_page(self.reference.key, raw, n, salt)
                 count = self._page_count or main[2] // 4096
                 self._index = TableIndex(current, count, self.reference.account_id)
@@ -228,7 +237,7 @@ class LiveShard:
                     return self._read_image(wfd, self._overlay[n], key, salt, n)
                 if changed_main and (future[n] or not caught_up):
                     raise _HistoricalPageUnavailable("Earlier main page is unavailable after checkpoint")
-                raw = os.pread(mfd, 4096, (n - 1) * 4096)
+                raw = _read_at(mfd, 4096, (n - 1) * 4096)
                 return cipher.decrypt_page(key, raw, n, salt) if len(raw) == 4096 else None
 
             def read(n):

@@ -1,6 +1,6 @@
 """Expose metadata-only setup guidance for local Mac WeChat keys.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -12,9 +12,9 @@ import stat
 from flask import current_app, jsonify, request
 
 from app.core.agent import is_loopback_address
-from app.core.storage import archived_account_refresh_available
-from app.core.wechat_mac_refresh_source import (
-    _checked_path,
+from app.core.storage import (
+    archived_account_refresh_available,
+    checked_wechat_native_path,
     matches_native_account_directory,
 )
 from app.web.wechat_refresh_routes import WECHAT_REFRESH_EXTENSION
@@ -57,7 +57,7 @@ def key_guide_context(service, account_ids=(), account_id=""):
 def _directory_stamp(path, *, optional=False):
     """Fingerprint resident directory metadata without opening its contents."""
     try:
-        info = _checked_path(path).lstat()
+        info = checked_wechat_native_path(path).lstat()
     except FileNotFoundError:
         if optional:
             return None

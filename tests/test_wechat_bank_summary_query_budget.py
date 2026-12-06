@@ -1,8 +1,9 @@
 """Recovery summary joins evaluate a compound incoming catalog only once.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
+from contextlib import closing
 import sqlite3
 
 import pytest
@@ -18,16 +19,10 @@ def test_bank_summary_lookup_stays_bounded_for_materialized_input_catalog(
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
     connection.executescript(_SCHEMA)
-    connection.execute("ATTACH DATABASE ':memory:' AS macos_recovery_bank")
-    connection.execute(
-        "CREATE TABLE macos_recovery_bank.conversations AS SELECT * FROM main.conversations WHERE 0"
-    )
-    connection.execute(
-        "CREATE TABLE macos_recovery_bank.messages AS SELECT * FROM main.messages WHERE 0"
-    )
-    connection.execute(
-        "CREATE TABLE macos_recovery_bank.conversation_proofs(conversation_id TEXT,proof TEXT)"
-    )
+    bank_path = tmp_path / "macos_recovery.sqlite3"
+    with closing(sqlite3.connect(bank_path)) as bank_connection:
+        bank_connection.executescript(bank._SCHEMA_V1)
+    connection.execute("ATTACH DATABASE ? AS macos_recovery_bank", (str(bank_path),))
     main_count, bank_count = 10_222, 222
     rows = [
         (

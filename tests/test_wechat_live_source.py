@@ -1,9 +1,10 @@
 """Exercise authenticated commit-by-commit live reads on synthetic WeChat tables.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from contextlib import closing
+import os
 import sqlite3
 import struct
 import sys
@@ -65,7 +66,11 @@ def native(tmp_path, monkeypatch):
     return KeyReference(owner, owner, "db_storage/message/message_0.db", db, KEY), wal, frames
 
 
-def test_two_commits_one_wakeup_replay_and_resume(native):
+@pytest.mark.parametrize("posix_file_apis", (True, False))
+def test_two_commits_one_wakeup_replay_and_resume(native, monkeypatch, posix_file_apis):
+    if not posix_file_apis:
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        monkeypatch.delattr(os, "pread", raising=False)
     ref, wal, frames = native
     reader = LiveShard(ref)
     calls = []

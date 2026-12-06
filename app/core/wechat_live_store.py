@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from contextlib import closing
@@ -14,6 +14,12 @@ import sqlite3
 import stat
 from threading import RLock
 
+from .owner_only_files import (
+    ensure_owner_only,
+    ensure_owner_only_directory,
+    owner_only_directory_problem,
+    owner_only_problem,
+)
 from .wechat_archive import _identifier, _time_fields, wechat_archive_path
 
 
@@ -56,17 +62,22 @@ def _path(history):
     return Path(history).parent.parent / "wechat_live" / "capture.sqlite3"
 
 
-def _private(path, *, directory=False):
-    value = path.lstat()
-    expected = stat.S_ISDIR if directory else stat.S_ISREG
-    return (expected(value.st_mode) and not value.st_mode & 0o077
-            and (not hasattr(os, "getuid") or value.st_uid == os.getuid()))
+def _private_directory(path):
+    if os.name == "nt":
+        return not owner_only_directory_problem(path)
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.geteuid()
+
+
+def _private_database(path):
+    attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    return not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and not owner_only_problem(path)
 
 
 def _reader_uri(path):
     if not path.exists():
         return None
-    if not _private(path.parent, directory=True) or not _private(path):
+    if not _private_directory(path.parent) or not _private_database(path):
         raise PermissionError("Live capture requires private local storage.")
     return path.absolute().as_uri() + "?mode=ro"
 
@@ -128,12 +139,26 @@ class LiveStore:
         if self._writer is not None:
             return self._writer
         path = self.path
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not _private(path.parent, directory=True):
+        try:
+            path.parent.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            pass
+        else:
+            if os.name == "nt":
+                ensure_owner_only_directory(path.parent)
+        if not _private_directory(path.parent):
             raise PermissionError("Live capture requires an owner-private directory.")
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
-        if not _private(path):
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                ensure_owner_only(path)
+            finally:
+                os.close(fd)
+        if not _private_database(path):
             raise PermissionError("Live capture requires an owner-private database.")
         conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
         try:
