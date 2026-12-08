@@ -1,6 +1,6 @@
 """Native refresh projection keeps exact archive and source evidence.
 
-Code version: v1.5.1-codex.0
+Code version: v1.5.2-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -431,11 +431,20 @@ def test_projection_ipc_cost_rejects_large_or_non_scalar_native_fields(monkeypat
 def test_native_projection_pool_scales_with_cpu_and_memory(monkeypatch, cores, memory, reserve, expected):
     resources = projection.discover_compute_resources(logical_cpu_count=cores, memory_bytes=memory)
     monkeypatch.setattr(projection, "discover_compute_resources", lambda: resources)
+    monkeypatch.setattr(projection, "account_code_identity", lambda: "parent-generation")
 
     class Executor:
-        def __init__(self, *, max_workers, mp_context):
+        def __init__(self, *, max_workers, mp_context, initializer=None, initargs=()):
             self.workers = max_workers
             assert mp_context.get_start_method() == "spawn"
+            if reserve:
+                initializer(*initargs)
+                with monkeypatch.context() as worker:
+                    worker.setattr(projection, "account_code_identity", lambda: "changed-worker-generation")
+                    with pytest.raises(ValueError, match="another comparison generation"):
+                        initializer(*initargs)
+            else:
+                assert initializer is None and not initargs
 
         def shutdown(self):
             pass

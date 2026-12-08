@@ -1,11 +1,14 @@
 """An account repeat skips only completed, input-identical native chat comparisons.
 
-Code version: v1.2.1-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from contextlib import closing
 import hashlib
+from importlib.machinery import SourceFileLoader
+import os
 from pathlib import Path
+import py_compile
 import struct
 import sys
 import sqlite3
@@ -14,10 +17,12 @@ from types import SimpleNamespace
 import pytest
 
 from app.core import wechat_account_checkpoints as checkpoints
+from app.core import wechat_account_code_identity as code_identity
 from app.core import wechat_global_refresh as preparation
 from app.core import wechat_mac_refresh as service
 from app.core import wechat_mac_refresh_projection as projection
 from app.core import wechat_macos_recovery_bank as bank
+from app.core import wechat_wcdb as wcdb
 from app.core.wechat_mac_refresh_source import RefreshNotice
 from tests import test_wechat_global_refresh as fixtures
 
@@ -36,7 +41,16 @@ def _launch(root, registry):
         refresh.shutdown()
 
 
-@pytest.mark.parametrize("change", ("none", "main", "wal", "new_source", "replacement", "policy", "archive", "tamper"))
+def _repin_test_process(monkeypatch):
+    generation = code_identity._capture_startup_generation()
+    assert generation is not None
+    monkeypatch.setattr(code_identity, "_STARTUP_GENERATION", generation)
+
+
+@pytest.mark.parametrize("change", (
+    "none", "main", "wal", "new_source", "replacement", "policy", "receipt_verifier",
+    "presentation", "reporting", "archive", "tamper",
+))
 def test_normal_account_repeat_reopens_receipt_and_checks_every_changed_input(
     refresh_archive, tmp_path, monkeypatch, change,
 ):
@@ -61,6 +75,37 @@ def test_normal_account_repeat_reopens_receipt_and_checks_every_changed_input(
 
     monkeypatch.setattr(preparation, "read_database", read)
     monkeypatch.setattr(preparation, "iter_prepare_packets", compare)
+    filenames = {
+        "policy": ("wechat_mac_refresh_projection.py",),
+        "receipt_verifier": ("wechat_browser_snapshot.py",),
+        "presentation": (
+            "wechat_browser_read.py",
+            "wechat_exchange_presentation.py",
+            "wechat_forwarded_original_authors.py",
+            "wechat_history_browser.py",
+            "wechat_notice_history.py",
+            "wechat_session_export.py",
+        ),
+        "reporting": (
+            "wechat_account_exclusions.py",
+            "wechat_mac_refresh_status.py",
+            "wechat_refresh_receipts.py",
+        ),
+    }.get(change, ())
+    changed_sources = {filename: tmp_path / filename for filename in filenames}
+    if changed_sources:
+        for path in changed_sources.values():
+            path.write_text("value = 1\n", encoding="utf-8")
+        overview_paths = [
+            changed_sources.get(path.name, path) for path in checkpoints.cache._code_files()
+        ]
+        all_paths = code_identity.wechat_code_paths(Path(code_identity.__file__).parent)
+        monkeypatch.setattr(code_identity, "wechat_code_paths", lambda _directory: [
+            changed_sources.get(path.name, path) for path in all_paths
+        ])
+        monkeypatch.setattr(checkpoints.cache, "_code_files", lambda: overview_paths)
+        _repin_test_process(monkeypatch)
+        initial_browser_fingerprint = checkpoints.cache._code_fingerprint()
     first = _launch(root, registry)
     assert (first["state"], first["added"], first["checked"]) == ("succeeded", 2, 4)
     assert comparisons == [session]
@@ -80,8 +125,12 @@ def test_normal_account_repeat_reopens_receipt_and_checks_every_changed_input(
         replacement = tmp_path / "replacement.db"
         replacement.write_bytes(path.read_bytes())
         replacement.replace(path)
-    elif change == "policy":
-        monkeypatch.setattr(checkpoints.cache, "_code_fingerprint", lambda: "changed-parser")
+    elif changed_sources:
+        for path in changed_sources.values():
+            path.write_text("value = 2\n", encoding="utf-8")
+        assert checkpoints.cache._code_fingerprint() != initial_browser_fingerprint
+        if change in {"policy", "receipt_verifier"}:
+            _repin_test_process(monkeypatch)
     elif change == "archive":
         with closing(sqlite3.connect(history)) as connection, connection:
             connection.execute("PRAGMA user_version=628")
@@ -98,22 +147,226 @@ def test_normal_account_repeat_reopens_receipt_and_checks_every_changed_input(
         assert comparisons == [session]
         return
     assert second["state"] == "succeeded", second
-    reused = change in {"none", "new_source"}
+    no_comparison = change in {"none", "presentation", "reporting"}
+    reused = no_comparison or change == "new_source"
     assert (second["reused_scopes"], second["reused_scope_sources"], second["reused_rows"]) == (
         (1, 1, 4) if reused else (0, 0, 0)
     )
-    assert second["checked"] == (0 if change == "none" else 4)
-    assert comparisons == ([] if change == "none" else [session])
+    assert second["checked"] == (0 if no_comparison else 4)
+    assert comparisons == ([] if no_comparison else [session])
     expected_reason = {
         "main": "new_or_changed_source", "wal": "new_or_changed_source",
         "new_source": "new_or_changed_source", "replacement": "new_or_changed_source",
-        "policy": "archive_or_projection_policy_changed", "tamper": "no_valid_previous_receipt",
+        "policy": "archive_or_projection_policy_changed",
+        "receipt_verifier": "archive_or_projection_policy_changed",
+        "tamper": "no_valid_previous_receipt",
     }.get(change)
     assert second["scope_recheck_reasons"] == ({expected_reason: 1} if expected_reason else {})
     assert second["added"] == int(change in {"main", "wal"})
     assert len(reads) == (3 if change == "new_source" else 2)
-    if change == "none":
+    if no_comparison:
         assert bank._identity(prior) == identity
+
+
+def test_an_old_worker_cannot_sign_progress_for_new_projection_code(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    root, history, session, records = refresh_archive
+    registry = fixtures.Registry(tmp_path)
+    scope = projection.resolve_scope(root, session)
+    records[2] = {**records[0], "local_id": 3}
+    records[3] = {**records[3], "real_sender_id": 999}
+    records.append({**records[0], "local_id": 7})
+
+    def read(reference, **_options):
+        database = fixtures.refresh_fixtures._database(scope, records)
+        database.source.update(
+            main_sha256="a" * 64, wal_sha256="b" * 64,
+            database_relative_path=reference.relative_path,
+        )
+        return database
+
+    monkeypatch.setattr(service, "sys", SimpleNamespace(version_info=(3, 14)))
+    monkeypatch.setattr(bank, "MAX_PACKET_MESSAGES", 4)
+    monkeypatch.setattr(preparation, "read_database", read)
+    projection_path = Path(projection.__file__)
+    shadow = tmp_path / projection_path.name
+    old_source = projection_path.read_text(encoding="utf-8")
+    shadow.write_text(old_source, encoding="utf-8")
+    all_paths = code_identity.wechat_code_paths(projection_path.parent)
+    monkeypatch.setattr(code_identity, "wechat_code_paths", lambda _directory: [
+        shadow if path == projection_path else path for path in all_paths
+    ])
+    _repin_test_process(monkeypatch)
+    original_iterator = preparation.iter_prepare_packets
+
+    def stop_verified_window(*args, **kwargs):
+        save = kwargs["on_window_complete"]
+
+        def interrupt(*values):
+            save(*values)
+            assert values == (4, 4, (1, 2), ())
+            raise preparation.GlobalRefreshCancelled("Controlled fixture interruption.")
+
+        kwargs["on_window_complete"] = interrupt
+        yield from original_iterator(*args, **kwargs)
+
+    with monkeypatch.context() as phase:
+        phase.setattr(preparation, "iter_prepare_packets", stop_verified_window)
+        assert _launch(root, registry)["state"] == "failed"
+    snapshot, = history.parent.glob("account_refresh_checkpoints/account-progress-*.snapshot")
+    first_bytes = snapshot.read_bytes()
+
+    definition = "def _project_native_row(row, names, scope, *, text_limit=MAX_TEXT_BYTES):\n"
+    updated_source = old_source.replace(
+        definition, definition + '    if row["local_id"] == 3:\n        row = dict(row, server_id=203)\n',
+    )
+    assert updated_source != old_source
+    shadow.write_text(updated_source, encoding="utf-8")
+
+    def stop_old_worker(*args, **kwargs):
+        assert "on_window_complete" not in kwargs and "_resume" not in kwargs
+        credit = kwargs["on_counts"]
+
+        def interrupt(counts):
+            credit(counts)
+            raise preparation.GlobalRefreshCancelled("Old process still has old code loaded.")
+
+        kwargs["on_counts"] = interrupt
+        yield from original_iterator(*args, **kwargs)
+
+    with monkeypatch.context() as phase:
+        phase.setattr(preparation, "iter_prepare_packets", stop_old_worker)
+        assert _launch(root, registry)["state"] == "failed"
+    assert snapshot.read_bytes() == first_bytes
+
+    old_project = projection._project_native_row
+
+    def updated_project(row, *args, **kwargs):
+        if row["local_id"] == 3:
+            row = dict(row, server_id=203)
+        return old_project(row, *args, **kwargs)
+
+    _repin_test_process(monkeypatch)
+    monkeypatch.setattr(projection, "_project_native_row", updated_project)
+    resumed = _launch(root, registry)
+    assert (
+        resumed["state"], resumed["checked"], resumed["reused_rows"],
+        resumed["candidates"], resumed["excluded"], resumed["added"],
+    ) == ("succeeded", 5, 0, 1, 1, 1)
+    with closing(sqlite3.connect(bank.mac_recovery_bank_path(root))) as published:
+        assert published.execute("SELECT local_id, server_id FROM occurrences").fetchall() == [(3, "203")]
+
+
+@pytest.mark.parametrize("filename", (
+    "owner_only_files.py", "platform_lock.py", "windows_file_metadata.py", "wechat_global_refresh.py",
+))
+def test_relevant_shared_code_change_requires_a_new_worker_generation(tmp_path, monkeypatch, filename):
+    paths = code_identity._account_code_paths()
+    original, = [path for path in paths if path.name == filename]
+    shadow = tmp_path / filename
+    shadow.write_bytes(original.read_bytes())
+    monkeypatch.setattr(code_identity, "_account_code_paths", lambda: tuple(
+        shadow if path == original else path for path in paths
+    ))
+    _repin_test_process(monkeypatch)
+    before = code_identity.account_code_identity()
+    with shadow.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError, match="changed after process startup"):
+        code_identity.account_code_identity()
+    _repin_test_process(monkeypatch)
+    assert code_identity.account_code_identity() != before
+
+
+def test_worker_generation_rejects_a_restored_source_timestamp(tmp_path, monkeypatch):
+    paths = code_identity._account_code_paths()
+    original = Path(projection.__file__)
+    shadow = tmp_path / original.name
+    content = original.read_bytes()
+    shadow.write_bytes(content)
+    monkeypatch.setattr(code_identity, "_account_code_paths", lambda: tuple(
+        shadow if path == original else path for path in paths
+    ))
+    _repin_test_process(monkeypatch)
+    before = code_identity.account_code_identity()
+    metadata = shadow.stat()
+    shadow.write_bytes(content + b"\n")
+    replacement = tmp_path / "restored.py"
+    replacement.write_bytes(content)
+    os.utime(replacement, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    replacement.replace(shadow)
+    with pytest.raises(ValueError, match="changed after process startup"):
+        code_identity.account_code_identity()
+    _repin_test_process(monkeypatch)
+    assert code_identity.account_code_identity() == before
+
+
+@pytest.mark.parametrize("invalidation_mode", (
+    py_compile.PycInvalidationMode.TIMESTAMP, py_compile.PycInvalidationMode.UNCHECKED_HASH,
+))
+def test_reload_cannot_certify_stale_accepted_bytecode(tmp_path, monkeypatch, invalidation_mode):
+    paths = code_identity._account_code_paths()
+    original = Path(projection.__file__)
+    shadow = tmp_path / original.name
+    shadow.write_text("VALUE = 1\n", encoding="utf-8")
+    metadata = shadow.stat()
+    cache = Path(py_compile.compile(str(shadow), doraise=True, invalidation_mode=invalidation_mode))
+    monkeypatch.setattr(code_identity, "_account_code_paths", lambda: tuple(
+        shadow if path == original else path for path in paths
+    ))
+    _repin_test_process(monkeypatch)
+    before = code_identity.account_code_identity()
+    shadow.write_text("VALUE = 2\n", encoding="utf-8")
+    os.utime(shadow, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    loaded = SourceFileLoader(shadow.stem, str(shadow)).get_code(shadow.stem)
+    assert 1 in loaded.co_consts and 2 not in loaded.co_consts
+    assert code_identity._capture_startup_generation() is None
+
+    cache.unlink()
+    _repin_test_process(monkeypatch)
+    after = code_identity.account_code_identity()
+    assert after != before
+    py_compile.compile(str(shadow), doraise=True, invalidation_mode=invalidation_mode)
+    assert code_identity.account_code_identity() == after
+    _repin_test_process(monkeypatch)
+    assert code_identity.account_code_identity() == after
+
+
+def test_zstd_availability_changes_the_account_pin_in_the_same_python(
+    refresh_archive, tmp_path, monkeypatch,
+):
+    root, history, _session, _records = refresh_archive
+    registry = fixtures.Registry(tmp_path)
+    location = (tmp_path / "zstd.py").resolve()
+    native_location = (tmp_path / "_zstd.so").resolve()
+    location.write_bytes(b"synthetic python wrapper")
+    native_location.write_bytes(b"synthetic native backend")
+    monkeypatch.setattr(code_identity, "_backend_code_paths", lambda: (location, native_location))
+    _repin_test_process(monkeypatch)
+    monkeypatch.setitem(sys.modules, "_zstd", SimpleNamespace(__file__=str(native_location)))
+    monkeypatch.setattr(wcdb, "_zstd_backend", lambda: SimpleNamespace(
+        __file__=str(location), zstd_version="1.5.7",
+    ))
+    inventory = preparation.inventory_global_refresh(root, registry, account_id=OWNER)
+    store = checkpoints.AccountCheckpoints(inventory, OWNER)
+    old_pin = store._pin(store.bank)
+
+    def unavailable():
+        raise wcdb.WCDBBackendUnavailableError("Synthetic missing codec in the same runtime.")
+
+    with monkeypatch.context() as phase:
+        phase.setattr(wcdb, "_zstd_backend", unavailable)
+        changed = checkpoints.AccountCheckpoints(inventory, OWNER)
+        assert changed.history == history
+        assert not changed._receipt_matches({"pin": old_pin})
+
+    native_location.write_bytes(b"updated backend implementation with the same version")
+    with pytest.raises(ValueError, match="compression backend changed"):
+        checkpoints.AccountCheckpoints(inventory, OWNER)
+    _repin_test_process(monkeypatch)
+    changed = checkpoints.AccountCheckpoints(inventory, OWNER)
+    assert not changed._receipt_matches({"pin": old_pin})
 
 
 def test_one_failed_chat_does_not_force_other_chats_to_replay(refresh_archive, tmp_path, monkeypatch):
@@ -264,7 +517,9 @@ def test_partial_source_reuse_requires_sqlite_to_confirm_the_authenticated_last_
         return data
 
     monkeypatch.setattr(checkpoints.native, "read_stable", read_index)
-    reference = SimpleNamespace(account_directory=OWNER, database_path=source, relative_path="source.db")
+    reference = SimpleNamespace(
+        account_id=OWNER, account_directory=OWNER, database_path=source, relative_path="source.db",
+    )
     page_count = struct.unpack_from("=I", header, 20)[0]
     db = SimpleNamespace(
         partial=True, account_directory=OWNER,

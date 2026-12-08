@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.10.1-codex.0
+Code version: v1.11.1-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -247,8 +247,8 @@ def iter_global_refresh_packets(
     ``reason_codes`` uses row_, scope_, source_, and account_ prefixes to retain
     the counting unit. Counts describe preparation, never committed changes.
     Current-source totals cover the rows scheduled on the pinned shard. A signed
-    sparse comparison retries every prior candidate and exclusion. Only rows that
-    previously matched the archive can be credited without another projection.
+    comparison can reuse a verified prefix or scope while retrying every saved
+    candidate and exclusion. Only prior archive matches are credited as reused.
     Rejected rows count as processed, and binding retries do not repeat that
     credit. Sources without a row plan report zero for both counters.
 
@@ -338,6 +338,13 @@ def iter_global_refresh_packets(
         if on_progress is not None:
             on_progress({"phase": phase, **status, "reason_codes": dict(reasons)})
 
+    def scheduled_rows(native_count, prior, resume):
+        if prior is not None:
+            return len(prior.retry_ids)
+        if resume is not None:
+            return native_count - resume.covered_rows + len(resume.retry_ids)
+        return native_count
+
     def excluded(reason, reference, scope=None, **values):
         if on_excluded is not None:
             on_excluded(
@@ -420,6 +427,8 @@ def iter_global_refresh_packets(
                     # The same authenticated observed prefix can reuse positive matches.
                     # The source's missing coverage remains reported on every run.
                     source_key = checkpoints.observed_source_key(reference, database)
+                if source_key:
+                    checkpoints.select_progress_source(reference, source_key)
                 scope_plan = []
                 new_proofs = {}
                 shard_scopes = list(archived_for_owner)
@@ -473,9 +482,16 @@ def iter_global_refresh_packets(
                             prior = None
                         else:
                             prior = replace(prior, witnesses=upgraded)
-                    scope_plan.append((scope, native_count, prior))
+                    resume = None
+                    if checkpoints and (prior is None or prior.retry_ids):
+                        saved = checkpoints.lookup_progress(source_key, scope, native_count)
+                        if saved is not None and (
+                            prior is None or scheduled_rows(native_count, None, saved) < len(prior.retry_ids)
+                        ):
+                            resume, prior = saved, None
+                    scope_plan.append((scope, native_count, prior, resume))
                     if native_count is not None and native_count <= MAX_ARCHIVE_ANCHOR_ROWS:
-                        status["part_rows_total"] += native_count if prior is None else len(prior.retry_ids)
+                        status["part_rows_total"] += scheduled_rows(native_count, prior, resume)
                 progress("comparing")
                 credited_rows = {}
                 credited_exclusions = {}
@@ -488,7 +504,7 @@ def iter_global_refresh_packets(
                     status["processed_scopes"] = len(processed)
 
                 def process_scope(
-                    scope, native_count, prior=None, *, retry=False, reported_sparse_ids=None,
+                    scope, native_count, prior=None, resume=None, *, retry=False, reported_sparse_ids=None,
                 ):
                     running(check_inputs=True)
                     if native_count is None:
@@ -514,13 +530,34 @@ def iter_global_refresh_packets(
                     already_reported = (
                         credited_exclusions.get(scope.session_id, 0) if reported_sparse_ids is None else 0
                     )
-                    sparse_exclusions = set() if prior is not None else None
+                    selective = prior is not None or resume is not None
+                    sparse_exclusions = set() if selective else None
                     matched_rows = 0
                     candidate_rows = 0
-                    expected_rows = len(prior.retry_ids) if prior is not None else native_count
+                    expected_rows = scheduled_rows(native_count, prior, resume)
                     retry_ids = [] if source_key else None
                     anchors = []
                     previous_witnesses = set(context.learned_witnesses)
+
+                    def witnesses():
+                        saved = prior if prior is not None else resume
+                        coordinates = list(saved.witnesses) if saved is not None else []
+                        coordinates.extend(
+                            item for key, item in context.learned_witnesses.items()
+                            if key not in previous_witnesses
+                        )
+                        return coordinates
+
+                    def persist_window(covered_rows, after_local_id, anchor_ids, candidate_ids):
+                        if (retry_ids is None or covered_rows != attempt_rows + native_count - expected_rows
+                                or len(retry_ids) + len(candidate_ids) != attempt_rows - matched_rows):
+                            return
+                        checkpoints.checkpoint_progress(
+                            source_key, scope, native_count, covered_rows=covered_rows,
+                            after_local_id=after_local_id, retry_ids=[*retry_ids, *candidate_ids],
+                            anchor_ids=anchor_ids,
+                            witnesses=witnesses(), check_cancel=running,
+                        )
 
                     def note_retry(local_id):
                         nonlocal retry_ids
@@ -590,6 +627,8 @@ def iter_global_refresh_packets(
                             **({"on_scope_anchors": anchors.extend} if source_key else {}),
                             **({"_selected_local_ids": prior.retry_ids, "_anchor_local_ids": prior.anchor_ids}
                                if prior is not None else {}),
+                            **({"_resume": resume} if resume is not None else {}),
+                            **({"on_window_complete": persist_window} if source_key and prior is None else {}),
                         )
                         for packet in packets:
                             running(check_inputs=True)
@@ -604,8 +643,11 @@ def iter_global_refresh_packets(
                     except (GlobalRefreshCancelled, GlobalRefreshInputChanged):
                         raise
                     except SparseComparisonUnavailable:
-                        if prior is None or emitted or attempt_rows:
+                        if not selective or emitted or attempt_rows:
                             raise GlobalRefreshInputChanged("Invalid sparse comparison after projection began.")
+                        if resume is not None:
+                            checkpoints.discard_progress(source_key, scope)
+                            checkpoints.rechecks["scope_not_previously_complete"] += 1
                         # Revalidate the whole table before granting positive-match credit.
                         status["part_rows_total"] += native_count - expected_rows
                         progress("comparing")
@@ -614,8 +656,10 @@ def iter_global_refresh_packets(
                         if not retry and not emitted:
                             status["deferred_scope_sources"] += 1
                             progress("comparing")
-                            return scope, native_count, prior
-                        if prior is not None and not emitted:
+                            return scope, native_count, prior, resume
+                        if selective and not emitted:
+                            if resume is not None:
+                                checkpoints.discard_progress(source_key, scope)
                             # Reopen positively matched rows as possible binding witnesses.
                             status["part_rows_total"] += native_count - expected_rows
                             progress("comparing")
@@ -644,22 +688,21 @@ def iter_global_refresh_packets(
                         attempt_rows == expected_rows
                         and attempt_rows == matched_rows + candidate_rows + attempt_exclusions
                     )
-                    if prior is not None:
+                    if selective:
                         if not comparison_complete:
                             raise GlobalRefreshInputChanged("The sparse comparison did not account for every record.")
                         reused_count = native_count - expected_rows
-                        checkpoints.reused(scope, reused_count, complete=False)
+                        checkpoints.reused(scope, reused_count, complete=expected_rows == 0)
                         status["reused_rows"] += reused_count
+                        if expected_rows == 0:
+                            reused.add(scope.session_id)
+                            status["reused_scopes"] = len(reused)
+                            status["reused_scope_sources"] += 1
                     if source_key and comparison_complete:
-                        witnesses = list(prior.witnesses) if prior is not None else []
-                        witnesses.extend(
-                            item for key, item in context.learned_witnesses.items()
-                            if key not in previous_witnesses
-                        )
                         if retry_ids is None or len(retry_ids) != candidate_rows + attempt_exclusions:
                             retry_ids = ()
                         checkpoints.remember(
-                            source_key, scope, native_count, witnesses, retry_ids=retry_ids,
+                            source_key, scope, native_count, witnesses(), retry_ids=retry_ids,
                             anchor_ids=anchors, excluded=bool(attempt_exclusions),
                             has_candidates=bool(candidate_rows),
                         )
@@ -671,8 +714,8 @@ def iter_global_refresh_packets(
 
                 parallel = any(
                     count is not None and count <= MAX_ARCHIVE_ANCHOR_ROWS
-                    and (count if prior is None else len(prior.retry_ids)) >= MIN_PARALLEL_PROJECTION_ROWS
-                    for _, count, prior in scope_plan
+                    and scheduled_rows(count, prior, resume) >= MIN_PARALLEL_PROJECTION_ROWS
+                    for _, count, prior, resume in scope_plan
                 )
                 execution = (
                     native_projection_executor(reserve_for_archive_reads=True)
@@ -680,13 +723,14 @@ def iter_global_refresh_packets(
                 )
                 with execution as (projection_executor, projection_in_flight):
                     pending = []
-                    for scope, native_count, prior in scope_plan:
-                        if prior is not None:
+                    for scope, native_count, prior, resume in scope_plan:
+                        saved = prior if prior is not None else resume
+                        if saved is not None:
                             running(check_inputs=True)
                             context.require_current(database, owner)
                             # Relearn only coordinates. Any later account binding verifies them
                             # against the authenticated native row and canonical archive again.
-                            for witness in prior.witnesses:
+                            for witness in saved.witnesses:
                                 context.remember_witness(witness)
                         if prior is not None and not prior.retry_ids:
                             checkpoints.reused(scope, native_count, complete=True)
@@ -697,12 +741,14 @@ def iter_global_refresh_packets(
                             status["reused_rows"] += native_count
                             finish_scope(scope)
                             continue
-                        deferred = yield from process_scope(scope, native_count, prior)
+                        deferred = yield from process_scope(scope, native_count, prior, resume)
                         if deferred:
                             pending.append(deferred)
-                    for scope, native_count, prior in pending:
+                    for scope, native_count, prior, resume in pending:
                         status["retried_scope_sources"] += 1
-                        yield from process_scope(scope, native_count, prior, retry=True)
+                        yield from process_scope(scope, native_count, prior, resume, retry=True)
+                if checkpoints:
+                    checkpoints.flush_progress(running)
                 status["completed_sources"] += 1
             finally:
                 database.close()
