@@ -1,6 +1,6 @@
 """Persist authenticated conversation summaries after full timeline validation.
 
-Code version: v1.2.9-codex.0
+Code version: v1.2.11-codex.0
 """
 
 from __future__ import annotations
@@ -28,13 +28,13 @@ from .owner_only_files import (
     owner_only_directory_problem,
     owner_only_problem,
 )
+from .wechat_account_code_identity import MAX_CODE_BYTES, code_bytes_fingerprint, wechat_code_paths
 from .windows_file_metadata import file_change_time
 
 
 VERSION = "v1.0.0-codex.0"
 MAX_ROWS = 100_000
 MAX_SNAPSHOT_BYTES = 32 * 1024**2
-MAX_CODE_BYTES = 32 * 1024**2
 MAX_MEMORY_SNAPSHOTS = 2
 _BUILD_PIN_CHECK_SECONDS = 5.0
 _BUILD_PIN_CHECK_OPCODES = 100_000
@@ -188,11 +188,7 @@ def _code_files():
         "wechat_global_refresh.py", "wechat_macos_bank_merge.py",
         "wechat_macos_baseline_copy.py",
     }
-    return sorted(
-        path
-        for path in Path(__file__).parent.glob("wechat*.py")
-        if path.stem.isidentifier() and path.name not in writer_only
-    )
+    return [path for path in wechat_code_paths(Path(__file__).parent) if path.name not in writer_only]
 
 
 def _code_state(path):
@@ -209,18 +205,12 @@ def _code_fingerprint():
     with _LOCK:
         if _CODE_DIGEST is not None and _CODE_DIGEST[0] == identities:
             return _CODE_DIGEST[1]
-    digest = hashlib.sha256()
-    total = 0
-    for path in paths:
-        with path.open("rb") as stream:
-            data = stream.read(MAX_CODE_BYTES - total + 1)
-        total += len(data)
-        if total > MAX_CODE_BYTES:
-            raise _CacheUnavailable("WeChat reader code exceeds its fingerprint budget.")
-        digest.update(path.name.encode("utf-8") + b"\0" + data + b"\0")
+    try:
+        value = code_bytes_fingerprint(paths, MAX_CODE_BYTES)
+    except ValueError as error:
+        raise _CacheUnavailable(str(error)) from error
     if tuple((path.name, _code_state(path)) for path in _code_files()) != identities:
         raise _CacheUnavailable("WeChat reader code changed during fingerprinting.")
-    value = digest.hexdigest()
     with _LOCK:
         _CODE_DIGEST = identities, value
     return value

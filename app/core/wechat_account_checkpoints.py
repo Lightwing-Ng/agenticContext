@@ -1,11 +1,12 @@
-"""Reuse verified native row comparisons after their archive publication verifies.
+"""Reuse verified native row comparisons across refreshes and interruptions.
 
-Code version: v1.4.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -15,17 +16,21 @@ import re
 import sqlite3
 import struct
 import sys
+from time import monotonic
 
 from . import wechat_browser_snapshot as cache
 from . import wechat_mac_refresh_cipher as cipher
 from . import wechat_mac_refresh_source as native
 from . import wechat_macos_recovery_bank as bank
+from .owner_only_files import ensure_owner_only
+from .platform_lock import lock_file
+from .wechat_account_code_identity import account_code_identity
 from .wechat_ipad_supplement import FILENAME as IPAD_FILENAME
 from .wechat_mac_refresh_projection import (
     MAX_ARCHIVE_ANCHOR_ROWS, MAX_LEARNED_WITNESSES, MAX_SPARSE_RETRY_IDS,
     WITNESS_FIELDS, _comparison_overlay_inputs, valid_witness_coordinate,
 )
-from .wechat_mac_refresh_source import RefreshIssue, RefreshNotice
+from .wechat_mac_refresh_source import RefreshError, RefreshIssue, RefreshNotice
 from .wechat_macos_recovery import has_authenticated_content_pages
 
 
@@ -34,7 +39,6 @@ _LIMIT = 100_000
 _DIRTY = ("conflicts", "variants", "reparsed", "upgraded")
 _BANK = "macos_recovery.sqlite3"
 _SHA = re.compile(r"[a-f0-9]{64}")
-
 
 def _inputs(history):
     inputs = bank._inputs(history)
@@ -45,11 +49,7 @@ def _inputs(history):
     if any(value.get("unavailable") for group in (inputs, *overlays) if isinstance(group, dict)
            for value in (group, *group.values()) if isinstance(value, dict)):
         raise ValueError("An archive dependency lacks an exact identity.")
-    code = (
-        cache._code_fingerprint(),
-        bank._file_sha(Path(__file__).with_name("wechat_global_refresh.py")),
-        sys.version, sqlite3.sqlite_version,
-    )
+    code = (account_code_identity(), sys.version, sqlite3.sqlite_version)
     return bank._sha([str(history.resolve()), inputs, overlays, code]), target
 
 
@@ -190,6 +190,94 @@ class SavedScopeComparison:
     anchor_ids: tuple = ()
 
 
+@dataclass(frozen=True)
+class SavedScopeProgress:
+    covered_rows: int
+    after_local_id: int
+    retry_ids: tuple
+    anchor_ids: tuple
+    witnesses: list
+
+
+def _progress_entry_bytes(key, value):
+    # Reserve a comma even for the last member so the same bound works after merges.
+    return len(cache._json(key)) + len(cache._json(value)) + 2
+
+
+class _ProgressState:
+    """Track receipt limits without serializing every unchanged conversation per window."""
+
+    def __init__(self, scopes, sources, *, base_bytes, max_coordinates):
+        self.scopes = scopes
+        self.locators = {source: locator for locator, source in sources.items()}
+        self.max_coordinates = max_coordinates
+        self.entries = 0
+        self.coordinates = 0
+        self.size = base_bytes + sum(_progress_entry_bytes(locator, source) for locator, source in sources.items())
+        for source, sessions in scopes.items():
+            self.size += _progress_entry_bytes(source, {})
+            for session, row in sessions.items():
+                self.entries += 1
+                self.coordinates += self._coordinates(row)
+                self.size += _progress_entry_bytes(session, row)
+
+    @staticmethod
+    def _coordinates(row):
+        return 0 if row is None else len(row[4]) + len(row[5])
+
+    def row(self, source, session):
+        return self.scopes.get(source, {}).get(session)
+
+    def set_row(self, source, session, row):
+        sessions = self.scopes.get(source)
+        previous = self.row(source, session)
+        if row == previous:
+            return False
+        size = self.size
+        if previous is not None:
+            size -= _progress_entry_bytes(session, previous)
+        if row is not None:
+            size += _progress_entry_bytes(session, row)
+        if sessions is None:
+            size += _progress_entry_bytes(source, {})
+        elif row is None and len(sessions) == 1:
+            size -= _progress_entry_bytes(source, {})
+        entries = self.entries + int(row is not None) - int(previous is not None)
+        coordinates = self.coordinates + self._coordinates(row) - self._coordinates(previous)
+        if row is not None and (
+            entries > _LIMIT or coordinates > self.max_coordinates or size > cache.MAX_SNAPSHOT_BYTES
+        ):
+            return False
+        if sessions is None:
+            self.scopes[source] = sessions = {}
+        if row is None:
+            del sessions[session]
+            if not sessions:
+                del self.scopes[source]
+        else:
+            sessions[session] = row
+        self.entries, self.coordinates, self.size = entries, coordinates, size
+        return True
+
+    def discard_source(self, source):
+        changed = False
+        for session in tuple(self.scopes.get(source, ())):
+            changed |= self.set_row(source, session, None)
+        locator = self.locators.pop(source, None)
+        if locator is not None:
+            self.size -= _progress_entry_bytes(locator, source)
+            changed = True
+        return changed
+
+    def add_locator(self, locator, source):
+        size = self.size + _progress_entry_bytes(locator, source)
+        if len(self.locators) >= _LIMIT or size > cache.MAX_SNAPSHOT_BYTES:
+            return False
+        self.locators[source] = locator
+        self.size = size
+        return True
+
+
 class AccountCheckpoints:
     """Reuse positive matches and retain bounded retry coordinates for unfinished rows."""
 
@@ -197,6 +285,8 @@ class AccountCheckpoints:
     MAX_STORED_RETRY_IDS = 524_288
     # Small scopes are cheaper to traverse than to validate a separate indexed retry plan.
     MIN_SPARSE_SAVINGS = 32
+    _PROGRESS_VERSION = "wechat-account-comparison-progress-v2"
+    _PROGRESS_WRITE_SECONDS = 10.0
 
     def __init__(self, inventory, owner, *, frozen_inputs=None):
         self.history = inventory.history_path
@@ -204,7 +294,10 @@ class AccountCheckpoints:
         self.directory, self.key, self.key_identity = cache._cache_storage(
             self.history.parent / "account_refresh_checkpoints"
         )
-        self.path = self.directory / ("account-comparison-" + bank._sha(owner) + ".snapshot")
+        owner_key = bank._sha(owner)
+        self.path = self.directory / ("account-comparison-" + owner_key + ".snapshot")
+        self._progress_path = self.directory / ("account-progress-" + owner_key + ".snapshot")
+        self._progress_lock_path = self._progress_path.with_suffix(".lock")
         self.dependencies, self.bank = _inputs(self.history)
         self.bank_sha256 = None
         self._frozen = None
@@ -242,6 +335,17 @@ class AccountCheckpoints:
                 self.miss = "archive_or_projection_policy_changed"
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             pass
+        self._progress = self._progress_state()
+        self._progress_sources = {locator: source for source, locator in self._progress.locators.items()}
+        self._configured_progress_sources = {
+            self._progress_locator(reference) for reference in inventory.references
+            if reference.account_id == self.owner
+        }
+        self._progress_replacements = {}
+        self._progress_edits = {}
+        self._next_progress_write = 0.0
+        for locator in self._progress_sources.keys() - self._configured_progress_sources:
+            self._select_progress_source(locator, None)
 
     @classmethod
     def open(cls, inventory, owner, *, frozen_inputs=None):
@@ -250,12 +354,12 @@ class AccountCheckpoints:
         except (OSError, ValueError, TypeError, sqlite3.Error):
             return None
 
-    def _pin(self, identity):
-        return [_VERSION, self.owner, self.dependencies, identity]
+    def _pin(self, identity, *, version=_VERSION):
+        return [version, self.owner, self.dependencies, identity]
 
-    def _receipt_matches(self, payload):
+    def _receipt_matches(self, payload, *, version=_VERSION):
         pin = payload.get("pin")
-        expected = self._pin(self.bank)
+        expected = self._pin(self.bank, version=version)
         digest = payload.get("bank_sha256")
         if digest is not None and (
             not isinstance(digest, str) or not _SHA.fullmatch(digest)
@@ -271,7 +375,7 @@ class AccountCheckpoints:
         return _only_bank_ctime_changed(pin[-1], self.bank)
 
     def source_key(self, reference, database):
-        if database.account_directory != reference.account_directory:
+        if reference.account_id != self.owner or database.account_directory != reference.account_directory:
             return None
         source = database.source
         if (source.get("integrity_check") != "ok"
@@ -337,6 +441,250 @@ class AccountCheckpoints:
             for item in witnesses
         )
 
+    @classmethod
+    def _parse_progress(cls, row):
+        if not isinstance(row, list) or len(row) != 7:
+            return None
+        count, binding, covered, cursor, retry_ids, anchor_ids, witnesses = row
+        if (type(count) is not int or type(covered) is not int
+                or not 0 < covered <= count <= MAX_ARCHIVE_ANCHOR_ROWS
+                or type(cursor) is not int or not 0 < cursor < 2**63
+                or not isinstance(binding, list) or len(binding) != 3
+                or not all(isinstance(value, str) and value for value in binding[:2])
+                or type(binding[2]) is not bool
+                or not cls._valid_ids(retry_ids, cls.MAX_RETRY_IDS) or len(retry_ids) >= covered
+                or any(left >= right for left, right in zip(retry_ids, retry_ids[1:]))
+                or retry_ids and retry_ids[-1] > cursor
+                or not cls._valid_ids(anchor_ids, 2) or any(value > cursor for value in anchor_ids)
+                or not isinstance(witnesses, list) or len(witnesses) > MAX_LEARNED_WITNESSES
+                or any(
+                    not valid_witness_coordinate(witness, compact=True)
+                    or witness.keys() != WITNESS_FIELDS or witness["peer_id"] != binding[0]
+                    for witness in witnesses
+                )):
+            return None
+        return SavedScopeProgress(covered, cursor, tuple(retry_ids), tuple(anchor_ids), witnesses)
+
+    def _read_progress(self):
+        """Load bounded, owner-authenticated work tied to the exact comparison baseline."""
+        try:
+            encoded, _identity = cache._read_private(self._progress_path, cache.MAX_SNAPSHOT_BYTES)
+            payload = cache._decode_snapshot(encoded, self.key)
+            if (not isinstance(payload, dict)
+                    or not self._receipt_matches(payload, version=self._PROGRESS_VERSION)):
+                return {}, {}
+            scopes = payload["scopes"]
+            sources = payload["sources"]
+            if not isinstance(scopes, dict) or not isinstance(sources, dict) or len(sources) > _LIMIT:
+                return {}, {}
+            entries, coordinates = 0, 0
+            validated = {}
+            for source, sessions in scopes.items():
+                if not source or not isinstance(sessions, dict):
+                    return {}, {}
+                for session, row in sessions.items():
+                    progress = self._parse_progress(row)
+                    if not session or progress is None:
+                        continue
+                    entries += 1
+                    coordinates += len(progress.retry_ids) + len(progress.anchor_ids)
+                    if entries > _LIMIT or coordinates > self.MAX_STORED_RETRY_IDS:
+                        return {}, {}
+                    validated.setdefault(source, {})[session] = row
+            locators = {
+                locator: source for locator, source in sources.items()
+                if _SHA.fullmatch(locator) and isinstance(source, str) and source
+            }
+            if len(set(locators.values())) != len(locators):
+                return {}, {}
+            return validated, locators
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return {}, {}
+
+    def _progress_state(self):
+        scopes, sources = self._read_progress()
+        envelope = {"pin": self._pin(self.bank, version=self._PROGRESS_VERSION), "scopes": {}, "sources": {}}
+        if self.bank_sha256 is not None:
+            envelope["bank_sha256"] = self.bank_sha256
+        base_bytes = len(cache._MAGIC) + 65 + len(cache._json(envelope))
+        return _ProgressState(scopes, sources, base_bytes=base_bytes, max_coordinates=self.MAX_STORED_RETRY_IDS)
+
+    @staticmethod
+    def _progress_locator(reference):
+        return bank._sha([reference.account_directory, str(reference.database_path), reference.relative_path])
+
+    def select_progress_source(self, reference, source_key):
+        """Discard progress for an older snapshot of this same configured database."""
+        if source_key is not None and reference.account_id == self.owner:
+            locator = self._progress_locator(reference)
+            if locator in self._configured_progress_sources:
+                self._select_progress_source(locator, source_key)
+
+    def _select_progress_source(self, locator, source_key):
+        previous = self._progress_sources.get(locator)
+        if previous == source_key:
+            return
+        original = self._progress_replacements.get(locator, (previous, None))[0]
+        self._progress_replacements[locator] = original, source_key
+        if source_key is None:
+            del self._progress_sources[locator]
+        else:
+            self._progress_sources[locator] = source_key
+        for coordinate in tuple(self._progress_edits):
+            if coordinate[0] == previous:
+                del self._progress_edits[coordinate]
+        self._progress.discard_source(previous)
+        if source_key is not None and source_key not in self._progress.locators:
+            self._progress.add_locator(locator, source_key)
+
+    @staticmethod
+    def _progress_binding(scope):
+        return [scope.peer_id, scope.kind, scope.recovery_group]
+
+    def _progress_row(self, source_key, scope, count):
+        if not source_key or scope.account_id != self.owner or scope.session_id in self.ineligible:
+            return None
+        row = self._progress.row(source_key, scope.session_id)
+        if row is None or type(count) is not int or row[:2] != [count, self._progress_binding(scope)]:
+            return None
+        return row
+
+    def lookup_progress(self, source_key, scope, count):
+        row = self._progress_row(source_key, scope, count)
+        if row is None:
+            if type(count) is int:
+                self.discard_progress(source_key, scope)
+            return None
+        self.used = True
+        return self._parse_progress(row)
+
+    def discard_progress(self, source_key, scope):
+        """Remove a rejected certificate so a full scan can establish a new prefix."""
+        if not source_key or scope.account_id != self.owner or scope.session_id in self.ineligible:
+            return
+        if self._edit_progress(source_key, scope.session_id, None):
+            self._next_progress_write = 0.0
+
+    @staticmethod
+    def _progress_advances(previous, row):
+        return (previous[:2] == row[:2] and row[2] >= previous[2] and row[3] >= previous[3]
+                and (row[2] > previous[2]) == (row[3] > previous[3]))
+
+    def _edit_progress(self, source, session, row):
+        previous = self._progress.row(source, session)
+        if not self._progress.set_row(source, session, row):
+            return False
+        coordinate = source, session
+        expected = self._progress_edits.get(coordinate, (previous, None))[0]
+        self._progress_edits[coordinate] = expected, row
+        return True
+
+    def checkpoint_progress(
+        self, source_key, scope, count, *,
+        covered_rows, after_local_id, retry_ids, anchor_ids, witnesses, check_cancel,
+    ):
+        """Accept a verified prefix only when every unresolved coordinate can be replayed."""
+        if (not source_key or scope.account_id != self.owner or scope.session_id in self.ineligible
+                or not self._valid_ids(retry_ids, self.MAX_RETRY_IDS)
+                or not self._valid_ids(anchor_ids, 2)):
+            return
+        fields = self._compact_witnesses(witnesses, scope)
+        if fields is None:
+            return
+        row = [
+            count, self._progress_binding(scope), covered_rows, after_local_id,
+            sorted(retry_ids), list(anchor_ids), fields,
+        ]
+        if self._parse_progress(row) is None:
+            return
+        previous = self._progress.row(source_key, scope.session_id)
+        if previous is not None and not self._progress_advances(previous, row):
+            return
+        if self._edit_progress(source_key, scope.session_id, row) and monotonic() >= self._next_progress_write:
+            self.flush_progress(check_cancel)
+
+    @contextmanager
+    def _lock_progress(self):
+        path = self._progress_lock_path
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        created = True
+        try:
+            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            cache._cache_file_state(path)
+            descriptor = os.open(path, flags)
+            created = False
+        with os.fdopen(descriptor, "r+b") as handle:
+            if created and os.name == "nt":
+                ensure_owner_only(path)
+
+            def verify():
+                if cache._cache_file_state(path) != cache._cache_file_state(path, descriptor=handle.fileno()):
+                    raise OSError("The account progress lock was replaced.")
+
+            verify()
+            lock_file(handle, blocking=False)
+            verify()
+            yield verify
+
+    def _merge_progress(self):
+        latest = self._progress_state()
+        sources = {locator: source for source, locator in latest.locators.items()}
+        changed = False
+        # Replace only the source generation observed by this writer. Preserve newer selections.
+        for locator, (expected, source) in self._progress_replacements.items():
+            current = sources.get(locator)
+            if current == expected and current != source:
+                changed |= latest.discard_source(current)
+                sources.pop(locator, None)
+                if source is not None and latest.add_locator(locator, source):
+                    sources[locator] = source
+                    changed = True
+        active_locators = {source: locator for locator, source in self._progress_sources.items()}
+        for (source, session), (expected, row) in self._progress_edits.items():
+            locator = active_locators.get(source)
+            if locator is not None and sources.get(locator) != source:
+                continue
+            current = latest.row(source, session)
+            # Reconcile independent progress without dropping another writer's unfinished rows.
+            if current != expected and not (
+                current is not None and row is not None and row[2] > current[2]
+                and self._progress_advances(current, row) and set(current[4]).issubset(row[4])
+            ):
+                continue
+            changed |= latest.set_row(source, session, row)
+        return latest, sources, changed
+
+    def flush_progress(self, check_cancel):
+        if not self._progress_edits and not self._progress_replacements:
+            return
+        check_cancel()
+        self._next_progress_write = monotonic() + self._PROGRESS_WRITE_SECONDS
+        try:
+            dependencies, actual = _inputs(self.history)
+            if dependencies != self.dependencies or actual != self.bank:
+                return
+            with self._lock_progress() as verify_lock:
+                latest, sources, changed = self._merge_progress()
+                saved = {
+                    "pin": self._pin(actual, version=self._PROGRESS_VERSION),
+                    "scopes": latest.scopes,
+                    "sources": {locator: source for source, locator in latest.locators.items()},
+                }
+                if changed and not self._write_receipt(
+                    self._progress_path, saved, actual, self.bank_sha256, check_cancel,
+                    prefix=".account-progress-", verify_lock=verify_lock,
+                ):
+                    return
+                self._progress = latest
+                self._progress_sources = sources
+                self._progress_replacements.clear()
+                self._progress_edits.clear()
+        except RefreshError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            return
+
     def _sparse_plan(self, count, retry_ids, anchor_ids):
         return (
             self._valid_ids(retry_ids, self.MAX_RETRY_IDS)
@@ -363,7 +711,8 @@ class AccountCheckpoints:
                 if self._sparse_plan(count, row[2], row[3]) and row[2] == sorted(row[2]):
                     self.used = True
                     return SavedScopeComparison(row[1], tuple(row[2]), tuple(row[3]))
-        self.rechecks[self.miss if records is None else "scope_not_previously_complete"] += 1
+        if self._progress_row(source_key, scope, count) is None:
+            self.rechecks[self.miss if records is None else "scope_not_previously_complete"] += 1
         return None
 
     def reused(self, scope, rows, *, complete):
@@ -378,11 +727,8 @@ class AccountCheckpoints:
     ):
         if not source_key or scope.session_id in self.ineligible:
             return
-        # Only newly verified six-field coordinates may be signed into the next receipt.
-        if any(not isinstance(item, dict) or not WITNESS_FIELDS.issubset(item) for item in witnesses):
-            return
-        fields = [{key: item[key] for key in WITNESS_FIELDS} for item in witnesses]
-        if not self._valid_witnesses(fields, scope):
+        fields = self._compact_witnesses(witnesses, scope)
+        if fields is None:
             return
         clean = None if excluded else [count, fields]
         sparse = None
@@ -395,6 +741,14 @@ class AccountCheckpoints:
         # matched. When staging considered any candidates, keep their coordinates.
         on_conflict = sparse if has_candidates or excluded else clean
         self.completed.setdefault(source_key, {})[scope.session_id] = (clean or sparse, on_conflict)
+
+    @classmethod
+    def _compact_witnesses(cls, witnesses, scope):
+        # Only newly verified six-field coordinates may be signed into a receipt.
+        if any(not isinstance(item, dict) or not WITNESS_FIELDS.issubset(item) for item in witnesses):
+            return None
+        fields = [{key: item[key] for key in WITNESS_FIELDS} for item in witnesses]
+        return fields if cls._valid_witnesses(fields, scope) else None
 
     def staged(self, report):
         counts = tuple(report[key] for key in _DIRTY)
@@ -480,19 +834,28 @@ class AccountCheckpoints:
             saved = {"pin": self._pin(actual), "scopes": scopes, "run": audit}
             # A published replacement carries the digest from its own verified publication.
             digest = self.bank_sha256 if published_identity is None else published_sha256
-            if actual is not None and isinstance(digest, str) and _SHA.fullmatch(digest):
-                saved["bank_sha256"] = digest
-            payload = cache._json(saved)
-            signature = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode("ascii")
-            encoded = cache._MAGIC + signature + b"\n" + payload
-            if len(encoded) > cache.MAX_SNAPSHOT_BYTES:
-                return
-
-            def unchanged():
-                check_cancel()
-                return (_inputs(self.history) == (dependencies, actual)
-                        and cache._read_signing_key(self.directory / "signing.key")[1] == self.key_identity)
-
-            cache._write_private_cache(self.path, encoded, unchanged, prefix=".account-comparison-")
+            self._write_receipt(
+                self.path, saved, actual, digest, check_cancel, prefix=".account-comparison-",
+            )
+        except RefreshError:
+            raise
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return
+
+    def _write_receipt(self, path, saved, actual, digest, check_cancel, *, prefix, verify_lock=None):
+        if actual is not None and isinstance(digest, str) and _SHA.fullmatch(digest):
+            saved["bank_sha256"] = digest
+        payload = cache._json(saved)
+        signature = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode("ascii")
+        encoded = cache._MAGIC + signature + b"\n" + payload
+        if len(encoded) > cache.MAX_SNAPSHOT_BYTES:
+            return False
+
+        def unchanged():
+            check_cancel()
+            if verify_lock is not None:
+                verify_lock()
+            return (_inputs(self.history) == (self.dependencies, actual)
+                    and cache._read_signing_key(self.directory / "signing.key")[1] == self.key_identity)
+
+        return cache._write_private_cache(path, encoded, unchanged, prefix=prefix)

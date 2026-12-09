@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.14.1-codex.0
+Code version: v1.15.1-codex.0
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import sqlite3
 
 from . import wechat_macos_recovery_bank as bank
 from .compute_resources import discover_compute_resources
+from .wechat_account_code_identity import account_code_identity
 from .wechat_archive import WechatArchiveRepository, _file_identity, wechat_archive_path
 from .wechat_group_membership import native_membership_fields
 from .wechat_macos_recovery import has_authenticated_content_pages
@@ -92,6 +93,7 @@ class _NativeWindow:
     last_local_id: int | None = None
     byte_limited: bool = False
     selected_ids: tuple | None = None
+    prefix_retry_ids: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -416,7 +418,7 @@ def _native_rows(connection, table, *, local_id=None, window=None):
         parameters = [window.after_local_id]
     limit = " LIMIT ?" if window is not None else ""
     if window is not None:
-        parameters.append(bank.MAX_PACKET_MESSAGES)
+        parameters.append(bank.MAX_PACKET_MESSAGES - len(window.prefix_retry_ids))
     packed_sql = "NULL"
     if "packed_info_data" in {name.lower() for name in columns}:
         packed_sql = (
@@ -430,9 +432,12 @@ def _native_rows(connection, table, *, local_id=None, window=None):
         + marker_sql + ' AS compression_marker,' + packed_sql
         + ' AS packed_info_data FROM "' + table + '"'
     )
-    if window is not None and window.selected_ids is not None:
+    if window is not None and (window.selected_ids is not None or window.prefix_retry_ids):
         fixed_parameters = (MAX_PACKED_MEDIA_BYTES,) if packed_sql != "NULL" else ()
-        return _indexed_local_rows(connection, select_row, window.selected_ids, fixed_parameters)
+        if window.selected_ids is not None:
+            return _indexed_local_rows(connection, select_row, window.selected_ids, fixed_parameters)
+        prefix = _indexed_local_rows(connection, select_row, window.prefix_retry_ids, fixed_parameters)
+        return chain(prefix, connection.execute(select_row + condition + " ORDER BY local_id" + limit, parameters))
     return connection.execute(select_row + condition + " ORDER BY local_id" + limit, parameters)
 
 
@@ -670,6 +675,11 @@ def _projection_batches(rows, names):
         yield batch, limits
 
 
+def _require_projection_generation(expected):
+    if account_code_identity() != expected:
+        raise ValueError("The native projection worker uses another comparison generation.")
+
+
 @contextmanager
 def native_projection_executor(*, reserve_for_archive_reads=False):
     """Scale this bounded CPU stage independently of the general worker pool."""
@@ -687,8 +697,11 @@ def native_projection_executor(*, reserve_for_archive_reads=False):
         yield None, 1
         return
     try:
-        executor = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
-    except OSError:
+        options = {}
+        if reserve_for_archive_reads:
+            options = {"initializer": _require_projection_generation, "initargs": (account_code_identity(),)}
+        executor = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), **options)
+    except (OSError, ValueError):
         yield None, 1
         return
     try:
@@ -1276,12 +1289,20 @@ def count_native_scope_rows(scope, database):
     return native.execute('SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
 
 
+def _has_indexed_local_id(connection, table):
+    primary = [(row[1], row[2].upper()) for row in connection.execute(
+        'PRAGMA table_info("' + table + '")'
+    ) if row[5]]
+    return primary == [("local_id", "INTEGER")]
+
+
 def _verify_sparse_coordinates(
     local_store_root, scope, database, context, comparison, history_path,
-    total, retry_ids, anchor_ids, check_cancel,
+    total, retry_ids, anchor_ids, check_cancel, *, resume=None,
 ):
     """Validate the entire selection and its original anchors before reporting any work."""
-    if (not isinstance(retry_ids, tuple) or not 0 < len(retry_ids) <= min(total, MAX_SPARSE_RETRY_IDS)
+    if (not isinstance(retry_ids, tuple) or len(retry_ids) > min(total, MAX_SPARSE_RETRY_IDS)
+            or not retry_ids and resume is None
             or not isinstance(anchor_ids, tuple) or len(anchor_ids) > 2
             or any(type(value) is not int or not 0 < value < 2**63 for value in chain(retry_ids, anchor_ids))
             or any(a >= b for a, b in zip(retry_ids, retry_ids[1:]))
@@ -1289,12 +1310,18 @@ def _verify_sparse_coordinates(
         raise SparseComparisonUnavailable("Invalid indexed comparison coordinates.")
     connection = database.connection
     table = _table(scope.peer_id)
-    primary = [(row[1], row[2].upper()) for row in connection.execute(
-        'PRAGMA table_info("' + table + '")'
-    ) if row[5]]
-    if primary != [("local_id", "INTEGER")]:
+    if not _has_indexed_local_id(connection, table):
         raise SparseComparisonUnavailable("The native table has no unique indexed local ID.")
     comparison.require_current(history_path, scope)
+    if resume is not None:
+        covered, endpoint = connection.execute(
+            'SELECT COUNT(*), MAX(local_id) FROM "' + table + '" WHERE local_id<=?',
+            (resume.after_local_id,),
+        ).fetchone()
+        if ((covered, endpoint) != (resume.covered_rows, resume.after_local_id)
+                or not 0 < covered <= total
+                or any(value > endpoint for value in chain(retry_ids, anchor_ids))):
+            raise SparseComparisonUnavailable("The saved prefix no longer matches the native table.")
     selected = _indexed_local_rows(connection, 'SELECT local_id FROM "' + table + '"', retry_ids)
     seen = 0
     for index, row in enumerate(selected):
@@ -1357,6 +1384,8 @@ def iter_prepare_packets(
     _native_count=None,
     _selected_local_ids=None,
     _anchor_local_ids=(),
+    _resume=None,
+    on_window_complete=None,
     on_scope_anchors=None,
 ):
     """Split one pinned scope into bounded packets without weakening any proof.
@@ -1366,12 +1395,15 @@ def iter_prepare_packets(
     retain their existing byte boundary. The original prepare_packet API remains
     a single-packet operation with its original physical-row limit.
     Row progress is cumulative across windows of the same source.
+    The window callback receives the verified prefix size, its last local ID,
+    retained anchor IDs, and candidate IDs that still need publication.
     """
     check_cancel = check_cancel if check_cancel is not None else lambda: None
     context = context or prepare_source_context(scope.account_id, database)
     context.require_current(database, scope.account_id)
-    if _table(scope.peer_id) not in context.tables:
-        if _selected_local_ids is not None:
+    table = _table(scope.peer_id)
+    if table not in context.tables:
+        if _selected_local_ids is not None or _resume is not None:
             raise SparseComparisonUnavailable("The stored comparison table is unavailable.")
         return
     # Global refresh already counted the table on this read-only snapshot.
@@ -1384,7 +1416,17 @@ def iter_prepare_packets(
     if comparison is None:
         comparison = ConversationComparison(history, scope, bank._inputs(history))
     anchors = {}
-    if _selected_local_ids is not None:
+    prefix_rows, prefix_retries = 0, ()
+    if _resume is not None:
+        if _selected_local_ids is not None or _anchor_local_ids:
+            raise SparseComparisonUnavailable("A saved prefix requires a native table scan.")
+        prefix_rows, prefix_retries = _resume.covered_rows, _resume.retry_ids
+        anchors = _verify_sparse_coordinates(
+            local_store_root, scope, database, context, comparison, history,
+            total, prefix_retries, _resume.anchor_ids, check_cancel, resume=_resume,
+        )
+        total += len(prefix_retries) - prefix_rows
+    elif _selected_local_ids is not None:
         anchors = _verify_sparse_coordinates(
             local_store_root, scope, database, context, comparison, history,
             total, _selected_local_ids, _anchor_local_ids, check_cancel,
@@ -1392,6 +1434,9 @@ def iter_prepare_packets(
         total = len(_selected_local_ids)
     elif _anchor_local_ids:
         raise SparseComparisonUnavailable("Stored anchors require an indexed comparison.")
+    elif on_window_complete is not None and not _has_indexed_local_id(database.connection, table):
+        # A full scan can compare some schemas that cannot safely replay indexed coordinates.
+        on_window_complete = None
     if total < MIN_PARALLEL_PROJECTION_ROWS:
         projection_executor = None
     scanned, after_local_id = 0, None
@@ -1405,6 +1450,10 @@ def iter_prepare_packets(
         window = _NativeWindow(after_local_id=after_local_id)
         if _selected_local_ids is not None:
             window.selected_ids = _selected_local_ids[scanned:scanned + bank.MAX_PACKET_MESSAGES]
+        if _resume is not None:
+            # Retry unresolved prefix rows in order, then continue above the saved cursor.
+            window.after_local_id = max(_resume.after_local_id, after_local_id or 0)
+            window.prefix_retry_ids = prefix_retries[scanned:scanned + bank.MAX_PACKET_MESSAGES]
         packet, counts = prepare_packet(
             local_store_root,
             scope,
@@ -1433,6 +1482,18 @@ def iter_prepare_packets(
         after_local_id = window.last_local_id
         if scanned > total:
             raise RefreshError("The native scope changed between packet windows.")
+        if (on_window_complete is not None and _selected_local_ids is None
+                and scanned > len(prefix_retries)):
+            check_cancel()
+            context.require_current(database, scope.account_id)
+            comparison.require_current(history, scope)
+            on_window_complete(
+                prefix_rows + scanned - len(prefix_retries),
+                after_local_id,
+                tuple(anchor["local_id"] for anchor in anchors.values()
+                      if anchor["local_id"] <= after_local_id),
+                () if packet is None else tuple(message["local_id"] for message in packet["messages"]),
+            )
         if packet is not None:
             yield packet
     if on_scope_anchors is not None:
