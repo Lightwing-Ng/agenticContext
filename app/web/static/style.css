@@ -1,4 +1,4 @@
-/* Code version: v2.162.1-codex.0 */
+/* Code version: v2.162.2-codex.0 */
 /*
  * Standalone faces are extracted from the approved TTC by scripts/build_web_fonts.py.
  * Collection URL fragments are not reliable face selectors in Chromium.
@@ -9665,14 +9665,14 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     box-shadow: var(--frosted-glass-shadow);
     color: var(--theme-text);
     text-align: left;
-    transition: transform 220ms var(--motion-emphasized), box-shadow 220ms var(--motion-standard), background 220ms var(--motion-standard);
+    transition: box-shadow 220ms var(--motion-standard), background 220ms var(--motion-standard);
 }
 
+/* Keep the pointer hit area stationary when the card changes state. */
 .browser-media-card:hover,
 .browser-media-card:focus-within {
     z-index: var(--layer-control-affordance);
     outline: none;
-    transform: translateY(-2px);
     background: var(--frosted-glass-background-hover);
     box-shadow: var(--frosted-glass-shadow-hover);
 }
@@ -10780,14 +10780,13 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     background: var(--workspace-article-background);
     box-shadow: var(--frosted-glass-shadow);
     color: var(--theme-text);
-    transition: transform 220ms var(--motion-emphasized), box-shadow 220ms var(--motion-standard), background 220ms var(--motion-standard);
+    transition: box-shadow 220ms var(--motion-standard), background 220ms var(--motion-standard);
 }
 
 .browser-session-card:hover,
 .browser-session-card:focus-within {
     z-index: var(--layer-control-affordance);
     outline: none;
-    transform: translateY(-2px);
     background: var(--frosted-glass-background-hover);
     box-shadow: var(--frosted-glass-shadow-hover);
 }

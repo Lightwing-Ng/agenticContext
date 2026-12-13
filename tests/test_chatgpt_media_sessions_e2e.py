@@ -1,6 +1,6 @@
 """Disposable-browser coverage for the ChatGPT Media Sessions index.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from tests import test_sidebar_e2e as fixtures
 disposable_browser = fixtures.disposable_browser
 
 SESSION_COUNT = 26
-# The focused origin card keeps its 2px hover lift, and scroll offsets round to whole pixels.
+# Scroll offsets round to whole pixels.
 CENTER_TOLERANCE = 4
 INDEX_PATH = "/browser?view=media&source=chatgpt&kind=all&q=&sort=newest&session_view=1&session_index=1"
 # Landscape, 4:5 portrait, and tall portrait covers; any crop would change the rendered ratio.
@@ -133,6 +133,73 @@ def _assert_uncropped(geometry: dict[str, float | str], cover_width: float | Non
     for edge in ("Right", "Bottom"):
         assert geometry[f"image{edge}"] <= geometry[f"cover{edge}"] + 0.5, geometry
     assert geometry["fit"] == "contain", geometry
+
+
+@pytest.mark.parametrize("sessions_index", [False, True], ids=["media", "sessions"])
+@pytest.mark.parametrize("list_view", [False, True], ids=["grid", "list"])
+def test_gallery_card_bottom_edge_stays_hovered(
+    disposable_browser, sessions_server_url, sessions_index, list_view,
+):
+    media_path = "/browser?view=media&source=chatgpt&session_view=1&session=chatgpt:session:demo-project:session-24"
+    path = f"{INDEX_PATH}&page=2" if sessions_index else media_path
+    width = 560 if list_view else 1_093
+    context = disposable_browser.new_context(viewport={"width": width, "height": 950})
+    try:
+        page = context.new_page()
+        page.goto(f"{sessions_server_url}{path}")
+        if list_view:
+            page.get_by_role("button", name="List view").click()
+            expect(page.locator(".browser-gallery")).to_have_attribute("data-view", "list")
+
+        selector = ".browser-session-card" if sessions_index else ".browser-media-card"
+        card = page.locator(selector).first
+        card.locator("img").evaluate("image => image.decode()")
+        page.evaluate("document.fonts.ready")
+        page.mouse.move(2, 2)
+        point = card.evaluate(
+            """card => {
+                const scrollport = card.closest('[data-layout-role="content-scrollport"]');
+                const viewport = scrollport.getBoundingClientRect();
+                scrollport.scrollBy({
+                    top: card.getBoundingClientRect().bottom - viewport.bottom + 64,
+                    behavior: 'instant',
+                });
+                const { left, width, bottom } = card.getBoundingClientRect();
+                const x = Math.floor(left + width / 2);
+                const y = Math.floor(bottom) - 1;
+                return { x, y, bottom, hits: card.contains(document.elementFromPoint(x, y)) };
+            }"""
+        )
+        assert point["hits"], point
+        resting_shadow = card.evaluate("card => getComputedStyle(card).boxShadow")
+        page.mouse.move(point["x"], point["y"])
+        assert card.evaluate(
+            """(card, { x, y, bottom }) => new Promise(resolve => {
+                const end = performance.now() + 300;
+                function sample(now) {
+                    if (!card.matches(':hover') || !card.contains(document.elementFromPoint(x, y))
+                        || Math.abs(card.getBoundingClientRect().bottom - bottom) >= 0.5) {
+                        resolve(false);
+                    } else if (now < end) {
+                        requestAnimationFrame(sample);
+                    } else {
+                        resolve(true);
+                    }
+                }
+                requestAnimationFrame(sample);
+            })""",
+            point,
+        )
+        expect(card).not_to_have_css("box-shadow", resting_shadow)
+
+        page.mouse.move(2, 2)
+        page.keyboard.press("Tab")
+        control = card.locator(".browser-session-open" if sessions_index else "[data-media-open]")
+        control.focus()
+        expect(control).to_be_focused()
+        expect(card).to_have_css("box-shadow", re.compile(r"0px 0px 0px 3px"))
+    finally:
+        context.close()
 
 
 def test_sessions_index_shows_each_sessions_latest_image_in_grid_and_list(
