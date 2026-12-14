@@ -1,12 +1,11 @@
 """Verify the native file notification, commit reader, and durable sink together.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-import hashlib
 import json
 import select
 import sqlite3
@@ -113,7 +112,9 @@ def _configured_capture(refs, tmp_path, monkeypatch):
     history = wechat_archive_path(root)
     history.parent.mkdir(parents=True)
     owner, peer = refs[0].account_id, 'wxid_friend'
-    partition = 'ios-' + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    # Use the fixed iOS archive coordinate for the synthetic native fixture.
+    assert owner == "wxid_owner"
+    partition = "ios-9c076b39ca3e26238195cc4f52ccae96"
     session = 'wechat:' + '1' * 64
     key = 'account:' + owner
     with closing(sqlite3.connect(history)) as db, db:

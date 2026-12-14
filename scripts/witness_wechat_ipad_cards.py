@@ -1,6 +1,6 @@
 """Read targeted native witnesses for existing iPad cards from registered Mac sources.
 
-Code version: v1.5.2-codex.0
+Code version: v1.5.3-codex.0
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from scripts.inspect_wechat_backup_increment import digest, encoded, identity, r
 from scripts.wechat_ipad_card_witness import collect as read_ipad_witnesses
 from scripts.wechat_ipad_index_forms import simplified_index_reply
 
-VERSION = "v1.5.2-codex.0"
+VERSION = "v1.5.3-codex.0"
 
 
 def _sha(value):
@@ -198,13 +198,13 @@ def _union_fields(samples, path, conflicts, alternatives):
     if path in _DISPLAY_ALTERNATIVES:
         values = dict(present)
         details = []
-        for digest, indexes in sorted(variants.items()):
+        for value_sha256, indexes in sorted(variants.items()):
             text = values[indexes[0]]
             if not isinstance(text, str) or not text or len(text.encode()) > 16_384:
                 continue
             if _NON_DISPLAY_PAYLOAD.search(text) or any(ord(c) < 32 and c not in "\t\r\n" for c in text):
                 continue
-            details.append({"text": text, "value_sha256": digest, "source_indices": indexes})
+            details.append({"text": text, "value_sha256": value_sha256, "source_indices": indexes})
         if details:
             # Larger or sensitive alternatives remain recoverable by their source locators and hashes.
             alternatives[path] = details[:8]
