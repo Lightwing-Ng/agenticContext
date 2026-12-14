@@ -1,6 +1,6 @@
 """Candidate ctime rebinding requires stable exact bytes and unchanged source pins.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing, ExitStack
@@ -182,7 +182,10 @@ def test_baseline_reuse_rebinds_ctime_before_writable_open_and_records_proof(sto
     _source_bytes_unchanged(operation)
 
 
-def test_reuse_rejects_changed_bytes_even_when_size_and_mtime_are_restored(storage_case):
+@pytest.mark.parametrize("same_change_time", [False, True])
+def test_reuse_rejects_changed_bytes_even_when_size_and_mtime_are_restored(
+    storage_case, monkeypatch, same_change_time,
+):
     operation = storage_case
     with bank.mac_recovery_publication_guard(operation.fixture.root) as guard:
         cap = bank.verify_baseline_copy(
@@ -190,6 +193,19 @@ def test_reuse_rejects_changed_bytes_even_when_size_and_mtime_are_restored(stora
         )
         _change_bytes_keep_size_and_mtime(operation.scratch)
         modified = operation.scratch.read_bytes()
+        assert modified != operation.scratch_bytes
+        if same_change_time:
+            # A write and a timestamp restore can land in the same filesystem clock tick.
+            identity = bank._storage_identity
+
+            def same_tick(path, state, *, descriptor=None):
+                observed = identity(path, state, descriptor=descriptor)
+                if Path(path).resolve() == operation.scratch.resolve():
+                    observed["ctime_ns"] = cap.identity["ctime_ns"]
+                return observed
+
+            monkeypatch.setattr(bank, "_storage_identity", same_tick)
+            assert bank._identity(operation.scratch) == cap.identity
         with pytest.raises(ValueError):
             _stage_existing(operation, cap, guard)
         assert cap.used is False
