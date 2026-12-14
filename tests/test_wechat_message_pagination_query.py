@@ -1,17 +1,78 @@
 """Bound full-body reads to visible WeChat messages without changing page membership.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import sqlite3
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from app.core import wechat_archive as archive
+from app.core.wechat_live_store import LiveStore, session_read_pin
+from tests import test_wechat_conversation_events as events
+from tests.test_wechat_live_store import _event
+
+
+event_store = events.event_store
+
+
+def test_last_page_reuses_only_the_verified_archive_window(event_store, monkeypatch):
+    repo = event_store.repository
+    with closing(sqlite3.connect(repo.path)) as db, db:
+        db.execute("UPDATE conversations SET partition_id=?", (events.NATIVE,))
+    scans = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+
+        def observe(sql):
+            if "COUNT(*) OVER ()" in sql and "FROM temp.live_visible" not in sql:
+                scans.append(1)
+
+        db.set_trace_callback(observe)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    params = dict(session=events.SESSION, page_size=3, strict_timeline=True)
+
+    def compare(page=sys.maxsize):
+        expected = repo.query(**params, page=10_000)
+        pin = session_read_pin(repo.path, events.SESSION)
+        actual = repo.query(**params, page=page, live_read_pin=pin)
+        for key in ("count", "page", "pages", "messages"):
+            assert actual[key] == expected[key]
+        return actual
+
+    with closing(LiveStore(event_store.store)) as store:
+        def publish(frame, row):
+            assert store.publish(events.OWNER, "message/message_0.db", {"frame": frame}, [row]) == 1
+
+        publish(1, _event("Original text"))
+        compare()
+        assert len(scans) == 1
+        another = _event("A second live message")
+        another["message"].update(server_id="128", local_id=322)
+        publish(2, another)
+        second = compare()
+        compare(second["pages"])
+        assert len(scans) == 1
+        publish(3, _event('"Sender" recalled a message', recall=True))
+        recalled = compare()
+        assert recalled["count"] == second["count"]
+        assert len(scans) == 2
+        compare()
+        assert len(scans) == 2
+        with closing(sqlite3.connect(repo.path)) as db, db:
+            db.execute("UPDATE messages SET ordinal=ordinal+1 WHERE conversation_id=?", (events.SESSION,))
+        compare()
+        assert len(scans) == 3
 
 
 @pytest.fixture
@@ -94,6 +155,70 @@ def message_database():
         yield SimpleNamespace(connection=connection, reads=reads)
     finally:
         connection.close()
+
+
+def test_live_tail_merges_undated_ties_and_rechecks_archive_suppression(message_database, monkeypatch):
+    db = message_database.connection
+    monkeypatch.setattr(archive, "_ARCHIVE_TAILS", archive.OrderedDict())
+    db.executescript(
+        "ATTACH DATABASE ':memory:' AS live_capture;"
+        "CREATE TABLE live_capture.events AS SELECT m.*,m.rowid AS sequence "
+        "FROM main.message_storage m WHERE 0;"
+        "CREATE TEMP TABLE live_visible(sequence INTEGER PRIMARY KEY);"
+        "CREATE TEMP TABLE recall_display_pairs(notice TEXT PRIMARY KEY);"
+        "CREATE TEMP VIEW live_timeline AS SELECT * FROM temp.canonical_conversation_messages "
+        "UNION ALL SELECT m.id,m.conversation_id,m.ordinal,m.sender_id,m.sender_label,m.direction,"
+        "m.text,m.time_sort,m.timestamp_value,m.timestamp_label,m.time_basis,m.provenance,"
+        "m.quality_flags,m.search_text FROM live_visible v JOIN live_capture.events m ON m.sequence=v.sequence;"
+        "CREATE TEMP VIEW retained_recall_timeline AS SELECT * FROM live_timeline m "
+        "WHERE NOT EXISTS(SELECT 1 FROM recall_display_pairs p WHERE p.notice=m.id);"
+    )
+    base = "temp.canonical_conversation_messages"
+    table = "temp.retained_recall_timeline"
+    proof = {"status": "ready", "session": "selected", "fingerprint": "fixture", "preferred_by_id": {}}
+    sample = list(db.execute("SELECT * FROM main.message_storage LIMIT 1").fetchone())
+    sample[1] = "selected"
+    recalls = {}
+    for sequence, stamp in enumerate((1_010, 0, 0, 0, 1_000, 0), 1):
+        sample[0], sample[2], sample[7] = f"live-{sequence}", 2, stamp
+        db.execute("INSERT INTO live_capture.events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (*sample, sequence))
+        db.execute("INSERT INTO live_visible VALUES(?)", (sequence,))
+        if sequence == 4:
+            for key in ("live-2", db.execute(
+                f"SELECT id FROM {base} WHERE conversation_id='selected' AND time_sort=0 LIMIT 1"
+            ).fetchone()[0]):
+                db.execute("INSERT INTO recall_display_pairs VALUES(?)", (key,))
+                recalls[key] = "original"
+        expected = [row[0] for row in db.execute(
+            f"SELECT id FROM {table} WHERE conversation_id='selected' ORDER BY (time_sort=0),time_sort,ordinal,id"
+        )]
+        for size in (1, 3, 41):
+            window = archive._live_message_tail(db, base, "selected", size, "fixture", proof, recalls)
+            assert window is not None
+            message_database.reads.clear()
+            total, rows = archive._last_message_page(db, table, "selected", size, window=window)
+            assert total == len(expected)
+            assert [row["id"] for row in rows] == expected[((total - 1) // size) * size:]
+            assert set(message_database.reads) <= set(expected[-size:])
+    assert archive._live_message_tail(db, base, "selected", 1, "other", proof, recalls) is None
+    db.execute("CREATE TEMP VIEW peer_history_timeline AS SELECT * FROM " + base)
+    assert archive._live_message_tail(db, base, "selected", 1, "fixture", proof, recalls) is None
+
+
+@pytest.mark.parametrize("session", ["selected", "missing"])
+@pytest.mark.parametrize("size", [1, 41, 100])
+def test_last_page_counts_only_visible_identities_and_reads_only_its_bodies(message_database, session, size):
+    fixture = message_database
+    table = "temp.canonical_conversation_messages"
+    expected = [r[0] for r in fixture.connection.execute(
+        "SELECT id FROM " + table + " WHERE conversation_id=? ORDER BY (time_sort=0),time_sort,ordinal,id",
+        (session,),
+    )]
+    fixture.reads.clear()
+    count, rows = archive._last_message_page(fixture.connection, table, session, size)
+    assert count == len(expected)
+    assert [row["id"] for row in rows] == expected[((len(expected) - 1) // size) * size:]
+    assert sorted(fixture.reads) == sorted(row["id"] for row in rows)
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 """Recovery bank proofs use bounded processes without changing sealed evidence.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
@@ -14,6 +14,7 @@ from threading import Event
 import pytest
 
 from app.core import wechat_macos_recovery_bank as bank
+from app.core.owner_only_files import ensure_owner_only, ensure_owner_only_directory
 from tests import test_wechat_macos_bank_v4_reader as revisions
 from tests import test_wechat_macos_recovery_bank as fixtures
 from tests import test_wechat_macos_recovery_bank_upgrades as upgrades
@@ -53,6 +54,13 @@ def test_payload_digest_retains_canonical_rows_and_order():
              "2026-11-19T09:00:00+08:00", "19 Nov 2026", "UTC+08:00", "{}", "[]", "Final"),
         ]
         connection.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        # SQLite rowid tables permit more than one NULL text primary key.
+        connection.executemany("INSERT INTO gaps VALUES(?,?,?,1,'1','gap','proof')", [
+            (None, "z", "last"), (None, "a", "first"),
+        ])
+        connection.executemany("INSERT INTO conversation_proofs VALUES(?,?,?)", [
+            ("room", "z", "second"), ("room", "a", "first"),
+        ])
         connection.row_factory = sqlite3.Row
         canonical = hashlib.sha256()
         for table in (
@@ -64,6 +72,97 @@ def test_payload_digest_retains_canonical_rows_and_order():
                 canonical.update(bank._json(tuple(row)).encode())
                 canonical.update(b"\n")
         assert bank._rows_digest(connection) == canonical.hexdigest()
+
+
+def _frozen_refresh(fixture, monkeypatch):
+    fixtures._publish(fixture)
+    monkeypatch.setattr(bank, "_LARGE_REFRESH_BYTES", 1)
+    frozen = bank.FrozenMacBankInputs(fixture.history)
+    candidate = fixture.history.with_name("frozen-update.sqlite3")
+    receipt = bank.stage_mac_recovery_bank(
+        fixture.root, [fixture.group], candidate, account_ids=(fixtures.OWNER,),
+        conversation_id=fixture.group_session, scope_comparison=True,
+        clone_baseline=True, frozen_inputs=frozen,
+    )
+    return candidate, receipt, frozen
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_frozen_refresh_checks_integrity_before_replacement(bank_archive, monkeypatch, workers):
+    candidate, receipt, frozen = _frozen_refresh(bank_archive, monkeypatch)
+    original = bank_archive.bank_path.read_bytes()
+    assert receipt.pop("integrity_pending") is True
+    _enable_parallel(monkeypatch)
+    monkeypatch.setattr(bank, "resolve_cpu_process_workers", lambda **kwargs: workers)
+    checked = []
+
+    def failed_integrity(connection):
+        checked.append(connection.execute("PRAGMA database_list").fetchone()[2])
+        raise ValueError("Synthetic integrity failure.")
+
+    monkeypatch.setattr(bank, "_check_integrity", failed_integrity)
+    if workers > 1:
+        # Share the injected failure with workers. The real spawn case below
+        # checks that clean candidates can also pass the process boundary.
+        monkeypatch.setattr(bank, "ProcessPoolExecutor", lambda **kwargs: ThreadPoolExecutor(workers))
+    with pytest.raises(ValueError, match="Synthetic integrity failure"):
+        bank.publish_mac_recovery_bank(
+            bank_archive.root, candidate, receipt, frozen_inputs=frozen if workers > 1 else None,
+        )
+    assert checked == [str(candidate.resolve())]
+    assert bank_archive.bank_path.read_bytes() == original
+    assert bank._file_sha(candidate) == receipt["candidate_sha256"]
+
+
+def test_frozen_refresh_runs_closed_candidate_checks_and_keeps_recall(bank_archive, monkeypatch):
+    candidate, receipt, frozen = _frozen_refresh(bank_archive, monkeypatch)
+    _enable_parallel(monkeypatch)
+    result = bank.publish_mac_recovery_bank(
+        bank_archive.root, candidate, receipt, frozen_inputs=frozen, reuse_validation=True,
+    )
+    assert "integrity_pending" not in result
+    assert bank._file_sha(bank_archive.bank_path) == receipt["candidate_sha256"]
+    with closing(_read_only(bank_archive.bank_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM event_keys WHERE server_id='552'").fetchone()[0] == 1
+
+
+def test_refresh_rejects_a_clone_replaced_with_identical_bytes_before_writing(
+    bank_archive, tmp_path, monkeypatch,
+):
+    fixtures._publish(bank_archive)
+    original = bank_archive.bank_path.read_bytes()
+    frozen = bank.FrozenMacBankInputs(bank_archive.history)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(mode=0o700)
+    ensure_owner_only_directory(workspace)
+    private = workspace / "private"
+    private.mkdir(mode=0o700)
+    ensure_owner_only_directory(private)
+    candidate = private / "working.sqlite3"
+    monkeypatch.setattr(bank, "_LARGE_REFRESH_BYTES", 1)
+    stable_sha = bank._stable_candidate_sha
+
+    def clone(_history, _target, path, _inputs, _cancel):
+        path.write_bytes(original)
+        ensure_owner_only(path)
+        return True
+
+    def replace_after_proof(path, *args, **kwargs):
+        proof = stable_sha(path, *args, **kwargs)
+        other = path.with_name("replacement.sqlite3")
+        other.write_bytes(original)
+        ensure_owner_only(other)
+        other.replace(path)
+        return proof
+
+    monkeypatch.setattr(bank, "_clone_verified_bank", clone)
+    monkeypatch.setattr(bank, "_stable_candidate_sha", replace_after_proof)
+    with pytest.raises(ValueError, match="changed before staging"):
+        bank.stage_mac_recovery_bank(
+            bank_archive.root, [bank_archive.group], candidate, account_ids=(fixtures.OWNER,),
+            scope_comparison=True, clone_baseline=True, frozen_inputs=frozen,
+        )
+    assert candidate.read_bytes() == bank_archive.bank_path.read_bytes() == original
 
 
 @pytest.mark.parametrize("reparsed", [False, True])
@@ -248,6 +347,96 @@ def test_concurrent_cold_readers_share_one_validation(bank_archive, monkeypatch)
         assert first.result() == second.result()
     assert calls == [1]
     assert not bank._VALIDATING
+
+
+def test_readers_use_published_bank_while_candidate_is_checked(bank_archive, monkeypatch):
+    fixture = bank_archive
+    fixtures._publish(fixture, packets=[fixture.direct])
+    candidate, receipt = fixtures._stage(fixture, packets=[fixture.group], name="next-bank")
+    entered, release = Event(), Event()
+    original = bank._validate_bank
+
+    def read():
+        with closing(_read_only(fixture.history)) as connection:
+            return bank._attach(connection, fixture.history)["payload_sha256"]
+
+    previous = read()
+
+    def pause_candidate(*args, **kwargs):
+        if kwargs.get("candidate_pin"):
+            entered.set()
+            assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(bank, "_validate_bank", pause_candidate)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        publication = executor.submit(
+            bank.publish_mac_recovery_bank, fixture.root, candidate, receipt, reuse_validation=True,
+        )
+        try:
+            assert entered.wait(5)
+            assert executor.submit(read).result(timeout=2) == previous
+        finally:
+            release.set()
+        publication.result(timeout=5)
+        assert read() != previous
+
+
+def test_published_readback_is_shared_without_blocking_verified_only_views(bank_archive, monkeypatch):
+    fixture = bank_archive
+    candidate, receipt = fixtures._stage(fixture)
+    entered, release, joined = Event(), Event(), Event()
+    original_sha = bank._file_sha
+    original_validate = bank._validate_bank
+
+    class ReadbackEvent(Event):
+        def wait(self, timeout=None):
+            joined.set()
+            return super().wait(timeout)
+
+    def delayed_sha(path, **options):
+        if path == fixture.bank_path:
+            entered.set()
+            assert release.wait(5)
+        return original_sha(path, **options)
+
+    def validate(*args, **kwargs):
+        assert kwargs.get("candidate_pin"), "The reader started a duplicate bank validation."
+        return original_validate(*args, **kwargs)
+
+    def read(verified_only):
+        with closing(_read_only(fixture.history)) as connection:
+            return bank._attach(connection, fixture.history, verified_only=verified_only)
+
+    monkeypatch.setattr(bank, "Event", ReadbackEvent)
+    monkeypatch.setattr(bank, "_file_sha", delayed_sha)
+    monkeypatch.setattr(bank, "_validate_bank", validate)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        publication = executor.submit(
+            bank.publish_mac_recovery_bank, fixture.root, candidate, receipt, reuse_validation=True,
+        )
+        try:
+            assert entered.wait(5)
+            reader = executor.submit(read, False)
+            assert joined.wait(2)
+            assert executor.submit(read, True).result(timeout=2) is None
+        finally:
+            release.set()
+        publication.result(timeout=5)
+        assert reader.result(timeout=5) == read(True)
+    assert not bank._PUBLISHING
+
+
+def test_old_connection_cannot_certify_new_shadow_generation(app_stubs, monkeypatch):
+    fixture = app_stubs
+    upgrades._publish(fixture)
+    original = bank._identity(fixture.fixture.bank_path)
+    monkeypatch.setattr(bank, "_SHADOW_VALIDATED", {})
+    with _shadow_connection(fixture) as connection:
+        different = dict(original, ino=original["ino"] + 1)
+        with pytest.raises(ValueError, match="before shadow validation"):
+            bank._validate_shadow_sources(connection, fixture.history, attached_identity=different)
+    assert not bank._SHADOW_VALIDATED
 
 
 def test_bank_payload_keeps_the_original_sequential_digest(bank_archive, monkeypatch):

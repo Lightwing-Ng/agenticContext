@@ -1,6 +1,6 @@
 """Collapse exactly paired recall notifications in the displayed message stream.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from collections import defaultdict
@@ -47,7 +47,19 @@ def _explicit_pairs(connection, archive, timeline, conversation, verified_events
     return resolve(None) if pairs is None else pairs
 
 
-def _live_pairs(connection, archive, timeline, conversation, verified_events):
+def can_match_replacement(notice, proof, text):
+    """Conflicting or unparseable explicit targets preclude same-row inference."""
+    source_ids = proof.get("system_source_ids", {})
+    return (
+        not notice["target_server_id"]
+        and notice["evidence"] in {"native_recall_projection", "native_recall_xml"}
+        and isinstance(source_ids, dict)
+        and not {"newmsgid", "revokemsg/newmsgid"}.intersection(source_ids)
+        and "newmsgid" not in text
+    )
+
+
+def _live_pairs(connection, archive, timeline, conversation, verified_events, *, replacement_servers=None):
     if timeline != "temp.live_timeline":
         return {}
     owner, peer, session, revision = connection.execute(
@@ -56,21 +68,22 @@ def _live_pairs(connection, archive, timeline, conversation, verified_events):
     if (owner, peer, session) != (conversation["account_id"], conversation["peer_id"], conversation["id"]):
         return {}
     scope = (owner, peer, session, revision)
-    query = ("SELECT id,sequence,server,text,provenance FROM live_capture.events "
-             "WHERE account=? AND peer=? AND conversation_id=? AND sequence<=? ")
+    query = "SELECT id,sequence,server,text,provenance FROM live_capture.events "
+    scope_filter = "WHERE account=? AND peer=? AND conversation_id=? AND sequence<=? "
+    by_server = query + "INDEXED BY live_server " + scope_filter + "AND server IN (SELECT value FROM json_each(?)) "
+    notices, params = query + scope_filter, scope
+    if replacement_servers is not None:
+        notices, params = by_server, (*scope, json.dumps(sorted(replacement_servers)))
     explicit = []
     replacements = {}
-    for row in connection.execute(query + "AND ordinal % 2 = 1 ORDER BY sequence", scope):
+    for row in connection.execute(notices + "AND ordinal % 2 = 1 ORDER BY sequence", params):
         proof = json.loads(row["provenance"])
         notice = recall_notice(row["text"], proof, peer_id=peer)
         if not notice:
             continue
-        if notice["target_server_id"]:
+        if notice["target_server_id"] and replacement_servers is None:
             explicit.append({"message_id": row["id"], "target_server_id": notice["target_server_id"]})
-        elif (notice["evidence"] in {"native_recall_projection", "native_recall_xml"}
-              and not any(p in (proof.get("system_source_ids") or {}) for p in ("newmsgid", "revokemsg/newmsgid"))
-              and "newmsgid" not in row["text"]):
-            # Conflicting or unparseable explicit targets preclude same-row inference.
+        elif can_match_replacement(notice, proof, row["text"]):
             coordinate = _row_coordinate(row, proof)
             replacements[row["id"]] = (coordinate, row["sequence"], proof["live_capture"]["commit_id"])
     pairs = _explicit_pairs(connection, archive, timeline, conversation, verified_events, scope, explicit)
@@ -80,7 +93,7 @@ def _live_pairs(connection, archive, timeline, conversation, verified_events):
     servers = sorted({coord[0] for coord, _, _ in replacements.values()})
     for batch in batched(servers, 256):
         args = (*scope, json.dumps(batch))
-        for row in connection.execute(query + "AND server IN (SELECT value FROM json_each(?))", args):
+        for row in connection.execute(by_server, args):
             proof = json.loads(row["provenance"])
             if proof["message_type"] not in (10000, 10002) and proof["text_extraction_kind"] != "system_text":
                 identifier = row["id"] if _readable(row, proof) else None
@@ -123,8 +136,9 @@ def _visible_live_ids(connection, upstream, session, identifiers):
     return aliases
 
 
-def recalled_message_timeline(connection, archived_table, timeline, conversation, verified_events):
-    """Build display-only pairs before filtering, ranking, and pagination."""
+def visible_recall_pairs(connection, archived_table, timeline, conversation, verified_events=None,
+                         *, replacement_servers=None):
+    """Resolve visible IDs for the transcript or just a notice page's replacement candidates."""
     if not _TABLE.fullmatch(timeline) or not _TABLE.fullmatch(archived_table):
         raise ValueError("Invalid recall display source.")
     archived = archived_table
@@ -132,8 +146,11 @@ def recalled_message_timeline(connection, archived_table, timeline, conversation
         "SELECT 1 FROM temp.sqlite_master WHERE type='view' AND name='peer_history_timeline'"
     ).fetchone():
         archived = "temp.peer_history_timeline"
-    pairs = dict(archived_recall_pairs(connection, archived, conversation, verified_events))
-    live = _live_pairs(connection, archived, timeline, conversation, verified_events)
+    pairs = {}
+    if replacement_servers is None:
+        pairs.update(archived_recall_pairs(connection, archived, conversation, verified_events))
+    live = _live_pairs(connection, archived, timeline, conversation, verified_events,
+                       replacement_servers=replacement_servers)
     if live:
         identifiers = set(live).union(live.values())
         aliases = _visible_live_ids(connection, archived, conversation["id"], identifiers)
@@ -142,7 +159,12 @@ def recalled_message_timeline(connection, archived_table, timeline, conversation
             original = aliases.get(original_id, original_id)
             if notice and original and pairs.setdefault(notice, original) != original:
                 pairs[notice] = None
-    pairs = {notice: original for notice, original in pairs.items() if original}
+    return {notice: original for notice, original in pairs.items() if original}
+
+
+def recalled_message_timeline(connection, archived_table, timeline, conversation, verified_events):
+    """Build display-only pairs before filtering, ranking, and pagination."""
+    pairs = visible_recall_pairs(connection, archived_table, timeline, conversation, verified_events)
     if not pairs:
         return timeline, pairs
     connection.execute("DROP VIEW IF EXISTS temp.retained_recall_timeline")

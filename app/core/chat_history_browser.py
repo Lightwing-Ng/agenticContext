@@ -1,6 +1,6 @@
 """Read cached text sessions for the local browser."""
 
-# Code version: v1.32.0-codex.0
+# Code version: v1.32.1-codex.0
 
 from __future__ import annotations
 
@@ -1107,6 +1107,7 @@ def query_chat_history(
     chat_kind: str = "all",
     strict_wechat_timeline: bool = False,
     primary_wechat_archive: bool = False,
+    wechat_live_read_pin=None,
 ) -> ChatHistoryPage:
     """Read cached text sessions, global search results, or one session's complete history."""
     normalized_source = normalize_chat_history_source(source)
@@ -1118,6 +1119,7 @@ def query_chat_history(
             sort=sort, page=page, page_size=page_size, session=session,
             strict_timeline=strict_wechat_timeline,
             primary_archive_only=primary_wechat_archive,
+            live_read_pin=wechat_live_read_pin,
         )
     normalized_query = str(query or "").strip()[:120].casefold()
     query_terms = tuple(normalized_query.split())

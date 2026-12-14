@@ -1,6 +1,6 @@
 """Retain source occurrences while projecting proven same-session text events.
 
-Code version: v1.11.0-codex.0
+Code version: v1.11.1-codex.0
 """
 
 from __future__ import annotations
@@ -962,6 +962,12 @@ def conversation_events(
         or current.get("id") != session
     ):
         return _empty("unsupported", count)
+    if persist:
+        # A verified projection already includes the source and display counts.
+        # Check its identity before counting the entire compound message view.
+        cached = cached_conversation_events(repository, session, history_identity)
+        if cached is not None:
+            return cached
     try:
         count = connection.execute(
             "SELECT COUNT(*) FROM " + message_table + " WHERE conversation_id=?",
@@ -978,6 +984,7 @@ def conversation_events(
                 cached = _READ_ONLY_PROJECTIONS[transient_key]
                 if _inputs(repository, history_identity) == inputs:
                     return {**cached, "status": "ready"}
+            # Another worker may have published a result while we counted.
             cached = _read_cache(target, fingerprint, session)
             if cached is not None and _inputs(repository, history_identity) == inputs:
                 return {**cached, "status": "ready"}

@@ -1,6 +1,6 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,6 +20,7 @@ from app.core.compute_resources import discover_compute_resources
 from app.core.owner_only_files import owner_only_problem
 from app.core.wechat_archive import (
     WechatArchiveRepository,
+    WechatTimelineProjectionError,
     _file_identity,
     _identifier,
     wechat_history_partition_fingerprint,
@@ -355,6 +356,130 @@ def test_scoped_read_rejects_unpaired_and_misplaced_rows(completion_fixture, mal
         assert connection.execute(
             "SELECT 1 FROM temp.sqlite_master WHERE name=?", (completions.MESSAGE_TABLE,)
         ).fetchone() is None
+
+
+@pytest.mark.parametrize("scope", ["detail", "search", "empty"])
+def test_scoped_summaries_do_not_walk_the_entire_completion_index(completion_fixture, scope):
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    repository = WechatArchiveRepository(fixture["root"])
+    session = fixture["conversation"]["id"]
+    request = {
+        "detail": {"conversation_id": session},
+        "search": {"conversation_ids": ("other", session, session)},
+        "empty": {"conversation_ids": ("other",)},
+    }[scope]
+    with closing(completions._readonly(fixture["history"])) as connection:
+        conversations, upstream, status = repository._resource_timeline_tables(
+            connection, _file_identity(fixture["history"]),
+        )
+        assert status == "ready"
+        queries = []
+        connection.set_trace_callback(queries.append)
+        summaries, messages, status = completions.attach_secondary_message_completions(
+            connection, fixture["history"], conversations, upstream, **request,
+        )
+        connection.set_trace_callback(None)
+        assert status == "ready"
+        summary = connection.execute(
+            "SELECT message_count,latest_text FROM " + summaries + " WHERE id=?", (session,),
+        ).fetchone()
+        assert tuple(summary) == (2, "[App message]" if scope == "empty" else "Verified reply")
+        assert connection.execute(
+            "SELECT COUNT(*) FROM " + messages + " WHERE conversation_id=?", (session,),
+        ).fetchone()[0] == summary["message_count"]
+        plans = [
+            row[3] for sql in queries
+            if sql.startswith("SELECT") and "secondary_completion_active" in sql
+            and "secondary_completions.messages" in sql
+            for row in connection.execute("EXPLAIN QUERY PLAN " + sql)
+        ]
+        if scope != "empty":
+            assert any("SEARCH " in step and "conversation_id=?" in step for step in plans), plans
+        assert not any("SCAN " in step and "completion_message_conversation" in step for step in plans), plans
+
+
+def test_strict_live_reads_reuse_only_the_same_verified_selection(completion_fixture, monkeypatch):
+    from app.core import wechat_completion_selection as selection
+    from app.core.wechat_live_store import LiveStore, session_read_pin
+    from tests.test_wechat_live_store import _event
+
+    fixture = completion_fixture
+    _publish(fixture, _stage(fixture))
+    repository = WechatArchiveRepository(fixture["root"])
+    session = fixture["conversation"]["id"]
+    contacts = fixture["history"].with_name("contacts.sqlite3")
+    contacts.touch()
+    monkeypatch.setattr(completions, "_ACTIVE_SELECTIONS", completions.OrderedDict())
+    runs = []
+    proofs = []
+    original = selection.BoundedActiveSelection.insert_browser_active_ids
+    validate = completions._validate_completion_catalog
+
+    def select(self, **kwargs):
+        runs.append(kwargs["conversation_id"])
+        return original(self, **kwargs)
+
+    def checked(*args, **kwargs):
+        proofs.append(1)
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(selection.BoundedActiveSelection, "insert_browser_active_ids", select)
+    monkeypatch.setattr(completions, "_validate_completion_catalog", checked)
+
+    def read(**extra):
+        params = dict(
+            session=session, strict_timeline=True, live_read_pin=session_read_pin(repository.path, session),
+            persist_event_cache=False,
+        )
+        return repository.query(**(params | extra))
+
+    with closing(LiveStore(fixture["root"])) as store:
+        def append(frame):
+            event = _event(f"Live {frame}")
+            event.update(peer_id=native.ROOM, session_id=session)
+            event["message"].update(server_id=str(7000 + frame), local_id=1000 + frame)
+            store.publish(sender.PRIMARY, "message/message_0.db", {"frame": frame}, [event])
+
+        append(1)
+        first = read()
+        append(2)
+        second = read()
+        assert runs == [session] and len(proofs) == 2
+        assert second["count"] == first["count"] + 1
+        [(ids, retained)] = completions._ACTIVE_SELECTIONS.values()
+        assert set(ids) == {fixture["image"]["id"], fixture["quote"]["id"]} and retained == 0
+        assert read(query="Verified reply")["count"] == 1
+        read(strict_timeline=False)
+        read(live_read_pin=None)
+        assert len(runs) == 4
+        with closing(sqlite3.connect(contacts)) as db:
+            db.execute("CREATE TABLE changed(name TEXT)")
+        read()
+        assert len(runs) == 5
+
+        project = repository._resource_timeline_tables
+
+        def changed_projection(connection, *args, **kwargs):
+            result = project(connection, *args, **kwargs)
+            connection.execute("CREATE TEMP VIEW extra_layer AS SELECT 1")
+            return result
+
+        monkeypatch.setattr(repository, "_resource_timeline_tables", changed_projection)
+        read()
+        assert len(runs) == 6
+
+        boundary = completions._summary_boundary
+
+        def drift(*args, **kwargs):
+            with closing(sqlite3.connect(contacts)) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS drift(name TEXT)")
+            return boundary(*args, **kwargs)
+
+        monkeypatch.setattr(completions, "_summary_boundary", drift)
+        with pytest.raises(WechatTimelineProjectionError):
+            read()
+        assert len(runs) == 6
 
 
 def test_published_overlay_drives_sql_paging_search_and_complete_export(

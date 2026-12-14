@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.9.6-codex.0
+Code version: v1.9.7-codex.0
 """
 
 from __future__ import annotations
@@ -993,6 +993,60 @@ def test_pending_pagination_matches_ready_page_button_geometry(
         assert opened.errors == []
     finally:
         opened.close()
+
+
+@pytest.mark.parametrize(("width", "early_failure", "changes"), [
+    (390, True, 1),
+    (1280, False, 1),
+    (1280, False, 2),
+])
+def test_conversation_follows_one_source_change_and_keeps_the_message_link(
+    disposable_browser, read_server, monkeypatch, width, early_failure, changes
+):
+    from app.core import wechat_browser_read as reads
+
+    service = read_server.application.extensions["wechat_browser_read"]
+    load = partial(read_server.controlled.original, page_size=2)
+    query = dict(source="wechat", account="account:wxid_account_a", chat_kind="group",
+                 session=read_server.session, page=2, sort="newest")
+    target = load(service.root, **query).items[-1].stable_id
+    url = read_server.url + "/browser?view=text&" + urlencode(query) + "#wechat_message_" + target
+    attempts = []
+
+    def read_changing_source(*args, **kwargs):
+        attempts.append(kwargs["page"])
+        if len(attempts) <= changes:
+            raise reads.WechatReadSourceChanged
+        return load(*args, **kwargs)
+
+    read_server.controlled.original = read_changing_source
+    if early_failure:
+        # Complete the failed task before Flask renders the first document.
+        monkeypatch.setattr(reads, "READY_GRACE_SECONDS", 2)
+        read_server.controlled.phase.release.set()
+    context = disposable_browser.new_context(viewport={"width": width, "height": 840})
+    page = context.new_page()
+    posts, documents = [], []
+    page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+    page.on("request", lambda r: documents.append(r.url) if r.resource_type == "document" else None)
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        if not early_failure:
+            expect(page.locator("[data-wechat-read-pending]")).to_have_attribute("data-state", "running")
+            read_server.controlled.phase.release.set()
+        if changes == 1:
+            expect(page.locator("#wechat_message_" + target)).to_be_in_viewport()
+            expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+            assert len(documents) == 2
+        else:
+            expect(page.locator("[data-wechat-read-retry]")).to_be_visible()
+            expect(page.locator("[data-chat-message-id]")).to_have_count(0)
+            assert len(documents) == 1
+        assert page.url == url
+        assert attempts == [2, 2]
+        assert len(posts) == 1 and "/api/browser/wechat/read/" in posts[0]
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("detail", [False, True])

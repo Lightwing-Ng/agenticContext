@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.69.1-codex.0`
+Documentation version: `v1.70.0-codex.0`
 
 ## Bounded native resource details
 
@@ -114,8 +114,20 @@ Snapshots are normalized runtime data in
 databases remain read-only. The first observation establishes a baseline.
 Subsequent observations compare stable native usernames within the same account,
 room and contact-source stream. Name changes do not count as membership changes.
-The displayed comparison covers the latest two comparable snapshots; older
-observations remain preserved. A new source stream starts its own baseline.
+The membership timeline compares consecutive captures within each source stream.
+A new stream starts its own baseline.
+
+Matching single-member invitations within one observation interval share a row
+when the member ID, notice text, and original content digest agree. Each notice
+keeps its own timestamp and source link. A known intervening departure separates
+the invitations. A new roster entry already explained by a join notice does not
+add another row.
+
+If an identified member joins between two comparable snapshots and appears in
+neither, the timeline can show the join notice and the next observed absence.
+An intervening departure notice or identified departure report takes precedence.
+The absence supplies an observation time only. It cannot establish the exact
+departure time or cause.
 
 Newly listed and No longer listed are observation differences with an interval
 between captures, not exact join or departure times. Their cause stays unknown.

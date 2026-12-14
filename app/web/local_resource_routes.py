@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.28.2-codex.0
+# Code version: v1.30.1-codex.0
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 import re
 import sqlite3
+import sys
 import time
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -248,6 +249,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     blueprint = Blueprint(LOCAL_RESOURCES_BLUEPRINT_NAME, __name__)
     app.extensions[WECHAT_REFRESH_EXTENSION] = WechatMacRefreshService(
         context.media_catalog.local_store_root, durable_status=True,
+        live_capture=app.extensions.get("wechat_live_capture"),
     )
     app.extensions[WECHAT_READ_EXTENSION] = WechatBrowserReadService(
         context.media_catalog.local_store_root,
@@ -584,6 +586,9 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
         )
         force_refresh = request.args.get("refresh") == "1"
         wechat_read_job = None
+        wechat_view_id = ""
+        live_after = ""
+        follow_live = False
         wechat_read_preview = False
         wechat_read_account_preview = False
         prompt_page = None
@@ -616,9 +621,28 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                         extension = WECHAT_DIRECT_READ_EXTENSION if scoped else WECHAT_READ_EXTENSION
                         if scoped:
                             summary_worker.wake(recheck=True)
-                        text_page, public = app.extensions[extension].acquire(parameters)
+                        if filters["session"] and is_loopback_address(request.remote_addr):
+                            token = request.args.get("live_after", "")
+                            if re.fullmatch(r"[A-Za-z0-9_-]{24,128}", token):
+                                live_after = token
+                                # The archive clamps this to the last page after merging recalls.
+                                follow_live = not filters["q"] and request.args.get("live_stay") != "1"
+                                if follow_live:
+                                    parameters["page"] = sys.maxsize
+                        reader = app.extensions[extension]
+                        if live_after:
+                            text_page, public = reader.acquire(parameters, after_view=live_after)
+                            # Keep the current transcript readable while its successor is checked.
+                            if request.headers.get("Accept") == "application/json":
+                                response = jsonify(read_job_payload(public))
+                                response.cache_control.no_store = True
+                                return response
+                        else:
+                            text_page, public = reader.acquire(parameters)
                         if text_page is None:
                             wechat_read_job = read_job_payload(public)
+                        elif filters["session"]:
+                            wechat_view_id = public.get("task_id", "")
                 except (OSError, ValueError, RuntimeError):
                     text_page = None
                     wechat_read_job = {
@@ -800,6 +824,8 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             media_page=media_page,
             text_page=text_page,
             wechat_read_job=wechat_read_job,
+            wechat_view_id=wechat_view_id,
+            wechat_follow_live=follow_live,
             wechat_read_preview=wechat_read_preview,
             wechat_read_account_preview=wechat_read_account_preview,
             wechat_account_refresh_id=wechat_account_refresh_id,

@@ -1,6 +1,6 @@
 """Project time-stamped group names from notices in the validated WeChat timeline.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from collections import defaultdict
@@ -55,15 +55,22 @@ def group_name_projections(connection, message_table, conversations):
     }
     if not peers:
         return {}
+    if len(peers) == 1:
+        # Let SQLite push the bound conversation ID into every layer of the timeline.
+        scope = "m.conversation_id=?"
+        parameters = tuple(peers)
+    else:
+        scope = "m.conversation_id IN (SELECT value FROM json_each(?))"
+        parameters = (json.dumps(list(peers)),)
     changes = defaultdict(dict)
     for row in connection.execute(
         f"SELECT m.conversation_id,m.id,m.text,m.timestamp_value,m.timestamp_label,m.provenance "
         f"FROM {message_table} m "
-        "WHERE m.conversation_id IN (SELECT value FROM json_each(?)) AND m.time_sort>0 "
+        f"WHERE {scope} AND m.time_sort>0 "
         "AND instr(m.quality_flags,'\"system_notice\"')>0 "
         "AND (instr(m.text,'changed the group name to ')>0 OR instr(m.text,'群名')>0 "
         "OR instr(m.text,'群聊名称')>0 OR instr(m.text,'群組名稱')>0)",
-        (json.dumps(list(peers)),),
+        parameters,
     ):
         try:
             proof = json.loads(row["provenance"])

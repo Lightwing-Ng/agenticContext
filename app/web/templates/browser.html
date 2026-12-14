@@ -1,4 +1,4 @@
-<!-- Code version: v1.123.2-codex.0 -->
+<!-- Code version: v1.126.6-codex.0 -->
 {% from "_wechat_display_name.html" import display_name as wechat_display_name %}
 <!doctype html>
 <html lang="en-US">
@@ -21,21 +21,21 @@
     <script defer src="{{ url_for('static', filename='browser-sidebar-filters.js', v='browser-sidebar-filters-v1.1.0-codex.0') }}"></script>
     {% if filters.view == 'text' and filters.source == 'wechat' %}
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-kind-badge.css', v='wechat-kind-badge-v1.0.1-codex.0') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='browser-messaging.css', v='browser-messaging-v1.29.0-codex.0') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='browser-messaging.css', v='browser-messaging-v1.30.0-codex.0') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-exchange.css', v='wechat-exchange-v1.5.0-codex.0') }}">
     <script defer src="{{ url_for('static', filename='wechat-exchange.js', v='wechat-exchange-v1.2.2-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='wechat-refresh.js', v='wechat-refresh-v1.19.0-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='wechat-live-status.js', v='wechat-live-status-v1.0.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-refresh.js', v='wechat-refresh-v1.21.5-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-live-status.js', v='wechat-live-status-v1.2.1-codex.0') }}"></script>
     {% if wechat_key_guide or wechat_key_guide_pending %}
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-key-guide.css', v='wechat-key-guide-v1.0.3-codex.0') }}">
     {% endif %}
     {% if wechat_key_guide %}
     <script defer src="{{ url_for('static', filename='wechat-key-guide.js', v='wechat-key-guide-v1.1.2-codex.0') }}"></script>
     {% endif %}
-    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.5.1-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.5.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='wechat-contact-navigation.js', v='wechat-contact-navigation-v1.1.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='disclosure-motion.js', v='disclosure-motion-v1.3.0-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='browser-messaging.js', v='browser-messaging-v1.20.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='browser-messaging.js', v='browser-messaging-v1.21.0-codex.0') }}"></script>
     {% endif %}
     <script src="{{ url_for('static', filename='responsive.js', v='responsive-v1.0.0-codex.1') }}"></script>
     <script defer src="{{ url_for('static', filename='notice-banner.js', v='notice-banner-v0.1.0-codex.1') }}"></script>
@@ -58,8 +58,8 @@
 {% set is_wechat_text = filters.view == "text" and filters.source == "wechat" %}
 {% set wechat_primary_only = is_wechat_text and text_page.messaging and text_page.messaging.primary_archive_only|default(false) %}
 {% set wechat_account_search = is_wechat_text and filters.account and filters.q and not filters.session %}
-{% set reconnecting_account = (wechat_account_search or (wechat_read_account_preview and not wechat_primary_only)) and wechat_read_job and wechat_read_job.reason|default('') == 'source_generation_changed' %}
-{% set wechat_read_loading = is_wechat_text and wechat_read_job and (wechat_read_job.state != "failed" or reconnecting_account) and wechat_read_job.status_url %}
+{% set reconnecting_view = (filters.session or wechat_account_search or (wechat_read_account_preview and not wechat_primary_only)) and wechat_read_job and wechat_read_job.reason|default('') == 'source_generation_changed' %}
+{% set wechat_read_loading = is_wechat_text and wechat_read_job and (wechat_read_job.state != "failed" or reconnecting_view) and wechat_read_job.status_url %}
 {% set is_text_session_shell = filters.view == "text" and (text_page.session_detail or (is_wechat_text and wechat_read_job and filters.session)) %}
 {% set wechat_account_refresh_id = wechat_account_refresh_id|default('') %}
 {% set no_project_filter = "__no_project__" %}
@@ -299,6 +299,10 @@
                                 data-wechat-conversation-refresh
                                 data-wechat-refresh-url="{{ url_for('local_resources.browser_wechat_refresh') }}"
                                 data-wechat-session-id="{{ text_page.current_session.stable_id }}"
+                                {% if wechat_view_id %}
+                                data-wechat-refresh-live-view="{{ wechat_view_id }}"
+                                {% if not filters.q and text_page.current_page == text_page.total_pages %}data-wechat-refresh-latest{% endif %}
+                                {% endif %}
                                 {% if not filters.q and ('page' not in request.args or text_page.current_page == text_page.total_pages) %}
                                 data-wechat-refresh-follow-page-size="{{ text_page.page_size }}"
                                 data-wechat-refresh-visible-total="{{ text_page.total_count }}"
@@ -309,7 +313,7 @@
                             ><span class="icon wechat-refresh-icon" aria-hidden="true"></span>
                                 {% if wechat_refresh_available %}
                                 <span class="cache-phase-live-marker" aria-hidden="true" hidden
-                                    data-wechat-live-status-url="{{ url_for('local_resources.browser_wechat_live_status', account_id=text_page.current_session.messaging.account_id) }}"></span>
+                                    data-wechat-live-status-url="{{ url_for('local_resources.browser_wechat_live_status', account_id=text_page.current_session.messaging.account_id, view_id=wechat_view_id or none) }}"></span>
                                 {% endif %}
                             </button>
                             {% else %}

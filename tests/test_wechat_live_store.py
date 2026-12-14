@@ -1,6 +1,6 @@
 """Exercise checkpoint atomicity and the normal timeline using synthetic accounts.
 
-Code version: v1.1.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from contextlib import closing
@@ -16,7 +16,7 @@ from app.core.owner_only_files import (
     owner_only_problem,
 )
 from app.core.wechat_contact_analysis import message_source_location
-from app.core.wechat_live_store import LiveStore, session_revision
+from app.core.wechat_live_store import LiveReadSourceChanged, LiveStore, session_read_pin, session_revision
 from app.core.wechat_notice_history import notice_history
 from tests import test_wechat_conversation_events as fixture
 
@@ -122,6 +122,27 @@ def test_paired_notice_link_opens_the_retained_original(event_store):
         assert "wrong scope" not in [r["text"] for r in result["messages"]]
 
 
+def test_bounded_timeline_rejects_a_temporary_live_database_replacement(event_store, tmp_path):
+    repo = event_store.repository
+    shard = "message/message_0.db"
+    with closing(LiveStore(event_store.store)) as original, closing(LiveStore(tmp_path / "other")) as replacement:
+        original.publish(fixture.OWNER, shard, {"frame": 1}, [_event("Original live event")])
+        replacement.publish(fixture.OWNER, shard, {"frame": 1}, [_event("Replacement live event")])
+    saved = original.path.with_name("preserved.sqlite3")
+    pin = session_read_pin(repo.path, fixture.SESSION)
+    os.replace(original.path, saved)
+    os.replace(replacement.path, original.path)
+    try:
+        assert session_revision(repo.path, fixture.SESSION) == pin.sequence == 1
+        with pytest.raises(LiveReadSourceChanged):
+            repo.query(session=fixture.SESSION, strict_timeline=True, live_read_pin=pin)
+    finally:
+        os.replace(saved, original.path)
+    assert session_read_pin(repo.path, fixture.SESSION) == pin
+    page = repo.query(session=fixture.SESSION, strict_timeline=True, live_read_pin=pin)
+    assert "Original live event" in [row["text"] for row in page["messages"]]
+
+
 def test_archive_publication_deduplicates_and_preserves_live_link(event_store):
     repo = event_store.repository
     with closing(LiveStore(event_store.store)) as store:
@@ -140,6 +161,55 @@ def test_archive_publication_deduplicates_and_preserves_live_link(event_store):
         assert [r["id"] for r in merged["messages"] if r["text"] == "Preserved"] == [archived["id"]]
         link = message_source_location(event_store.store, live["id"])
         assert link["anchor_id"] == "wechat_message_" + archived["id"]
+
+
+def test_live_overlap_follows_the_selected_archive_projection_and_read_boundary(event_store):
+    from app.core.wechat_live_store import live_timeline
+
+    history = event_store.repository.path
+    scope = {
+        "id": fixture.SESSION, "account_id": fixture.OWNER, "account_key": "account:" + fixture.OWNER,
+        "peer_id": fixture.PEER,
+    }
+    shard = "message/message_0.db"
+    with closing(LiveStore(event_store.store)) as store:
+        store.publish(fixture.OWNER, shard, {"frame": 1}, [_event("First")])
+        boundary = session_read_pin(history, fixture.SESSION)
+        store.publish(fixture.OWNER, shard, {"frame": 2}, [_event("Later")])
+    with closing(sqlite3.connect(history)) as connection:
+        def visible(source):
+            table = live_timeline(connection, history, source, scope, read_pin=boundary)
+            return list(connection.execute(f"SELECT id,text FROM {table}"))
+
+        connection.execute("CREATE TEMP TABLE empty_projection AS SELECT * FROM messages LIMIT 0")
+        original, = visible("temp.empty_projection")
+        assert original[1] == "First"
+        connection.execute("CREATE TEMP TABLE merged_projection AS SELECT * FROM temp.live_timeline")
+        connection.execute("UPDATE merged_projection SET id='archive'")
+        assert visible("temp.merged_projection") == [("archive", "First")]
+        # Same-time observations are candidates only. The full event must match.
+        for change in (
+            "text='Other'", "provenance='invalid'", "conversation_id='another'",
+            "provenance=json_set(provenance,'$.server_id','999')",
+            "provenance=json_set(provenance,'$.message_type',10000)",
+        ):
+            connection.execute("SAVEPOINT variant")
+            connection.execute("UPDATE merged_projection SET " + change)
+            assert original in visible("temp.merged_projection")
+            connection.execute("ROLLBACK TO variant")
+            connection.execute("RELEASE variant")
+        connection.execute("CREATE TEMP VIEW duplicate_projection AS "
+                           "SELECT * FROM merged_projection UNION ALL SELECT * FROM merged_projection")
+        assert visible("temp.duplicate_projection") == [("archive", "First")] * 2
+        assert visible("temp.empty_projection") == [original]
+        current = session_read_pin(history, fixture.SESSION)
+        assert current.sequence > boundary.sequence
+        with pytest.raises(LiveReadSourceChanged):
+            live_timeline(connection, history, "temp.empty_projection", scope, read_pin=current)
+        with pytest.raises(LiveReadSourceChanged):
+            live_timeline(connection, history, "temp.empty_projection", dict(scope, peer_id="another"),
+                          read_pin=boundary)
+        assert visible("temp.empty_projection") == [original]
 
 
 def test_discovered_group_events_retain_identity_through_legacy_route_repair(event_store):

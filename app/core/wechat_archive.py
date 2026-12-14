@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.20.1-codex.0
+# Code version: v1.21.1-codex.0
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -143,6 +144,103 @@ def _message_page_rows(
             [*message_params, page_size, offset],
         )
     ]
+    return _read_message_ids(connection, message_table, conversation_id, identifiers)
+
+
+_ARCHIVE_TAILS = OrderedDict()
+_ARCHIVE_TAIL_LOCK = RLock()
+_MAX_ARCHIVE_TAILS = 8
+
+
+def _tail_fingerprint(repository, history_identity):
+    """Pin the source files before attaching any archive overlays."""
+    from .wechat_conversation_events import _fingerprint, _inputs
+
+    try:
+        return _fingerprint(_inputs(repository, history_identity))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _message_tail(connection, source, session, page_size, *, omit_notices=False):
+    """Read a compact count and ordering window without fetching message bodies."""
+    omit = (
+        " AND NOT EXISTS(SELECT 1 FROM temp.recall_display_pairs p WHERE p.notice=m.id)"
+        if omit_notices else ""
+    )
+    rows = connection.execute(
+        "SELECT m.id,m.time_sort,m.ordinal,COUNT(*) OVER () FROM " + source
+        + " WHERE m.conversation_id=?" + omit
+        + " ORDER BY (m.time_sort=0) DESC,m.time_sort DESC,m.ordinal DESC,m.id DESC LIMIT ?",
+        (session, page_size),
+    ).fetchall()
+    return (rows[0][3] if rows else 0), tuple(row[:3] for row in rows)
+
+
+def _sortable_tail(rows):
+    """Use the SQL fallback for values outside the archive's text and numeric types."""
+    return all(
+        isinstance(identifier, str) and len(identifier) <= 128
+        and isinstance(stamp, (int, float)) and type(ordinal) is int
+        for identifier, stamp, ordinal in rows
+    )
+
+
+def _live_message_tail(connection, archived_table, session, page_size, fingerprint, events, recalls):
+    """Reuse only the verified archive side of the disjoint archive and live union."""
+    if (
+        not 0 < page_size <= 1_000 or not fingerprint
+        or events.get("fingerprint") != fingerprint or events.get("session") != session
+        or events.get("status") not in {"ready", "built"}
+        or len(events["preferred_by_id"]) + len(recalls) > 32_768
+    ):
+        return None
+    layers = dict(connection.execute(
+        "SELECT name,sql FROM temp.sqlite_master WHERE type='view' ORDER BY name"
+    ))
+    if "peer_history_timeline" in layers or "live_timeline" not in layers:
+        return None
+    # A different projection can hide different IDs even at the same row count.
+    proof = json.dumps((layers, sorted(events["preferred_by_id"]), sorted(recalls)))
+    key = (session, page_size, fingerprint, archived_table, hashlib.sha256(proof.encode()).digest())
+    with _ARCHIVE_TAIL_LOCK:
+        saved = _ARCHIVE_TAILS.get(key)
+        if saved is not None:
+            _ARCHIVE_TAILS.move_to_end(key)
+    if saved is None:
+        saved = _message_tail(
+            connection, archived_table + " m", session, page_size, omit_notices=bool(recalls),
+        )
+        if not _sortable_tail(saved[1]):
+            return None
+        with _ARCHIVE_TAIL_LOCK:
+            _ARCHIVE_TAILS[key] = saved
+            while len(_ARCHIVE_TAILS) > _MAX_ARCHIVE_TAILS:
+                _ARCHIVE_TAILS.popitem(last=False)
+    # live_visible has already applied this exact read boundary and typed overlap rules.
+    live = _message_tail(
+        connection, "temp.live_visible v CROSS JOIN live_capture.events m ON m.sequence=v.sequence",
+        session, page_size, omit_notices=bool(recalls),
+    )
+    if not _sortable_tail(live[1]):
+        return None
+    rows = saved[1] + live[1]
+    # No row outside either tail can rank in the last page of the combined timeline.
+    ordered = sorted(rows, key=lambda row: (row[1] == 0, row[1], row[2], row[0]), reverse=True)
+    return saved[0] + live[0], ordered[:page_size]
+
+
+def _last_message_page(connection, message_table, session, page_size, *, window=None):
+    """Fetch the exact final page through the original, fully filtered timeline."""
+    total, tail = window or _message_tail(connection, message_table + " m", session, page_size)
+    # Only the remainder belongs to the last page. Restore chronological order
+    # before fetching the full bodies, including ties and undated messages.
+    length = total % page_size or page_size
+    ids = [row[0] for row in reversed(tail[:length])]
+    return total, _read_message_ids(connection, message_table, session, ids)
+
+
+def _read_message_ids(connection, message_table, conversation_id, identifiers):
     selected = set(identifiers)
     if len(selected) != len(identifiers):
         raise WechatTimelineProjectionError("duplicate_page_identity")
@@ -150,10 +248,10 @@ def _message_page_rows(
     for start in range(0, len(identifiers), 400):
         batch = identifiers[start : start + 400]
         placeholders = ",".join("?" for _ in batch)
-        # Bound parameters reach each compound-view arm's ID index on older SQLite.
-        # An IN subquery can instead materialize every full source row first.
+        # Both scope values are text. Unary + keeps the equality check while
+        # directing SQLite to the ID indexes instead of scanning the whole room.
         for row in connection.execute(
-            "SELECT m.* FROM " + message_table + " m WHERE m.conversation_id=? "
+            "SELECT m.* FROM " + message_table + " m WHERE +m.conversation_id=? "
             "AND m.id IN (" + placeholders + ")",
             [conversation_id, *batch],
         ):
@@ -1054,6 +1152,7 @@ class WechatArchiveRepository:
         include_ipad=True,
         search_account="",
         search_kind="all",
+        tail_fingerprint=None,
     ):
         """Share source-bound metadata placeholders across browsing and export."""
         from .wechat_media_event_index import attach_media_event_index
@@ -1063,6 +1162,16 @@ class WechatArchiveRepository:
         from .wechat_secondary_completions import attach_secondary_message_completions
         from .wechat_resource_details import attach_resource_details
 
+        # Only a fresh strict conversation reader owns all temporary projections.
+        selection_pin = None
+        if (
+            tail_fingerprint and strict and conversation_id and not search_account
+            and status_conversation_id == conversation_id
+            and not connection.in_transaction
+            and [(r[1], r[2]) for r in connection.execute("PRAGMA database_list")]
+            == [("main", str(self.path.resolve()))]
+        ):
+            selection_pin = (tail_fingerprint, lambda: _tail_fingerprint(self, history_identity))
         conversations, messages, status = self._resource_timeline_tables(
             connection, history_identity, conversation_id=conversation_id
         )
@@ -1128,6 +1237,7 @@ class WechatArchiveRepository:
                 messages,
                 conversation_id=conversation_id,
                 **({"conversation_ids": search_scopes} if search_scopes is not None else {}),
+                **({"selection_pin": selection_pin} if selection_pin and native_status == "ready" else {}),
             )
         if completion_status not in {"ready", "absent"}:
             if strict:
@@ -1656,6 +1766,7 @@ class WechatArchiveRepository:
         persist_event_cache=True,
         include_membership_history=False,
         strict_timeline=False,
+        live_read_pin=None,
     ):
         """Reuse bounded source-pinned list pages; details retain live validation."""
         from .wechat_browser_cache import conversation_page
@@ -1674,6 +1785,8 @@ class WechatArchiveRepository:
             "include_membership_history": include_membership_history,
             "strict_timeline": strict_timeline,
         }
+        if session and live_read_pin is not None:
+            parameters["live_read_pin"] = live_read_pin
         if strict_timeline and not session:
             # The browser read service caches this search with its matched
             # count files; the generic list cache inventories every room.
@@ -1777,6 +1890,7 @@ class WechatArchiveRepository:
         previous_snapshot=False,
         include_membership_history=False,
         strict_timeline=False,
+        live_read_pin=None,
     ):
         kind = kind if kind in WECHAT_KINDS else "all"
         empty = {
@@ -1800,6 +1914,11 @@ class WechatArchiveRepository:
         if not self.path.is_file():
             return None if previous_snapshot else empty
         history_identity = _file_identity(self.path)
+        tail_fingerprint = (
+            _tail_fingerprint(self, history_identity)
+            if session and strict_timeline and live_read_pin is not None and not str(query or "").strip()
+            and 0 < page_size <= 1_000 else None
+        )
         connection = sqlite3.connect(
             self.path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
         )
@@ -1836,6 +1955,8 @@ class WechatArchiveRepository:
                     search_account=account if not session and str(query or "").strip() else "",
                     search_kind=kind,
                     include_resource_details=strict_timeline or bool(session or str(query or "").strip()),
+                    **({"tail_fingerprint": tail_fingerprint}
+                       if tail_fingerprint and getattr(live_read_pin, "sequence", 0) else {}),
                 )
                 if strict_timeline and resource_status not in {"ready", "absent"}:
                     raise WechatResourceTimelineProjectionError(resource_status)
@@ -1905,6 +2026,7 @@ class WechatArchiveRepository:
                 message_table = live_timeline(
                     connection, self.path, archived_table, current,
                     verified_events=events if strict_timeline else None,
+                    read_pin=live_read_pin,
                 )
                 group_name = group_name_projections(
                     connection, message_table, (current,)
@@ -1940,30 +2062,35 @@ class WechatArchiveRepository:
                         "AND instr(observed.search_text,?)>0))"
                     )
                     message_params.extend((term, term))
-                total = connection.execute(
-                    f"SELECT COUNT(*) FROM {message_table} m" + message_where,
-                    message_params,
-                ).fetchone()[0]
+                window = None
+                if tail_fingerprint and int(page) * page_size >= current["message_count"] - len(recall_pairs):
+                    window = _live_message_tail(
+                        connection, archived_table, session, page_size, tail_fingerprint, events, recall_pairs,
+                    )
+                if not terms and 0 < page_size <= 1_000 and (
+                    page == sys.maxsize or (window is not None and int(page) * page_size >= window[0])
+                ):
+                    total, rows = _last_message_page(connection, message_table, session, page_size, window=window)
+                    safe_page = pages = max(1, math.ceil(total / page_size))
+                else:
+                    total = window[0] if window is not None else connection.execute(
+                        f"SELECT COUNT(*) FROM {message_table} m" + message_where,
+                        message_params,
+                    ).fetchone()[0]
+                    pages = max(1, math.ceil(total / page_size))
+                    safe_page = min(pages, max(1, int(page)))
+                    rows = _message_page_rows(
+                        connection, message_table, message_where, message_params,
+                        conversation_id=session, page_size=page_size,
+                        offset=(safe_page - 1) * page_size,
+                    )
                 if message_table != archived_table:
                     current["message_count"] = (
                         connection.execute(
                             f"SELECT COUNT(*) FROM {message_table} WHERE conversation_id=?", (session,)
                         ).fetchone()[0] if terms else total
                     )
-                pages = max(1, math.ceil(total / page_size))
-                safe_page = min(pages, max(1, int(page)))
-                messages = [
-                    dict(row)
-                    for row in _message_page_rows(
-                        connection,
-                        message_table,
-                        message_where,
-                        message_params,
-                        conversation_id=session,
-                        page_size=page_size,
-                        offset=(safe_page - 1) * page_size,
-                    )
-                ]
+                messages = [dict(row) for row in rows]
                 from .wechat_macos_recovery import mark_mac_recovery_rows
 
                 mark_mac_recovery_rows(connection, messages)

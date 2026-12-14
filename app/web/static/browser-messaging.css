@@ -1,4 +1,4 @@
-/* Code version: v1.29.0-codex.0 */
+/* Code version: v1.30.0-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -168,6 +168,76 @@
     color: var(--accent-text);
 }
 .wechat-group-membership-history-table a { text-decoration: underline; }
+
+.wechat-resources:has(> .wechat-group-membership-history) {
+    container: wechat-conversation / size;
+}
+.wechat-resources:has(> .wechat-group-membership-history[open]) {
+    overflow-y: auto;
+}
+.wechat-resources:has(> .wechat-group-membership-history[open]) > .browser-chat-pane {
+    min-block-size: 5rem;
+}
+/* Share the available history space when both disclosures are open. */
+.wechat-group-name-history:has(~ .wechat-group-membership-history[open]) > .ui-collapse-body {
+    max-block-size: clamp(4rem, 16cqh, 12rem);
+}
+.wechat-resources:has(> .wechat-group-name-history[open]) > .wechat-group-membership-history > .ui-collapse-body {
+    max-block-size: clamp(8rem, 34cqh, 26rem);
+}
+.wechat-group-membership-history > .ui-collapse-body {
+    max-block-size: clamp(10.25rem, 50cqh, 26rem);
+    padding-inline-end: 10px;
+    overscroll-behavior: contain;
+    scroll-padding-block-start: var(--scrollable-data-table-header-height);
+    scrollbar-color: var(--scrollable-data-table-scrollbar-color) transparent;
+}
+.wechat-group-membership-history > .ui-collapse-body:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: -2px;
+}
+.wechat-membership-notes > summary {
+    grid-template-columns: minmax(0, 1fr) auto var(--collapse-icon-size);
+    padding-block: 2px 8px;
+    color: var(--theme-muted);
+    font-size: 0.85em;
+    font-weight: inherit;
+}
+.wechat-membership-notes > summary::after { grid-column: 3; }
+.wechat-membership-notes > summary > :last-child { color: var(--accent-text); }
+.wechat-membership-notes > .ui-collapse-body { padding-inline: 0; }
+.wechat-group-membership-history-table {
+    border-collapse: separate;
+    border-spacing: 0;
+}
+.wechat-group-membership-history-table th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    background: var(--theme-background);
+}
+.wechat-group-membership-history-table :is(th, td):nth-child(2) { padding-inline-end: 12px; }
+.wechat-group-membership-history-table tbody tr + tr td {
+    border-block-start: var(--scrollable-data-table-header-border);
+}
+@container wechat-conversation (max-width: 451px) {
+    .wechat-membership-notes > summary {
+        column-gap: 4px;
+        padding-block: 0 4px;
+        font-size: var(--font-size-3);
+    }
+    .wechat-group-membership-history-table {
+        table-layout: fixed;
+        font-size: var(--font-ui-md);
+    }
+    .wechat-group-membership-history-table .wechat-source-label { font-size: var(--font-ui-sm); }
+    .wechat-group-membership-history-table :is(th, td):first-child {
+        inline-size: 38%;
+        padding-inline-end: 6px;
+        white-space: normal;
+    }
+    .wechat-group-membership-history-table :is(th, td):nth-child(2) { padding-inline-end: 8px; }
+}
 
 .wechat-group-roster {
     display: grid;

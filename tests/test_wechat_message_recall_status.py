@@ -1,6 +1,6 @@
 """Verify recall labels from scoped native evidence independently of display order.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -12,6 +12,7 @@ import pytest
 
 from app.core import wechat_message_recall_status as status
 from app.core.wechat_live_store import LiveStore
+from app.core.wechat_notice_history import notice_history
 from tests import test_wechat_live_store as source
 from tests.test_wechat_conversation_events import NATIVE, OWNER, SESSION
 
@@ -27,8 +28,20 @@ def _notice(*, target=None, local=321, server="127"):
     return event
 
 
+def _verified_partition(event_store):
+    with closing(sqlite3.connect(event_store.repository.path)) as db, db:
+        db.execute("UPDATE conversations SET partition_id=? WHERE id=?", (NATIVE, SESSION))
+
+
+def _notice_links(event_store):
+    history = notice_history(event_store.store, SESSION)
+    return {event["message_id"]: event["original_message_id"]
+            for event in history["events"] if event["kind"] == "recalled"}
+
+
 def test_acknowledged_replacement_marks_only_the_original_across_pages(event_store):
     repo = event_store.repository
+    _verified_partition(event_store)
     with closing(LiveStore(event_store.store)) as store:
         original = source._event("Identical text")
         other = source._event("Identical text")
@@ -41,19 +54,26 @@ def test_acknowledged_replacement_marks_only_the_original_across_pages(event_sto
         assert [page["messages"][0].get("is_recalled", False) for page in pages] == [True, False]
         notices = repo.query(session=SESSION, query="recalled a message")["messages"]
         assert not notices
+        retained = pages[0]["messages"][0]
+        assert _notice_links(event_store) == {retained["recalled_notice_ids"][0]: retained["id"]}
 
 
-@pytest.mark.parametrize("mismatch", ["shard", "peer", "local", "account", "server", "commit", "target", "flat"])
+@pytest.mark.parametrize("mismatch", [
+    "shard", "peer", "local", "account", "server", "commit", "target", "malformed", "invalid_ids", "flat",
+])
 def test_separate_row_or_unverified_notice_cannot_mark_a_message(event_store, mismatch):
+    _verified_partition(event_store)
     with closing(LiveStore(event_store.store)) as store:
         original = source._event("Visible text")
-        notice = _notice(target="129" if mismatch == "target" else None,
+        notice = _notice(target={"target": "129", "malformed": "invalid"}.get(mismatch),
                          local=999 if mismatch == "local" else 321,
                          server="128" if mismatch == "server" else "127")
         if mismatch == "peer":
             notice["peer_id"] = "other@chatroom"
         if mismatch == "flat":
             notice["message"]["native_text"].pop("system_message_subtype")
+        if mismatch == "invalid_ids":
+            notice["message"]["native_text"]["system_source_ids"] = ["newmsgid=127"]
         if mismatch == "commit":
             store.publish(OWNER, SHARD, {"frame": 1}, [original, notice])
         else:
@@ -62,16 +82,69 @@ def test_separate_row_or_unverified_notice_cannot_mark_a_message(event_store, mi
                           "message_1.db" if mismatch == "shard" else SHARD, {"frame": 2}, [notice])
         rows = event_store.repository.query(session=SESSION, query="Visible text")["messages"]
         assert len(rows) == 1 and not rows[0].get("is_recalled")
+        assert not any(_notice_links(event_store).values())
+
+
+@pytest.mark.parametrize("mismatch", ["account", "peer", "unverified"])
+def test_visible_notice_needs_an_original_in_the_same_verified_room(event_store, mismatch):
+    if mismatch != "unverified":
+        _verified_partition(event_store)
+    with closing(LiveStore(event_store.store)) as store:
+        original = source._event("Private text")
+        if mismatch == "peer":
+            original["peer_id"] = "other@chatroom"
+        owner = "other_owner" if mismatch == "account" else OWNER
+        store.publish(owner, SHARD, {"frame": 1}, [original])
+        store.publish(OWNER, SHARD, {"frame": 2}, [_notice()])
+        assert list(_notice_links(event_store).values()) == [""]
+
+
+def test_notice_history_invalidates_when_an_earlier_original_is_routed(event_store):
+    _verified_partition(event_store)
+    with closing(LiveStore(event_store.store)) as store:
+        original = source._event("Retained text")
+        original["session_id"] = ""
+        store.publish(OWNER, SHARD, {"frame": 1}, [original])
+        store.publish(OWNER, SHARD, {"frame": 2}, [_notice()])
+        assert list(_notice_links(event_store).values()) == [""]
+        with closing(sqlite3.connect(store.path)) as capture, capture:
+            capture.execute("UPDATE events SET conversation_id=? WHERE conversation_id=''", (SESSION,))
+            identifier = capture.execute("SELECT id FROM events WHERE sequence=1").fetchone()[0]
+        assert list(_notice_links(event_store).values()) == [identifier]
+
+
+def test_notice_read_finishes_when_a_recall_arrives_during_the_query(event_store, monkeypatch):
+    from app.core import wechat_notice_history as history
+
+    _verified_partition(event_store)
+    with closing(LiveStore(event_store.store)) as store:
+        store.publish(OWNER, SHARD, {"frame": 1}, [source._event("First")])
+        read = history._page
+
+        def append_then_read(*args):
+            store.publish(OWNER, SHARD, {"frame": 2}, [_notice()])
+            return read(*args)
+
+        with monkeypatch.context() as pending:
+            pending.setattr(history, "_page", append_then_read)
+            original = notice_history(event_store.store, SESSION, full=True)
+        updated = notice_history(event_store.store, SESSION, full=True)
+        assert original["snapshot"] != updated["snapshot"]
+        previous_ids = {event["message_id"] for event in original["events"]}
+        added = [event for event in updated["events"] if event["message_id"] not in previous_ids]
+        assert len(added) == 1 and added[0]["kind"] == "recalled" and added[0]["original_message_id"]
 
 
 def test_explicit_target_resolves_distinct_server_across_pages(event_store):
-    with closing(sqlite3.connect(event_store.repository.path)) as db, db:
-        db.execute("UPDATE conversations SET partition_id=? WHERE id=?", (NATIVE, SESSION))
+    _verified_partition(event_store)
     with closing(LiveStore(event_store.store)) as store:
-        store.publish(OWNER, SHARD, {"frame": 1}, [source._event("Original text")])
+        other = source._event("Different text")
+        other["message"].update(local_id=444, server_id="666")
+        store.publish(OWNER, SHARD, {"frame": 1}, [source._event("Original text"), other])
         store.publish(OWNER, SHARD, {"frame": 2}, [_notice(server="666", target="127", local=444)])
         rows = event_store.repository.query(session=SESSION, query="Original text")["messages"]
         assert len(rows) == 1 and rows[0]["is_recalled"]
+        assert list(_notice_links(event_store).values()) == [rows[0]["id"]]
 
 
 def test_paging_reuses_explicit_target_probe_until_scoped_candidates_change(event_store, monkeypatch):
@@ -112,6 +185,7 @@ def test_paging_reuses_explicit_target_probe_until_scoped_candidates_change(even
 
 def test_published_aliases_replace_one_pair_and_leave_an_unmatched_notice(event_store):
     repo = event_store.repository
+    _verified_partition(event_store)
     with closing(LiveStore(event_store.store)) as store:
         store.publish(OWNER, SHARD, {"frame": 1}, [source._event("Kept text")])
         store.publish(OWNER, SHARD, {"frame": 2}, [_notice(), _notice(server="374", local=874)])
@@ -135,10 +209,12 @@ def test_published_aliases_replace_one_pair_and_leave_an_unmatched_notice(event_
         assert published[10000] not in visible
         unpaired = [row for row in visible.values() if 'recalled a message' in row["text"]]
         assert len(unpaired) == 1 and not unpaired[0].get("is_recalled")
+        assert _notice_links(event_store) == {published[10000]: published[1], unpaired[0]["id"]: ""}
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_unreadable_or_ambiguous_retained_content_keeps_notice(event_store, duplicate):
+    _verified_partition(event_store)
     with closing(LiveStore(event_store.store)) as store:
         first = source._event("[Image]")
         first["message"]["local_type"] = 3
@@ -150,3 +226,4 @@ def test_unreadable_or_ambiguous_retained_content_keeps_notice(event_store, dupl
         rows = event_store.repository.query(session=SESSION)["messages"]
         assert any("recalled a message" in row["text"] for row in rows)
         assert not any(row.get("is_recalled") for row in rows)
+        assert list(_notice_links(event_store).values()) == [""]

@@ -1,9 +1,10 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.3.1-codex.0
+Code version: v1.4.3-codex.0
 """
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -252,11 +253,52 @@ def session_revision(history, session):
     return _lookup(history, "SELECT MAX(sequence) FROM events WHERE conversation_id=?", session)
 
 
+@dataclass(frozen=True)
+class LiveSessionPin:
+    database: tuple | None
+    sequence: int = 0
+    rows: int = 0
+
+
+class LiveReadSourceChanged(ValueError):
+    """The live database was replaced during a bounded read."""
+
+
+def _database_generation(path):
+    try:
+        value = path.lstat()
+    except FileNotFoundError:
+        return None
+    # WAL writes and checkpoints leave the identity of the published file intact.
+    return value.st_dev, value.st_ino, getattr(value, "st_birthtime_ns", 0)
+
+
+def session_read_pin(history, session, *, through=None):
+    """Identify a live database and the rows routed into a bounded session prefix."""
+    path = _path(history)
+    database = _database_generation(path)
+    if database is None:
+        return LiveSessionPin(None)
+    uri = _reader_uri(path)
+    if uri is None:
+        raise LiveReadSourceChanged("The live database changed while checking the conversation.")
+    sql = "SELECT COALESCE(MAX(sequence),0),COUNT(*) FROM events WHERE conversation_id=?"
+    args = (session,)
+    if through is not None:
+        sql += " AND sequence<=?"
+        args += (through,)
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        sequence, rows = connection.execute(sql, args).fetchone()
+    if _database_generation(path) != database:
+        raise LiveReadSourceChanged("The live database changed while checking the conversation.")
+    return LiveSessionPin(database, sequence, rows)
+
+
 def live_message_conversation(history, identifier):
     return _lookup(history, "SELECT conversation_id FROM events WHERE id=?", identifier) or None
 
 
-def live_timeline(connection, history, upstream, conversation, *, verified_events=None):
+def live_timeline(connection, history, upstream, conversation, *, verified_events=None, read_pin=None):
     """Overlay authenticated changes only after resolving the archived session."""
     if not _TABLE.fullmatch(upstream):
         raise ValueError("Invalid live timeline source.")
@@ -269,23 +311,51 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
     peer = conversation["peer_id"]
     if not owner or conversation["account_key"] != "account:" + owner or not peer:
         return upstream
-    revision = session_revision(history, session)
+    if read_pin is None:
+        revision = session_revision(history, session)
+    else:
+        if _database_generation(path) != read_pin.database:
+            raise LiveReadSourceChanged("The live database changed before reading the conversation.")
+        revision = read_pin.sequence
     if not revision:
         return upstream
     if not any(row[1] == "live_capture" for row in connection.execute("PRAGMA database_list")):
-        connection.execute("ATTACH DATABASE ? AS live_capture", (_reader_uri(path),))
+        uri = _reader_uri(path)
+        if uri is None:
+            raise LiveReadSourceChanged("The live database disappeared before reading the conversation.")
+        connection.execute("ATTACH DATABASE ? AS live_capture", (uri,))
+        if read_pin is not None and _database_generation(path) != read_pin.database:
+            raise LiveReadSourceChanged("The live database changed while opening the conversation.")
         connection.execute("CREATE TEMP TABLE live_scope(session TEXT,owner TEXT,peer TEXT,revision INTEGER)")
+        connection.execute("CREATE TEMP TABLE live_visible(sequence INTEGER PRIMARY KEY)")
         connection.execute("INSERT INTO temp.live_scope VALUES(?,?,?,?)", (session, owner, peer, revision))
         connection.create_function("live_casefold", 1, str.casefold, deterministic=True)
+    scope = connection.execute("SELECT session,owner,peer,revision FROM temp.live_scope").fetchone()
+    if tuple(scope[:3]) != (session, owner, peer) or (read_pin is not None and scope[3] != revision):
+        raise LiveReadSourceChanged("The attached live timeline belongs to a different read boundary.")
     connection.execute("DROP VIEW IF EXISTS temp.live_timeline")
+    # Resolve archive overlap once for this exact upstream projection. Names,
+    # membership, totals and page reads all use the same bounded set of rows.
+    # Push a bounded set of times through each archive layer once. A timestamp
+    # only narrows the lookup. Remove a sequence only on a full typed match,
+    # even when the original and its recall share a server ID and timestamp.
+    connection.execute("DELETE FROM temp.live_visible")
+    connection.execute(
+        "INSERT INTO temp.live_visible SELECT m.sequence FROM live_capture.events m "
+        "WHERE m.conversation_id=?1 AND m.account=?2 AND m.peer=?3 AND m.sequence<=?4 "
+        "EXCEPT SELECT m.sequence FROM " + upstream + " a "
+        "CROSS JOIN live_capture.events m INDEXED BY live_session_time ON " + _MATCH + " "
+        "WHERE a.conversation_id=?1 AND m.conversation_id=?1 AND m.account=?2 AND m.peer=?3 "
+        "AND m.sequence<=?4 AND a.time_sort IN ("
+        "SELECT time_sort FROM live_capture.events WHERE conversation_id=?1 AND sequence<=?4)",
+        tuple(scope),
+    )
     connection.execute(
         "CREATE TEMP VIEW live_timeline AS SELECT * FROM " + upstream +
         " UNION ALL SELECT m.id,m.conversation_id,m.ordinal,m.sender_id,m.sender_label,m.direction,"
         "m.text,m.time_sort,m.timestamp_value,m.timestamp_label,m.time_basis,m.provenance,"
-        "m.quality_flags,live_casefold(m.text) AS search_text FROM live_scope s "
-        "JOIN live_capture.events m ON m.conversation_id=s.session AND m.account=s.owner AND m.peer=s.peer "
-        "AND m.sequence<=s.revision WHERE NOT EXISTS(SELECT 1 FROM " + upstream + " a "
-        "WHERE " + _MATCH + ")"
+        "m.quality_flags,live_casefold(m.text) AS search_text FROM temp.live_visible v "
+        "CROSS JOIN live_capture.events m ON m.sequence=v.sequence"
     )
     return "temp.live_timeline"
 

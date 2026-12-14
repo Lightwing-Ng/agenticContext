@@ -1,6 +1,6 @@
 """Verify the original-message badge after the clock moves to its timeline rail.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from pathlib import Path
@@ -21,7 +21,7 @@ def test_confirmed_recall_shares_sender_line_at_the_right_edge(disposable_browse
     template = _message_macro_module()
     cards = []
     for key in ("received", "sent", "retained", "quoted", "embedded", "notice"):
-        message = _macro_message(text="Testing")
+        message = _macro_message(text="你撤回了一条消息" if key == "notice" else "Testing")
         message.stable_id = key
         message.messaging.update(
             direction="sent" if key == "sent" else "received",
@@ -41,7 +41,8 @@ def test_confirmed_recall_shares_sender_line_at_the_right_edge(disposable_browse
         for stylesheet in ("style.css", "wechat-kind-badge.css", "browser-messaging.css"):
             page.add_style_tag(path=STATIC / stylesheet)
         page.add_script_tag(path=STATIC / "browser-messaging.js")
-        expect(page.get_by_text("已经撤回", exact=True)).to_have_count(2)
+        expect(page.get_by_text("Recalled", exact=True)).to_have_count(2)
+        expect(page.locator(".wechat-system-notice")).to_have_text("你撤回了一条消息")
         alias = page.locator("#wechat_message_" + "a" * 64)
         expect(alias).to_have_count(1)
         expect(alias).to_be_hidden()
@@ -51,6 +52,8 @@ def test_confirmed_recall_shares_sender_line_at_the_right_edge(disposable_browse
             card = page.locator("#wechat_message_" + key)
             badge = card.locator(".wechat-message-header > .wechat-kind-badge")
             expect(badge).to_be_visible()
+            expect(badge).to_have_text("Recalled")
+            expect(badge).to_have_attribute("lang", "en-US")
             expect(card.locator(".wechat-speaker")).to_be_visible()
             expect(card).to_have_attribute("aria-describedby", f"wechat_time_{key} wechat_recalled_{key}")
             assert badge.evaluate("""badge => {

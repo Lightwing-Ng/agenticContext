@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.20-codex.0`
+Documentation version: `v1.38.21-codex.0`
 
 ## Authority
 
@@ -137,8 +137,8 @@ Refreshing reuses the shared waiting card and result notice. When new messages a
 added from an unfiltered conversation link without a page number, or from the
 unfiltered last page, the conversation opens at the end of the new last page.
 This also applies when another refresh has already saved the new messages since
-that page was displayed. On an unfiltered historical page, the completed refresh
-offers an Open latest messages link using the verified conversation's pagination.
+that page was displayed. Historical pages retain their position. Refresh notices
+leave navigation to the conversation's existing pagination controls.
 Message anchors and contact-return checkpoints take precedence.
 Other refreshes retain the exact URL and existing history checkpoints. The result
 notice stays pending until the verified conversation is displayed and lists gaps in

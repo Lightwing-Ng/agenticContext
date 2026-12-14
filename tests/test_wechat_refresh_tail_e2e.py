@@ -1,6 +1,6 @@
 """A completed refresh follows new messages after the verified conversation reloads.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from __future__ import annotations
@@ -152,15 +152,7 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
                 "1 record had an unverified sender.",
             ])
         expect(banner.get_by_role("listitem")).to_have_text(expected_metrics)
-        latest = banner.get_by_role("link", name="Open latest messages")
-        if not follows_latest and not query:
-            expect(latest).to_be_visible()
-            target = parse_qs(urlsplit(latest.get_attribute("href")).query)
-            assert target["page"] == [str(initial_count // 100 + 1)]
-            assert target["session"] == [session]
-            assert target["account"] == [account]
-        else:
-            expect(latest).to_have_count(0)
+        expect(banner.get_by_role("link")).to_have_count(0)
         if follows_latest:
             page.wait_for_function("""() => {
                 const port = document.querySelector('[data-chat-scrollport]');
@@ -192,7 +184,8 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
             }""")
         assert page.evaluate("history.state") == {"unrelated": "preserved"}
         if requested_page == "1" and not follows_latest:
-            latest.click()
+            pages = page.get_by_role("navigation", name="Message pages")
+            pages.get_by_role("link", name=f"Message page {initial_count // 100 + 1}", exact=True).click()
             expect(messages).to_have_count(19)
             assert parse_qs(urlsplit(page.url).query)["page"] == [str(initial_count // 100 + 1)]
     finally:

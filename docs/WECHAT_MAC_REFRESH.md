@@ -1,19 +1,25 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.4.2-codex.0`
+Documentation version: `v1.7.1-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
 verified native account. It does not expose the action for official accounts,
 unclassified conversations, unconfigured accounts or nonlocal requests.
 
-A refresh for the same account or conversation reuses its queued or running job.
-The service accepts up to 32 jobs, including the active one. Queued jobs start in
-submission order after the preceding job finishes. Each reads the latest archive
-before comparing or saving changes.
-The existing centered waiting card reports progress, followed by a result notice.
-Success reloads the exact current URL and retains unrelated history state. Partial
-source coverage is explicit and does not establish complete account recovery.
+When live capture can verify a conversation, Refresh syncs recent messages and
+recalls first. The current transcript stays readable while the next view is
+verified. A source change can trigger one read retry without a second refresh.
+The latest page follows the refreshed conversation. Earlier pages,
+searches and message links retain their position. Full verification continues
+in Cache tasks. Its result is reported separately without moving the reader.
+
+Every click requests a fresh live read, even when a previous verification is
+still running. Full checks for the same account or conversation share a queued
+or running job. The service accepts up to 32 jobs, including the active one.
+Queued jobs start in submission order and read the latest archive before comparing
+or saving changes. Account refreshes and conversations without a verified live
+read keep the progress card open through full verification.
 
 A successful refresh with unresolved coverage uses the result title `Chat history
 refresh completed with gaps` (or the account equivalent). It remains distinct from
@@ -58,10 +64,61 @@ with its cursor in the private `local_store/messaging/wechat_live/capture.sqlite
 A later recall can therefore coexist with a previously captured body. Duplicate
 wakes and replay reuse the saved events. Closing the browser leaves capture active.
 
-Open or reload a conversation to see its live rows alongside archive messages.
-The green dot on its refresh button indicates a caught-up listener for the selected
-account. The tooltip and assistive description report its state. Reduced Motion
-shows a steady dot. The list totals follow the verified archive snapshot.
+The green dot reports that the selected account's listener caught up with its
+known local files at the last check. An active write can briefly put the listener
+back in the catching-up state. The tooltip and assistive description report its
+state. Reduced Motion shows a steady dot. The list totals follow the verified
+archive snapshot.
+
+An open conversation keeps its reading position. While the saved view is available,
+an unfiltered conversation checks for changes to its own live records, including
+recalls. The Refresh chat history tooltip and accessible description indicate
+when the conversation has updates. A captured recall can link to an earlier
+readable original even when the message count stays the same. The transcript
+labels the verified original `Recalled` beside the sender's name. System notices
+keep their original wording.
+
+On a manual refresh the listener checks every configured message shard, including
+quiet shards. It verifies the conversation binding, source coverage and committed
+cursors through a separate connection to the current capture database. A missing
+shard, an uncertain boundary, a new gap or a timeout prevents incremental success.
+The green dot alone never authorizes a shortcut.
+
+An incremental HTTP 202 response has `state: "succeeded"`, `incremental: true`
+and a `background_status_url`. Success covers the live read only. The URL tracks
+the full check and its durable receipt, including any partial or failed result.
+The foreground can wait up to one second for an active group's roster snapshot.
+An ordinary HTTP 202 response with `status_url` tracks a foreground full check.
+
+For an unfiltered last page, the reader can reuse a verified archive count
+and a bounded set of ordering keys. Each read recomputes the visible live
+window, including typed overlap with the archive. A changed archive, projection
+or set of hidden recall notices invalidates the saved window. A new page still
+reads its message bodies from the full timeline. Search and unverified sources
+do not use this optimization.
+
+For a single verified conversation, the reader can also reuse the selected
+supplemental message IDs and retained count. It checks the source identities
+and projection before reuse and checks the sources again after reading. These
+bounded caches hold no message bodies.
+
+The full check reads the selected conversation across its sources, retries a
+changing shard independently, recalculates the affected conversation summary
+and verifies the entire recovery bank on publication. This can take several
+minutes even when the listener is current. The live store retains captured
+originals and recall events independently of that publication.
+
+For large recovery banks the refresh verifies a private clone sequentially
+against the frozen original before updating it. The closed candidate's full
+SQLite integrity check can run alongside its ordered payload and provenance
+checks. If workers are unavailable, the same checks run serially. Publication
+requires all checks to pass against the same candidate and source identities.
+The signed proof can then serve subsequent reads of that exact published bank.
+While the writer validates a candidate, readers can continue using the previous
+verified bank. Readers of the newly published file share its final verification.
+If the bank or history file is replaced during a read, the reader can retry
+once against the new generation.
+
 The monitor stores the last observed gap per shard. A stopped machine or a WAL
 generation that disappeared before observation may leave an original unavailable.
 
