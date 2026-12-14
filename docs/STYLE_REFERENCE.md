@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.19-codex.0`
+Documentation version: `v1.38.20-codex.0`
 
 ## Authority
 
@@ -457,9 +457,10 @@ under the title, and the grid keeps two columns rather than one.
 
 The cover shell and image use their own `.browser-session-cover` and `.browser-session-cover-media`
 classes. The media gallery's list rules target `.browser-preview` and `.browser-preview-media` with a
-280px minimum height, so reusing those classes would stretch every list cover. Card surface, hover
-lift, and focus ring mirror `.browser-media-card`; the ring appears only for keyboard focus. This is
-a product-specific adapter; Worthward and neoMe have no ChatGPT media surface, and the shared
+280px minimum height, so reusing those classes would stretch every list cover. Both media cards
+and session cards keep their hit areas stationary as the hover background and shadow transition.
+The session card's focus ring appears on keyboard focus. This is a product-specific adapter;
+Worthward and neoMe have no ChatGPT media surface, and the shared
 Secondary button, Circular button, and view dock primitives are consumed unchanged.
 
 A session detail's `Back to all sessions` link names the session it leaves. The index opens on
