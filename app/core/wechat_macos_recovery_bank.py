@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.19.1-codex.0
+Code version: v1.20.1-codex.0
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from threading import RLock, get_ident
+from threading import Event, RLock, get_ident
 
 from . import wechat_macos_bank_v4_reader as schema4_reader
 from . import wechat_macos_recovery as legacy
@@ -42,19 +42,22 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.19.0-codex.0"
+CODE_VERSION = "v1.20.1-codex.0"
 WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
 MAX_PACKET_MESSAGES = 100_000
 MAX_SCOPE_MESSAGES = 5_000_000
 _LOCK = RLock()
+_WRITER_LOCK = RLock()
 _PUBLICATION_LOCK_NAME = ".macos_recovery.publication.lock"
 _STUB_CLOCK_POLICY = "inert_resource_stub_to_authenticated_native_projection_v2"
 _STUB_CLOCK_FIELDS = ("time_sort", "timestamp_value", "timestamp_label", "time_basis")
 _VALIDATED = {}
 _VALIDATING = {}
+_PUBLISHING = {}
 _MIN_PARALLEL_BANK_BYTES = 16 * 1024**2
+_LARGE_REFRESH_BYTES = 128 * 1024**2
 _MIN_PARALLEL_SHADOW_ROWS = 1_024
 _MAX_VALIDATION_WORKERS = 3
 _CLONE_NOOWNERCOPY = 0x0002
@@ -978,10 +981,19 @@ def _rows_digest(connection, *, check_cancel=None):
         tables.append("projection_revisions")
     for table in tables:
         digest.update(table.encode())
-        for index, row in enumerate(connection.execute(f"SELECT * FROM {table} ORDER BY 1,2")):
+        # SQLite sorts the second column separately for every nullable primary
+        # key. Keep the original ordering for composite keys and null keys.
+        order = "1,2"
+        if table not in {"conversation_proofs", "projection_revisions"}:
+            first = {"event_keys": "message_id", "shadow_replacements": "original_id"}.get(table, "id")
+            if not connection.execute(f"SELECT 1 FROM {table} WHERE {first} IS NULL LIMIT 1").fetchone():
+                order = "1"
+        cursor = connection.execute(f"SELECT * FROM {table} ORDER BY {order}")
+        cursor.row_factory = None
+        for index, row in enumerate(cursor):
             if check_cancel is not None and index % 256 == 0:
                 check_cancel()
-            digest.update(encode_row(tuple(row)).encode() + b"\n")
+            digest.update(encode_row(row).encode() + b"\n")
     return digest.hexdigest()
 
 
@@ -1851,7 +1863,7 @@ def stage_mac_recovery_bank(
     baseline_copy=None, publication_guard=None, conversation_id=None,
     scope_comparison=False, check_cancel=None, clone_baseline=False, frozen_inputs=None,
 ):
-    """Build a new indexed candidate from explicit authenticated per-peer packets."""
+    """Stage authenticated packets. Frozen refreshes finish integrity checks at publication."""
     from .wechat_archive import WechatArchiveRepository, _file_identity
 
     accounts = tuple(sorted(set(account_ids)))
@@ -1896,6 +1908,17 @@ def stage_mac_recovery_bank(
         clone_baseline is True and baseline_copy is None and inputs[target.name] is not None
         and _clone_verified_bank(history, target, candidate, inputs, cancel)
     )
+    large = (inputs[target.name] or {}).get("size", 0) >= _LARGE_REFRESH_BYTES
+    clone_pin = None
+    if cloned and large and frozen_inputs is not None and frozen_inputs.digest is not None:
+        # A new APFS clone has a cold file cache. Verify it sequentially against
+        # the frozen baseline before millions of primary-key probes touch it.
+        digest, clone_pin = _stable_candidate_sha(
+            candidate, target, owner_only=True, check_cancel=check_cancel,
+        )
+        if digest != frozen_inputs.digest or clone_pin["ino"] == inputs[target.name]["ino"]:
+            raise ValueError("The cloned Mac bank differs from its frozen baseline.")
+    check_at_publication = large and frozen_inputs is not None and clone_baseline and scope_comparison
     with (
         closing(sqlite3.connect(history_uri, uri=True)) as original,
         _staging_output(candidate, history, baseline_copy, publication_guard, cloned=cloned) as output,
@@ -1903,6 +1926,14 @@ def stage_mac_recovery_bank(
     ):
         original.row_factory = sqlite3.Row
         original.execute("PRAGMA temp_store=MEMORY")
+        if clone_pin and (
+            _baseline_copy_file(candidate, target) != clone_pin
+            or _publication_candidate_file(candidate) != clone_pin
+            or _inputs(history) != inputs
+        ):
+            raise ValueError("The cloned Mac bank changed before staging.")
+        if large:
+            output.execute("PRAGMA main.cache_size=-131072")
         if target.exists():
             if not cloned:
                 with closing(
@@ -2351,10 +2382,8 @@ def stage_mac_recovery_bank(
         )
         output.commit()
         cancel()
-        if [row[0] for row in output.execute("PRAGMA integrity_check")] != ["ok"]:
-            raise ValueError(
-                "The staged Mac recovery bank failed full integrity checking."
-            )
+        if not check_at_publication:
+            _check_integrity(output)
         report.update(
             total=output.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
             scopes=output.execute("SELECT COUNT(*) FROM conversations").fetchone()[0],
@@ -2377,12 +2406,18 @@ def stage_mac_recovery_bank(
         "candidate_identity": _identity(candidate),
         "input_identities": inputs,
         "account_ids": list(accounts),
+        **({"integrity_pending": True} if check_at_publication else {}),
         **({"baseline_copy": baseline_copy.summary} if baseline_copy is not None else {}),
     }
 
 
 class _ParallelBankChanged(ValueError):
     """An independent check observed a different file or source identity."""
+
+
+def _check_integrity(connection):
+    if [row[0] for row in connection.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise ValueError("The staged Mac recovery bank failed full integrity checking.")
 
 
 def _validate_revision_proofs(connection):
@@ -2402,8 +2437,11 @@ def _validate_bank_job(job, bank_path, history, identity, inputs):
     with closing(
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     ) as connection:
+        connection.execute("PRAGMA main.cache_size=-131072")
         if job == "payload":
             result = _rows_digest(connection)
+        elif job == "integrity":
+            result = _check_integrity(connection)
         elif job == "reparse":
             result = _validate_revision_proofs(connection)
         elif job == "clocks":
@@ -2417,6 +2455,7 @@ def _validate_bank_job(job, bank_path, history, identity, inputs):
 
 def _parallel_bank_checks(
     connection, history, schema_version, inputs, *, candidate_pin=None, check_cancel=None,
+    check_integrity=False,
 ):
     """Bound independent proofs to a published bank or a closed, pinned candidate."""
     if connection.in_transaction or (
@@ -2437,6 +2476,8 @@ def _parallel_bank_checks(
     if not database or Path(database).resolve() != path.resolve():
         return None
     jobs = ("payload", "reparse", "clocks") if schema_version == "4" else ("payload", "clocks")
+    if check_integrity:
+        jobs = ("payload", "integrity", *jobs[1:])
     workers = min(
         _MAX_VALIDATION_WORKERS,
         len(jobs),
@@ -2481,7 +2522,7 @@ def _parallel_bank_checks(
 
 def _validate_bank(
     connection, history, current_inputs=None, *, allow_parallel=False,
-    candidate_pin=None, check_cancel=None,
+    candidate_pin=None, check_cancel=None, check_integrity=False,
 ):
     global _SCHEMA_CONTRACT
     metadata = dict(connection.execute("SELECT key,value FROM archive_info"))
@@ -2570,12 +2611,15 @@ def _validate_bank(
         _parallel_bank_checks(
             connection, history, schema_version, actual,
             candidate_pin=candidate_pin, check_cancel=check_cancel,
+            check_integrity=check_integrity,
         )
         if allow_parallel
         else None
     )
     parallel = payload_digest is not None
     if not parallel:
+        if check_integrity:
+            _check_integrity(connection)
         payload_digest = (
             _rows_digest(connection) if check_cancel is None
             else _rows_digest(connection, check_cancel=check_cancel)
@@ -2665,13 +2709,15 @@ def _require_publication_guard(guard, history):
 
 @contextmanager
 def _publication_scope(history, guard=None):
+    # Only writers need serialization throughout candidate validation. Readers
+    # can still attach the previously published, immutable bank during this work.
     if guard is not None:
         _require_publication_guard(guard, history)
-        with _LOCK:
+        with _WRITER_LOCK:
             _require_publication_guard(guard, history)
             yield guard
         return
-    with _LOCK, _publication_lock(history) as verify:
+    with _WRITER_LOCK, _publication_lock(history) as verify:
         acquired = _PublicationGuard(history, verify)
         try:
             yield acquired
@@ -2700,6 +2746,12 @@ def publish_mac_recovery_bank(
         receipt = dict(receipt)
         if frozen_inputs is not None and receipt["input_identities"] != frozen_inputs.inputs:
             raise ValueError("The staging receipt belongs to different frozen inputs.")
+        # The baseline identity is checked against the canonical inputs before
+        # replacement. Neither dropping a receipt flag nor reopening without the
+        # in-process freeze can bypass the full check for a large baseline.
+        check_integrity = receipt.pop("integrity_pending", False) or (
+            (receipt["input_identities"][target.name] or {}).get("size", 0) >= _LARGE_REFRESH_BYTES
+        )
 
         def canonical_check():
             if frozen_inputs is None:
@@ -2740,6 +2792,8 @@ def publish_mac_recovery_bank(
                         candidate.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
                     )
                 ) as connection:
+                    if check_integrity:
+                        connection.execute("PRAGMA main.cache_size=-131072")
                     progress = (
                         _cancellable_sqlite(connection, check_cancel)
                         if check_cancel is not None else nullcontext()
@@ -2750,6 +2804,7 @@ def publish_mac_recovery_bank(
                             allow_parallel=allow_parallel,
                             candidate_pin=(candidate, candidate_identity),
                             check_cancel=check_cancel,
+                            check_integrity=check_integrity,
                         )
                 break
             except _ParallelBankChanged:
@@ -2785,14 +2840,26 @@ def publish_mac_recovery_bank(
         )
         if not canonical_check():
             raise ValueError("Canonical inputs changed before reuse or publication.")
-        if _publication_candidate_file(candidate) != candidate_identity:
-            raise ValueError("The candidate changed immediately before publication.")
-        os.replace(candidate, target)
+        # Register the new file before another reader can open a competing
+        # full validation. Only readers of this file need to wait for readback.
+        file_key = candidate_identity["dev"], candidate_identity["ino"]
+        readback = Event() if reuse_validation else None
+        with _LOCK:
+            if _publication_candidate_file(candidate) != candidate_identity:
+                raise ValueError("The candidate changed immediately before publication.")
+            os.replace(candidate, target)
+            if readback is not None:
+                _PUBLISHING[file_key] = readback
         verified_identity = None
-        if reuse_validation:
-            verified_identity = _remember_published_bank(
-                history, target, candidate_identity, receipt, metadata, validation_pin,
-            )
+        if readback is not None:
+            try:
+                verified_identity = _remember_published_bank(
+                    history, target, candidate_identity, receipt, metadata, validation_pin,
+                )
+            finally:
+                with _LOCK:
+                    _PUBLISHING.pop(file_key, None)
+                    readback.set()
         return {
             **receipt,
             "bank_path": str(target),
@@ -2896,6 +2963,14 @@ def _validated_bank_metadata(path, history, identity, inputs, *, verified_only=F
         )
 
     with _LOCK:
+        readback = _PUBLISHING.get((identity["dev"], identity["ino"]))
+    if readback is not None:
+        if verified_only:
+            return None
+        readback.wait()
+        if not unchanged():
+            raise ValueError("The Mac recovery bank changed during publication readback.")
+    with _LOCK:
         metadata = _VALIDATED.get(key)
         pending = _VALIDATING.get(key) if metadata is None else None
         owner = metadata is None and pending is None and not verified_only
@@ -2918,6 +2993,8 @@ def _validated_bank_metadata(path, history, identity, inputs, *, verified_only=F
 
                 metadata = proof_cache.read_proof(directory, pin, unchanged)
                 if metadata is None:
+                    if not unchanged():
+                        raise ValueError("The Mac recovery bank changed before validation.")
                     with closing(
                         sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
                     ) as verifier:
@@ -2951,10 +3028,14 @@ def _attach(connection, history, *, verified_only=False):
     if identity is None:
         return None
     inputs = _inputs(history)
+    if inputs[path.name] != identity:
+        raise ValueError("The Mac recovery bank changed before attachment.")
     connection.execute(
         "ATTACH DATABASE ? AS macos_recovery_bank",
         (path.resolve().as_uri() + "?mode=ro&immutable=1",),
     )
+    if _identity(path) != identity:
+        raise ValueError("The Mac recovery bank changed during attachment.")
     if verified_only:
         return _validated_bank_metadata(path, history, identity, inputs, verified_only=True)
     return _validated_bank_metadata(path, history, identity, inputs)
@@ -3095,11 +3176,13 @@ def _parallel_shadow_count(connection, history, name, expected_count, catalog_id
     return count
 
 
-def _validate_shadow_sources(connection, history, *, conversation_id=None):
+def _validate_shadow_sources(connection, history, *, conversation_id=None, attached_identity=None):
     """Recheck exact original catalog rows before exposing their monotone shadows."""
     path = Path(history).with_name("macos_recovery.sqlite3")
     inputs = _inputs(Path(history))
-    base_key = (str(path.resolve()), _json(_identity(path)), _json(inputs))
+    if attached_identity is not None and inputs[path.name] != attached_identity:
+        raise ValueError("The attached Mac bank changed before shadow validation.")
+    base_key = (str(path.resolve()), _json(inputs[path.name]), _json(inputs))
     key = (*base_key, conversation_id)
     with _LOCK:
         if key in _SHADOW_VALIDATED or (*base_key, None) in _SHADOW_VALIDATED:
@@ -3241,6 +3324,8 @@ def attach_mac_recovery_bank(
             for value in default
         ):
             raise ValueError("Unsupported Mac bank input timeline tables.")
+        bank = Path(history_path).with_name("macos_recovery.sqlite3")
+        attached_identity = _identity(bank, optional=True)
         if verified_only:
             if not conversation_id:
                 raise ValueError("A verified-only bank read needs an exact conversation.")
@@ -3249,6 +3334,8 @@ def attach_mac_recovery_bank(
                 return *default, "pending"
         else:
             metadata = _attach(connection, history_path)
+        if _identity(bank, optional=True) != attached_identity:
+            raise ValueError("The Mac recovery bank changed while opening the timeline.")
         if metadata is None:
             return *default, "absent"
         rows = connection.execute(
@@ -3280,13 +3367,18 @@ def attach_mac_recovery_bank(
                     (conversation_id,),
                 ).fetchone()
                 if has_shadows:
-                    bank = Path(history_path).with_name("macos_recovery.sqlite3")
-                    prefix = (str(bank.resolve()), _json(_identity(bank)), _json(_inputs(Path(history_path))))
+                    inputs = _inputs(Path(history_path))
+                    if inputs[bank.name] != attached_identity:
+                        raise ValueError("The attached Mac bank changed before shadow lookup.")
+                    prefix = (str(bank.resolve()), _json(attached_identity), _json(inputs))
                     with _LOCK:
                         if not any((*prefix, scope) in _SHADOW_VALIDATED for scope in (conversation_id, None)):
                             return *default, "pending"
             else:
-                _validate_shadow_sources(connection, history_path, conversation_id=conversation_id)
+                _validate_shadow_sources(
+                    connection, history_path, conversation_id=conversation_id,
+                    attached_identity=attached_identity,
+                )
             shadow_filter = (
                 " WHERE NOT EXISTS(SELECT 1 FROM macos_recovery_bank.shadow_replacements s "
                 "WHERE s.original_id=m.id AND s.conversation_id IN "

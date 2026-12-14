@@ -1,6 +1,6 @@
 """On-demand, source-pinned pages of saved WeChat departures and recalls.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from collections import OrderedDict
@@ -15,7 +15,7 @@ from threading import Lock
 
 from .wechat_archive import WechatArchiveRepository
 from .wechat_conversation_events import _inputs
-from .wechat_group_membership import group_departure_notice
+from .wechat_group_membership import _verified_account, group_departure_notice
 from .wechat_recall_notices import recall_notice
 
 _PAGE_SIZE = 50
@@ -36,19 +36,23 @@ class NoticeSourcesPending(RuntimeError):
     """The selected conversation may exist in sources awaiting verification."""
 
 
-def _snapshot(repository, session):
+def _snapshot(repository, session, *, through=None):
+    from .wechat_live_store import session_read_pin
+
     try:
         inputs = _inputs(repository, require_contacts=False)
+        live = session_read_pin(repository.path, session, through=through)
     except (OSError, ValueError) as error:
         raise NoticeHistoryChanged("Saved sources are being updated.") from error
-    from .wechat_live_store import session_revision
+    # Routing an earlier original into this room leaves the maximum sequence unchanged.
+    revision = (live.database, live.sequence, live.rows)
+    digest = hashlib.sha256(json.dumps([session, inputs, revision], sort_keys=True).encode()).hexdigest()
+    return digest, live
 
-    revision = session_revision(repository.path, session)
-    return hashlib.sha256(json.dumps([session, inputs, revision], sort_keys=True).encode()).hexdigest()
 
-
-def _page(connection, table, conversation, before):
+def _page(connection, table, conversation, before, archived_table="main.messages"):
     from .wechat_history_browser import _system_notice_display_text
+    from .wechat_message_recall_status import can_match_replacement, visible_recall_pairs
     from .wechat_recall_originals import _verified_source, retained_recall_originals
 
     session = conversation["id"]
@@ -72,6 +76,7 @@ def _page(connection, table, conversation, before):
     ).fetchall()
     ids = [row[0] for row in positions[:_ROW_WINDOW]]
     events = []
+    replacements = {}
     snapshots = {}
     partition = None
     cursor = ids[-1] if len(positions) > _ROW_WINDOW else ""
@@ -104,6 +109,9 @@ def _page(connection, table, conversation, before):
                         ).fetchone()
                     if _verified_source(connection, dict(row), proof, conversation, partition, snapshots):
                         target = recall["target_server_id"]
+                elif (table == "temp.live_timeline" and _verified_account(conversation)
+                      and can_match_replacement(recall, proof, text) and proof.get("server_id")):
+                    replacements[identifier] = str(proof["server_id"])
                 kind = "recalled"
                 text = _system_notice_display_text(text, peer_id=conversation["peer_id"])
             else:
@@ -123,6 +131,11 @@ def _page(connection, table, conversation, before):
         if len(events) == _PAGE_SIZE:
             break
     originals = retained_recall_originals(connection, table, conversation, events)
+    if replacements:
+        # Limit the indexed live lookup to this page and preserve explicit target decisions.
+        pairs = visible_recall_pairs(connection, archived_table, table, conversation,
+                                     replacement_servers=set(replacements.values()))
+        originals.update({key: pairs[key] for key in replacements if key in pairs})
     for event in events:
         event["original_message_id"] = originals.get(event["message_id"], "")
     return events, cursor
@@ -145,8 +158,10 @@ def _remember(key, result):
 
 
 def _read(root, session, before, pin, full, expected):
+    from .wechat_live_store import LiveReadSourceChanged, live_timeline
     from .wechat_notice_sources import notice_tables
 
+    digest, read_pin = pin
     repository = WechatArchiveRepository(root)
     uri = repository.path.resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
@@ -157,7 +172,7 @@ def _read(root, session, before, pin, full, expected):
         layers = [row[0] for row in connection.execute(
             "SELECT name FROM temp.sqlite_master WHERE type IN ('table','view') ORDER BY name"
         )]
-        generation = hashlib.sha256(json.dumps([pin, messages, status, layers, full]).encode()).hexdigest()
+        generation = hashlib.sha256(json.dumps([digest, messages, status, layers, full]).encode()).hexdigest()
         if expected and generation != expected:
             raise NoticeHistoryChanged("The available sources changed. Reopen the notice history.")
         complete = status in {"ready", "absent"}
@@ -176,11 +191,14 @@ def _read(root, session, before, pin, full, expected):
                 raise NoticeSourcesPending("Supplemental sources still require verification.")
             return None
         conversation = dict(row)
-        from .wechat_live_store import live_timeline
-
-        messages = live_timeline(connection, repository.path, messages, conversation)
-        events, cursor = _page(connection, messages, conversation, before)
-    if pin != _snapshot(repository, session):
+        try:
+            timeline = live_timeline(connection, repository.path, messages, conversation, read_pin=read_pin)
+        except LiveReadSourceChanged as error:
+            raise NoticeHistoryChanged("Saved sources changed during the read.") from error
+        events, cursor = _page(connection, timeline, conversation, before, messages)
+    # The query was pinned before opening the timeline. Newer commits cannot
+    # affect it, but a replaced database or a rerouted earlier row can.
+    if pin != _snapshot(repository, session, through=read_pin.sequence):
         raise NoticeHistoryChanged("Saved sources changed during the read.")
     result = {
         "conversation": conversation, "coverage": "complete" if complete else "partial",
@@ -213,6 +231,6 @@ def notice_history(local_store_root, session, *, before="", snapshot="", full=Fa
                 _remember(key, result)
     if snapshot and result is not None and result["snapshot"] != snapshot:
         raise NoticeHistoryChanged("The available sources changed. Reopen the notice history.")
-    if _snapshot(repository, session) != pin:
+    if _snapshot(repository, session, through=pin[1].sequence) != pin:
         raise NoticeHistoryChanged("Saved sources changed during the read.")
     return deepcopy(result)

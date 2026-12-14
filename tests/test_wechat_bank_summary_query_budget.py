@@ -1,6 +1,6 @@
 """Recovery summary joins evaluate a compound incoming catalog only once.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from contextlib import closing
@@ -36,6 +36,8 @@ def test_bank_summary_lookup_stays_bounded_for_materialized_input_catalog(
         "INSERT INTO macos_recovery_bank.conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         [(*row[:6], 3, 0, 3, "", "newest", "Bank latest") for row in rows[:bank_count]],
     )
+    # Publish the fixture without a pending rollback journal before checking its identity.
+    connection.commit()
     # A MATERIALIZED CTE models SQLite's compound overlay plans. Repeating an
     # ID lookup against this view otherwise reconstructs every unrelated row.
     connection.execute(

@@ -1,6 +1,6 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.10.1-codex.0
+Code version: v1.13.0-codex.0
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ disposable_browser = wechat_fixtures.disposable_browser
 wechat_server = wechat_fixtures.wechat_server
 roster_app = roster_fixtures.roster_app
 _STATUS_URL = "/api/browser/wechat/refresh/synthetic-refresh-status-identifier"
+_BACKGROUND_URL = "/api/browser/wechat/refresh/synthetic-history-check-identifier"
 
 
 @pytest.fixture
@@ -87,6 +88,13 @@ def _open_chat(browser, server, *, width=1280, kind="group", official=False):
     return context, page
 
 
+def _dismiss_key_guide(page):
+    guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+    if guide.is_visible():
+        guide.get_by_role("button", name="Close key setup", exact=True).click()
+        expect(guide).to_be_hidden()
+
+
 def test_account_refresh_marker_requires_current_health(disposable_browser, wechat_server):
     context = disposable_browser.new_context(reduced_motion="reduce")
     page = context.new_page()
@@ -119,12 +127,43 @@ def test_account_refresh_marker_requires_current_health(disposable_browser, wech
         expect(button).to_have_attribute("aria-description", "Live capture is catching up.")
         expect(marker).to_be_hidden()
         current_state = "live"
-        page.clock.run_for(10_001)
+        page.clock.run_for(1_001)
         expect(marker).to_be_visible()
         current_state = None
         page.clock.run_for(10_001)
         expect(marker).to_be_hidden()
         assert len(accounts) >= 4 and all(account == ["wxid_account_a"] for account in accounts)
+    finally:
+        context.close()
+
+
+def test_live_updates_are_announced_without_extra_navigation(disposable_browser, wechat_server, refresh_keys):
+    context, page = _open_chat(disposable_browser, wechat_server, width=651)
+    try:
+        requests = []
+        page.on("request", lambda request: requests.append((request.method, request.url)))
+        button = page.get_by_role("button", name="Refresh chat history", exact=True)
+        marker = button.locator("[data-wechat-live-status-url]")
+        original_url = page.url
+        links = page.locator('.wechat-conversation-labels a, a[href*="live_after="]')
+        expect(links).to_have_count(0)
+        view = parse_qs(urlsplit(marker.get_attribute("data-wechat-live-status-url")).query)["view_id"][0]
+
+        def status(route):
+            token = parse_qs(urlsplit(route.request.url).query)["view_id"][0]
+            route.fulfill(json={"state": "live", "updates": token == view})
+
+        page.route("**/api/browser/wechat/live/status?*", status)
+        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        expect(marker).to_be_visible()
+        expect(button).to_have_attribute("aria-description", "Live capture is up to date for this account. "
+                                        "This chat has updates. Refresh syncs recent messages and recalls first, "
+                                        "then checks the full history in the background.")
+        assert "This chat has updates." in button.get_attribute("title")
+        expect(links).to_have_count(0)
+        assert page.url == original_url
+        assert not any(method == "POST" and "/wechat/refresh" in url for method, url in requests)
     finally:
         context.close()
 
@@ -259,6 +298,285 @@ def test_refresh_shows_immediate_progress_and_sends_only_one_pending_request(
         context.close()
 
 
+def _incremental_routes(page, server, start, background):
+    starts = []
+    refresh = page.locator("[data-wechat-conversation-refresh]")
+
+    def post(route):
+        starts.append((route.request.method, route.request.post_data_json))
+        route.fulfill(status=202, json=dict(start))
+
+    page.route(urljoin(server, refresh.get_attribute("data-wechat-refresh-url")), post)
+    page.route("**" + _BACKGROUND_URL, lambda route: route.fulfill(json=dict(background)))
+    page.route("**/api/cache/activity", lambda route: route.fulfill(json={"tasks": []}))
+    return starts
+
+
+def test_live_sync_rejects_external_background_status_and_keeps_the_chat_readable(
+    disposable_browser, wechat_server, refresh_keys,
+):
+    context, page = _open_chat(disposable_browser, wechat_server, width=390)
+    pending, external = [], []
+    try:
+        page.route("**/api/browser/wechat/live/status?*", lambda route: route.fulfill(json={"state": "live"}))
+        page.route("https://invalid.example/**", lambda route: (external.append(route.request.url), route.abort()))
+        page.reload(wait_until="domcontentloaded")
+        refresh = page.locator("[data-wechat-conversation-refresh]")
+        expect(refresh.locator("[data-wechat-live-status-url]")).to_be_visible()
+        endpoint = urljoin(wechat_server, refresh.get_attribute("data-wechat-refresh-url"))
+        page.route(endpoint, lambda route: pending.append(route))
+        refresh.click()
+        expect(page.locator("#cache_wait_modal")).to_contain_text("Syncing recent messages and recalls.")
+        with page.expect_request(lambda req: req.is_navigation_request() and "live_after=" in req.url):
+            pending.pop().fulfill(status=202, json={
+                "state": "succeeded", "incremental": True,
+                "background_status_url": "https://invalid.example" + _BACKGROUND_URL,
+            })
+        expect(page.locator("[data-wechat-refresh-copy]")).to_contain_text(
+            "The status of the background history check is unavailable."
+        )
+        expect(page.locator('[data-task-id="wechat:history-check"]')).to_have_count(0)
+        expect(refresh).to_be_enabled()
+        assert not external
+    finally:
+        for route in pending:
+            route.abort()
+        context.close()
+
+
+def test_older_incremental_notice_omits_a_placeholder_total_and_navigation(
+    disposable_browser, wechat_server, refresh_keys,
+):
+    context, page = _open_chat(disposable_browser, wechat_server)
+    try:
+        page.evaluate("""() => {
+            const url = new URL(location.href);
+            url.searchParams.delete('page');
+            history.replaceState({
+                ...history.state,
+                agenticContextWechatRefreshV1: {
+                    version: 1, url: url.href, added: 0, total: 0, member_snapshot: "saved",
+                },
+            }, "", url.href);
+        }""")
+        page.reload(wait_until="networkidle")
+        expect(page.locator("[data-chat-message-id]").first).to_be_visible()
+        banner = page.locator("[data-wechat-refresh-banner]")
+        expect(banner.get_by_role("listitem")).to_have_text(["Member snapshot saved."])
+        expect(banner.get_by_role("link")).to_have_count(0)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_incremental_sync_keeps_the_transcript_readable_while_a_changed_source_is_rechecked(
+    disposable_browser, wechat_server, refresh_keys, legacy,
+):
+    context, page = _open_chat(disposable_browser, wechat_server, width=651)
+    try:
+        original = page.url
+        starts = _incremental_routes(
+            page, wechat_server,
+            {"state": "succeeded", "incremental": True, "background_status_url": _BACKGROUND_URL},
+            {"state": "running", "phase": "checking"},
+        )
+        token = "synthetic-read-task-before-changes"
+        retry = "synthetic-read-task-after-changes"
+        path = "/api/browser/wechat/read/"
+        requests = []
+        updated = {"state": "running", "task_id": retry, "status_url": path + retry}
+
+        def prepare(route):
+            if route.request.is_navigation_request():
+                route.continue_()
+            elif legacy:
+                route.fulfill(content_type="text/html", body=(
+                    f'<div data-wechat-read-pending data-state="running" data-task-id="{token}" '
+                    f'data-status-url="{path}{token}"></div>'
+                ))
+            else:
+                route.fulfill(json={"state": "running", "task_id": token, "status_url": path + token})
+
+        def progress(route):
+            requests.append(route.request.method)
+            route.fulfill(json=updated if route.request.method == "POST" else {
+                "state": "failed", "reason": "source_generation_changed",
+                "task_id": token, "status_url": path + token,
+            })
+
+        page.route("**/browser?*live_after=*", prepare)
+        page.route("**" + path + token, progress)
+        page.route("**" + path + retry, lambda route: route.fulfill(json=updated))
+        with page.expect_request("**" + path + retry):
+            page.locator("[data-wechat-conversation-refresh]").click()
+        assert requests == ["GET", "POST"]
+        assert page.url == original
+        expect(page.locator("#cache_wait_modal")).to_be_hidden()
+        expect(page.locator("[data-wechat-refresh-copy]")).to_contain_text("You can keep reading.")
+        expect(page.locator("[data-chat-message-id]").first).to_be_visible()
+        with page.expect_request(lambda req: req.is_navigation_request() and "live_after=" in req.url):
+            updated["state"] = "succeeded"
+        expect(page.locator("[data-wechat-live-page]")).to_have_count(1)
+        assert len(starts) == 1
+    finally:
+        context.close()
+
+
+def test_incremental_sync_resumes_foreground_then_tracks_background_without_another_post(
+    disposable_browser, wechat_server, refresh_keys,
+):
+    context, page = _open_chat(disposable_browser, wechat_server, width=651)
+    try:
+        refresh = page.locator("[data-wechat-conversation-refresh]")
+        session = refresh.get_attribute("data-wechat-session-id")
+        view = refresh.get_attribute("data-wechat-refresh-live-view")
+        foreground = {"state": "running", "phase": "syncing", "status_url": _STATUS_URL}
+        background = {"state": "running", "phase": "queued"}
+        starts = _incremental_routes(page, wechat_server, foreground, background)
+        page.route("**" + _STATUS_URL, lambda route: route.fulfill(json=dict(foreground)))
+        modal = page.locator("#cache_wait_modal")
+        refresh.click()
+        expect(modal).to_contain_text("Syncing recent messages and recalls.")
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+        expect(refresh).to_be_disabled()
+        refresh.dispatch_event("click")
+        foreground.update(phase="members")
+        page.reload(wait_until="domcontentloaded")
+        expect(modal).to_contain_text("Saving the local group member snapshot.")
+        with page.expect_request(lambda req: req.is_navigation_request() and "live_after=" in req.url) as nav:
+            foreground.update(state="succeeded", incremental=True, background_status_url=_BACKGROUND_URL,
+                              member_snapshot="saved")
+        assert parse_qs(urlsplit(nav.value.url).query)["live_after"] == [view]
+        expect(page.locator("[data-wechat-live-page]")).to_have_count(1)
+        expect(modal).to_be_hidden()
+        expect(refresh).to_be_enabled()
+        banner = page.locator("[data-wechat-refresh-banner]")
+        expect(banner).to_contain_text("Recent messages synced")
+        expect(banner).to_contain_text("Member snapshot saved.")
+        expect(banner).not_to_contain_text("No new messages")
+        expect(banner).not_to_contain_text("0 messages")
+        assert "live_after" not in page.url
+        assert starts == [("POST", {"session_id": session})]
+
+        trigger = page.locator("[data-cache-activity-trigger]")
+        task = page.locator('[data-task-id="wechat:history-check"]')
+        trigger.click()
+        expect(task).to_contain_text("Background chat history check")
+        expect(task).to_have_attribute("data-task-state", "queued")
+        expect(task.get_by_role("progressbar")).to_have_count(0)
+        background.update(phase="reading", parts_total=100_000_000, parts_completed=99_999_999)
+        meter = task.get_by_role("progressbar")
+        expect(meter).to_have_attribute("aria-valuenow", "99.99")
+        expect(meter).to_have_attribute("aria-valuetext", "99,999,999 / 100,000,000 sources processed (99%)")
+        expect(task).to_contain_text("(99%)")
+        assert meter.evaluate("el => el.firstElementChild.offsetWidth < el.offsetWidth")
+        background.update(phase="saving", parts_completed=100_000_000)
+        expect(task).to_contain_text("Saving verified changes.")
+        expect(meter).to_be_hidden()
+        expect(modal).to_be_hidden()
+        page.reload(wait_until="domcontentloaded")
+        expect(refresh).to_be_enabled()
+        expect(task).to_have_count(1)
+        assert starts == [("POST", {"session_id": session})]
+        with page.expect_request(lambda req: req.is_navigation_request() and "live_after=" in req.url):
+            refresh.click(no_wait_after=True)
+        expect(page.locator("[data-wechat-live-page]")).to_have_count(1)
+        expect(refresh).to_be_enabled()
+        expect(task).to_have_count(1)
+        assert starts == [("POST", {"session_id": session})] * 2
+        page.evaluate("window.samePage = true")
+        background.update(state="succeeded", phase="complete", partial=True, conflicts=1, total=106)
+        expect(banner).to_contain_text("Background history check completed with gaps")
+        expect(banner).to_contain_text("1 source record conflicted with saved messages.")
+        expect(task).to_have_count(0)
+        expect(modal).to_be_hidden()
+        assert page.evaluate("window.samePage")
+        page.reload(wait_until="domcontentloaded")
+        expect(task).to_have_count(0)
+        assert len(starts) == 2
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(("mode", "terminal", "heading"), [
+    ("earlier", {"state": "failed", "message": "The local source changed."}, "Background history check failed"),
+    ("anchor", {"state": "interrupted", "publication_unknown": False}, "Background history check interrupted"),
+    ("search", {"state": "interrupted"}, "Background history check status unavailable"),
+])
+def test_incremental_refresh_retains_the_reading_position_and_reports_background_errors(
+    disposable_browser, wechat_server, refresh_keys, mode, terminal, heading,
+):
+    context, page = _open_chat(disposable_browser, wechat_server)
+    pending = []
+    try:
+        original = urlsplit(page.url)
+        values = parse_qs(original.query)
+        if mode == "search":
+            values["q"] = ["group"]
+        if mode != "anchor":
+            values["page"] = ["1"]
+        fragment = page.locator("[data-chat-message-id][id]").last.get_attribute("id") if mode == "anchor" else ""
+        page.goto(original._replace(query=urlencode(values, doseq=True), fragment=fragment).geturl(),
+                  wait_until="networkidle")
+        refresh = page.locator("[data-wechat-conversation-refresh]")
+        view = refresh.get_attribute("data-wechat-refresh-live-view")
+        port = page.locator("[data-wechat-resources] [data-chat-scrollport]")
+        if not fragment:
+            port.evaluate("el => { el.scrollTop = 640; }")
+            assert port.evaluate("el => el.scrollTop") == 640
+        foreground = {"state": "succeeded", "incremental": True, "background_status_url": _BACKGROUND_URL}
+        background = {"state": "running", "phase": "checking"} if mode == "search" else terminal
+        starts = _incremental_routes(page, wechat_server, foreground, background)
+        title = page.locator("[data-wechat-refresh-title]")
+        if mode == "earlier":
+            # Allow the browser to anchor the restored transcript before the fonts reflow it.
+            page.route("**/static/fonts/*.ttf", lambda route: pending.append(route))
+        elif mode == "search":
+            # Let the JSON preflight finish, then hold the replacement document.
+            page.route("**/browser?*live_after=*", lambda route: (
+                pending.append(route) if route.request.is_navigation_request() else route.continue_()
+            ))
+            # Locator assertions wait for navigation, so observe the outgoing page before clicking.
+            title.evaluate("""element => {
+                new MutationObserver(() => console.debug('outgoing-title:' + element.textContent))
+                    .observe(element, {childList: true});
+            }""")
+        with page.expect_event("domcontentloaded"):
+            with page.expect_request(lambda req: req.is_navigation_request() and "live_after=" in req.url) as nav:
+                refresh.click(no_wait_after=True)
+            if mode == "search":
+                # Both documents must report a check that finishes during navigation.
+                with page.expect_console_message(lambda msg: msg.text == "outgoing-title:" + heading, timeout=5_000):
+                    background.update(terminal)
+                pending.pop().continue_()
+        params = parse_qs(urlsplit(nav.value.url).query)
+        assert params == {**values, "live_stay": ["1"], "live_after": [view]}
+        expect(refresh).to_be_enabled()
+        expect(title).to_have_text(heading)
+        if mode == "earlier":
+            assert pending and page.evaluate("document.fonts.status") == "loading"
+            page.unroute("**/static/fonts/*.ttf")
+            while pending:
+                pending.pop().continue_()
+            page.evaluate("""async () => {
+                await document.fonts.ready;
+                await new Promise(requestAnimationFrame);
+                await new Promise(requestAnimationFrame);
+            }""")
+        assert parse_qs(urlsplit(page.url).query) == values and urlsplit(page.url).fragment == fragment
+        if not fragment:
+            assert port.evaluate("el => el.scrollTop") == pytest.approx(640, abs=1)
+        else:
+            expect(page.locator("#" + fragment)).to_be_in_viewport()
+        expect(page.locator("#cache_wait_modal")).to_be_hidden()
+        expect(page.locator('[data-task-id="wechat:history-check"]')).to_have_count(0)
+        assert len(starts) == 1
+    finally:
+        for route in pending:
+            route.abort()
+        context.close()
+
+
 @pytest.mark.parametrize("stage", ["start", "status"])
 def test_refresh_failure_restores_the_action_and_shows_a_shared_error_notice(
     disposable_browser, wechat_server, refresh_keys, stage
@@ -335,6 +653,56 @@ def test_queued_refresh_waits_across_reload_and_starts_without_resubmitting(
         context.close()
 
 
+@pytest.mark.parametrize(("width", "height"), [(1280, 937), (641, 832), (390, 844), (320, 667)])
+def test_membership_history_keeps_records_and_source_notes_reachable(
+    disposable_browser, roster_server, roster_app, refresh_keys, width, height,
+):
+    primary = roster_fixtures.source(roster_app.owner)
+    roster_fixtures.merge(roster_app.store, [primary], [
+        roster_fixtures._record(primary, n, f'You changed the group name to "Room {n}"')
+        for n in range(20, 32)
+    ], snapshot="membership-layout")
+    roster_app.repository.save(roster_app.state["snapshot"])
+    roster_app.repository.save(roster_fixtures.snapshot(
+        *((f"wxid_member_{n:012d}", f"Member {n}") for n in range(24)),
+        account=roster_app.owner, peer=roster_fixtures.ROOM, observed_at=roster_fixtures.LATE,
+    ))
+    context = disposable_browser.new_context(
+        viewport={"width": width, "height": height}, reduced_motion="reduce",
+    )
+    page = context.new_page()
+    try:
+        page.goto(roster_server + "/browser?" + urlencode({
+            "view": "text", "source": "wechat", "account": "account:" + roster_app.owner,
+            "chat_kind": "group", "session": roster_app.group,
+        }), wait_until="networkidle")
+        _dismiss_key_guide(page)
+        history = page.locator(".wechat-group-membership-history")
+        history.locator(":scope > summary").click()
+        panel = page.get_by_role("region", name="Membership records", exact=True)
+        about = panel.locator("summary")
+        expect(about).to_contain_text("25 records · 2 saved snapshots")
+        expect(panel.locator("tbody tr")).to_have_count(25)
+        expect(panel.locator("tbody tr").nth(2 if width >= 641 else 0)).to_be_in_viewport(ratio=1)
+        assert panel.evaluate("node => node.scrollWidth <= node.clientWidth")
+        about.click()
+        expect(panel.get_by_text("Snapshot dates show", exact=False)).to_be_visible()
+        about.click()
+        panel.press("End")
+        expect(panel.locator("tbody tr").last).to_be_in_viewport(ratio=1)
+        expect(panel.get_by_role("columnheader", name="Member", exact=True)).to_be_in_viewport(ratio=1)
+        panel.press("Home")
+        expect(about).to_be_in_viewport(ratio=1)
+        page.locator(".wechat-group-name-history > summary").click()
+        expect(panel).to_be_in_viewport()
+        if width >= 641:
+            expect(panel).to_be_in_viewport(ratio=1)
+            expect(page.locator("[data-chat-scrollport]")).to_be_in_viewport(ratio=1)
+        assert roster_app.state["calls"] == []
+    finally:
+        context.close()
+
+
 @pytest.mark.parametrize(
     ("state", "member_snapshot", "title", "snapshot_copy"),
     [
@@ -359,10 +727,7 @@ def test_group_refresh_shows_member_snapshot_outcome_after_reload(
     requests = []
     try:
         page.goto(destination, wait_until="networkidle")
-        key_guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
-        if key_guide.is_visible():
-            key_guide.get_by_role("button", name="Close key setup", exact=True).click()
-            expect(key_guide).to_be_hidden()
+        _dismiss_key_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()

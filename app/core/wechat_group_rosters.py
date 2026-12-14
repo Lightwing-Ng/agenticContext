@@ -1,8 +1,9 @@
 """Keep immutable local member observations separate from membership causes.
 
-Code version: v1.5.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
+from bisect import bisect_right
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 import hashlib
@@ -349,7 +350,7 @@ class WechatGroupRosterRepository:
         except (OSError, ValueError, TypeError, sqlite3.DatabaseError):
             return {**empty, "status": "invalid"}
 
-    def history(self, peer_id, *, membership_notices=()):
+    def history(self, peer_id, *, membership_notices=(), notice_account_id=None):
         """Compare snapshots within each source and retain the first overlapping departure."""
         if classify_wechat_identifier(peer_id)["kind"] != "group":
             raise ValueError("Member snapshot history needs an exact group.")
@@ -360,11 +361,17 @@ class WechatGroupRosterRepository:
             previous_by_source = {}
             first_absence_by_member = {}
             joins_by_member = {}
+            joins = []
+            checks = {}
             for notice in membership_notices:
                 if notice["kind"] == "joined" and notice["timestamp_value"]:
                     joined_at = _stamp(notice["timestamp_value"])
                     for username in notice["subject_ids"]:
                         joins_by_member.setdefault(username, []).append(joined_at)
+                    if notice_account_id and len(notice["subject_ids"]) == 1:
+                        joins.append((joined_at, notice["subject_ids"][0], notice["message_id"]))
+            joins.sort()
+            times = [join[0] for join in joins]
             with self._read() as connection:
                 if connection is None:
                     return empty
@@ -384,6 +391,24 @@ class WechatGroupRosterRepository:
                     if prior is None:
                         continue
                     previous_at, previous = prior
+                    if joins and account == notice_account_id:
+                        # A member can join and disappear entirely between two captures.
+                        # Keep this check separate from observed roster differences.
+                        start = bisect_right(times, previous_at)
+                        stop = bisect_right(times, observed_at)
+                        if start < stop:
+                            before = {member["username"] for member in previous["members"]}
+                            after = {member["username"] for member in current["members"]}
+                            for _, username, message_id in joins[start:stop]:
+                                if message_id in checks or username in before:
+                                    # Overlapping device streams do not prove a single interval.
+                                    checks[message_id] = None
+                                    continue
+                                checks[message_id] = {
+                                    "snapshot_id": current["id"], "listed": username in after,
+                                    "observed_at": current["observed_at"],
+                                    "observed_label": current["observed_label"],
+                                }
                     for change in _snapshot_changes(previous, current):
                         username = change["username"]
                         if change["kind"] == "no_longer_listed":
@@ -418,6 +443,7 @@ class WechatGroupRosterRepository:
             return {
                 **empty, "status": "ready", "total": total,
                 "events": tuple(event for _, event in sorted(events, reverse=True)),
+                "join_checks": checks,
             }
         except (OSError, ValueError, TypeError, sqlite3.DatabaseError):
             return {**empty, "status": "invalid"}

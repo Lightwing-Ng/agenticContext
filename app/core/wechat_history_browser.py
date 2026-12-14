@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.51.1-codex.0
+# Code version: v1.52.1-codex.0
 
 from __future__ import annotations
 
@@ -1275,6 +1275,123 @@ def _primary_conversation_page(root, result, *, filtered):
     )
 
 
+def _membership_timeline(notices, observations, account_id):
+    """Combine exact notices and local observations without losing source links."""
+    checks = observations.get("join_checks", {})
+    notices_by_subject = {}
+    next_event = {}
+    timeline = []
+
+    def timestamp(event):
+        return datetime.fromisoformat(event["timestamp_value"])
+
+    for event in sorted(notices, key=timestamp, reverse=True):
+        kind = "newly_listed" if event["kind"] == "joined" else "no_longer_listed"
+        subjects = event["subject_ids"]
+        for username in subjects:
+            notices_by_subject.setdefault((username, kind), []).append(timestamp(event))
+        if event["kind"] == "reported_left":
+            # A report separates invitations but cannot establish a native departure.
+            subjects = (event["subjects"][0]["username"],)
+        check = checks.get(event["message_id"])
+        if check:
+            username, = subjects
+            later = next_event.get(username)
+            if (
+                later and event.get("invitation_digest")
+                and later.get("invitation_digest") == event["invitation_digest"]
+                and later["text"] == event["text"]
+                and checks.get(later["message_id"]) == check
+            ):
+                later.setdefault("earlier_invitations", []).append(event)
+                continue
+            if not check["listed"] and (
+                not later or timestamp(later) > datetime.fromisoformat(check["observed_at"])
+            ):
+                timeline.append({
+                    "timestamp_value": check["observed_at"],
+                    "snapshot_change": {
+                        "kind": "absent_after_join", "username": username,
+                        "display_name": event["subject_label"], "account_id": account_id,
+                        "interval_start": event["timestamp_value"],
+                        "interval_start_label": event["timestamp_label"],
+                        "interval_end": check["observed_at"], "interval_end_label": check["observed_label"],
+                        "join_message_id": event["message_id"], "current_snapshot_id": check["snapshot_id"],
+                    },
+                })
+        row = dict(event)
+        timeline.append(row)
+        for username in subjects:
+            next_event[username] = row
+
+    for change in observations["events"]:
+        start = datetime.fromisoformat(change["interval_start"])
+        end = datetime.fromisoformat(change["interval_end"])
+        recorded = notices_by_subject.get((change["username"], change["kind"]), ())
+        matches = sum(start < stamp <= end for stamp in recorded)
+        if change["account_id"] == account_id and (
+            matches == 1 or (matches > 1 and change["kind"] == "newly_listed")
+        ):
+            continue
+        timeline.append({"timestamp_value": change["interval_end"], "snapshot_change": change})
+    return tuple(sorted(timeline, key=timestamp, reverse=True))
+
+
+def _project_group_membership(local_store_root, row, messaging):
+    from .wechat_group_membership import _verified_account
+    from .wechat_group_rosters import WechatGroupRosterRepository
+
+    membership = row["group_membership_history"]
+    repository = WechatGroupRosterRepository(local_store_root)
+    roster = repository.project(
+        row.get("account_id") or "", row["peer_id"],
+        member_ids={
+            username for event in membership["events"]
+            for username in event["subject_ids"]
+        },
+    ) if row.get("account_id") else {
+        "status": "absent", "current": None, "previous": None,
+        "snapshot_count": 0, "changes": (), "source_note": "",
+    }
+    messaging["group_roster"] = roster
+    account_id = _verified_account(row)
+    observations = repository.history(
+        row["peer_id"], membership_notices=membership["events"], notice_account_id=account_id,
+    )
+    messaging["group_membership_history"] = {
+        **membership,
+        "timeline": _membership_timeline(membership["events"], observations, account_id),
+        "snapshot_history_status": observations["status"],
+        "snapshot_change_count": observations["total"],
+        "snapshot_displayed_count": len(observations["events"]),
+    }
+
+
+def refresh_group_roster(root, page):
+    """Project fresh membership evidence only when all sender labels remain valid."""
+    from .wechat_group_membership import _verified_account
+
+    current = page.current_session
+    previous = current.messaging or {}
+    if not _verified_account(previous) or "group_membership_history" not in previous:
+        return None
+
+    def members(origin):
+        roster = origin.get("group_roster", {})
+        if roster.get("status") != "ready" or not roster.get("current"):
+            return None
+        return {m["username"]: m["display_name"] for m in roster["current"]["members"]}
+
+    names = members(previous)
+    if names is None:
+        return None
+    updated = dict(previous)
+    _project_group_membership(root, previous, updated)
+    if names != members(updated) or updated["group_membership_history"]["snapshot_history_status"] != "ready":
+        return None
+    return replace(page, current_session=replace(current, messaging=updated))
+
+
 def query_wechat_history(
     local_store_root,
     *,
@@ -1290,6 +1407,7 @@ def query_wechat_history(
     include_membership_history=True,
     strict_timeline=False,
     primary_archive_only=False,
+    live_read_pin=None,
 ):
     """Reuse page and session contracts while retaining human-message semantics."""
     from .chat_history_browser import (
@@ -1331,6 +1449,7 @@ def query_wechat_history(
             persist_event_cache=persist_event_cache,
             include_membership_history=include_membership_history,
             strict_timeline=strict_timeline,
+            live_read_pin=live_read_pin,
         )
 
     display_names = WechatDisplayNames(local_store_root)
@@ -1376,25 +1495,6 @@ def query_wechat_history(
             },
         }
 
-    def membership_timeline(notices, observations, account_id):
-        notices_by_subject = {}
-        for event in notices:
-            kind = "newly_listed" if event["kind"] == "joined" else "no_longer_listed"
-            time = datetime.fromisoformat(event["timestamp_value"])
-            for username in event["subject_ids"]:
-                notices_by_subject.setdefault((username, kind), []).append(time)
-        timeline = list(notices)
-        for change in observations:
-            start = datetime.fromisoformat(change["interval_start"])
-            end = datetime.fromisoformat(change["interval_end"])
-            recorded = notices_by_subject.get((change["username"], change["kind"]), ())
-            if change["account_id"] == account_id and sum(start < stamp <= end for stamp in recorded) == 1:
-                continue
-            timeline.append({"timestamp_value": change["interval_end"], "snapshot_change": change})
-        return tuple(sorted(
-            timeline, key=lambda event: datetime.fromisoformat(event["timestamp_value"]), reverse=True,
-        ))
-
     def conversation(row):
         messaging = context(row)
         if row.get("archive_copies"):
@@ -1402,31 +1502,7 @@ def query_wechat_history(
         if group_name_history := row.get("group_name_history"):
             messaging["group_name_history"] = group_name_history
         if "group_membership_history" in row:
-            from .wechat_group_rosters import WechatGroupRosterRepository
-
-            membership = row["group_membership_history"]
-            repository = WechatGroupRosterRepository(local_store_root)
-            roster = repository.project(
-                row.get("account_id") or "", row["peer_id"],
-                member_ids={
-                    username for event in membership["events"]
-                    for username in event["subject_ids"]
-                },
-            ) if row.get("account_id") else {
-                "status": "absent", "current": None, "previous": None,
-                "snapshot_count": 0, "changes": (), "source_note": "",
-            }
-            messaging["group_roster"] = roster
-            observations = repository.history(row["peer_id"], membership_notices=membership["events"])
-            messaging["group_membership_history"] = {
-                **membership,
-                "timeline": membership_timeline(
-                    membership["events"], observations["events"], row.get("account_id"),
-                ),
-                "snapshot_history_status": observations["status"],
-                "snapshot_change_count": observations["total"],
-                "snapshot_displayed_count": len(observations["events"]),
-            }
+            _project_group_membership(local_store_root, row, messaging)
         if supplement := row.get("html_supplement"):
             messaging["html_supplement"] = supplement
         return ChatHistorySession(

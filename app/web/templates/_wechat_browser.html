@@ -1,4 +1,4 @@
-{# Code version: v1.54.0-codex.0 #}
+{# Code version: v1.56.3-codex.0 #}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -128,7 +128,7 @@
                 <{{ speaker_tag }} class="wechat-speaker{% if contact_url %} wechat-contact-link{% endif %}" id="wechat_sender_{{ key }}"{% if contact_url %} href="{{ contact_url }}" data-wechat-contact-link title="Analyze contact"
                     data-wait-navigation data-wait-title="Loading messages"
                     data-wait-copy="Collecting messages across source accounts."{% endif %}>{% if probable_label %}Probable sender · {{ display_name(probable_label) }}{% else %}{{ display_name(speaker_label) }}{% endif %}</{{ speaker_tag }}>
-                {% if recalled %}<span class="wechat-kind-badge" lang="zh-CN" id="wechat_recalled_{{ key }}">已经撤回</span>{% endif %}
+                {% if recalled %}<span class="wechat-kind-badge" lang="en-US" id="wechat_recalled_{{ key }}">Recalled</span>{% endif %}
                 {% if context.timestamp_label %}<time id="wechat_time_{{ key }}" datetime="{{ message.last_seen_at }}" title="{{ context.time_basis }}">{{ wechat_timestamp(message.last_seen_at, context.timestamp_label, context.time_basis|default('', true)) }}</time>{% endif %}
             </span>
         </summary>
@@ -257,7 +257,8 @@
     {% endif %}
     {% if text_page.session_detail %}
     {% set origin = text_page.current_session.messaging %}
-    <header class="wechat-conversation-context" data-wechat-conversation-kind="{{ origin.kind }}">
+    <header class="wechat-conversation-context" data-wechat-conversation-kind="{{ origin.kind }}"
+        {% if wechat_follow_live %}data-wechat-live-page="{{ text_page.current_page }}"{% endif %}>
         <div class="wechat-conversation-labels">
             {{ conversation_kind_badge(origin) }}
         </div>
@@ -359,6 +360,7 @@
             {% endif %}
             {% if history.timeline %}
             <p class="wechat-source-note">Snapshot dates show the interval between observations. System notices give the recorded time and reason when available.</p>
+            <p class="wechat-source-note">Matching invitations between snapshots share a row. Each time links to its notice. If the next list omits a new member, the interval runs from the join notice to that snapshot. It does not establish the exact departure time.</p>
             {% if history.events|selectattr('kind', 'equalto', 'reported_left')|first %}
             <p class="wechat-source-note">Reported departures come from chat messages and may differ from saved member snapshots.</p>
             {% endif %}
@@ -382,7 +384,11 @@
                     {% set change = event.snapshot_change %}
                     <tr data-wechat-membership-observation="{{ change.kind }}">
                         <td>
+                            {% if change.kind == 'absent_after_join' %}
+                            <div><a href="{{ url_for('local_resources.wechat_message_source', message_id=change.join_message_id) }}" title="Open join notice"><time datetime="{{ change.interval_start }}">{{ wechat_timestamp(change.interval_start, change.interval_start_label) }}</time></a></div>
+                            {% else %}
                             <div><time datetime="{{ change.interval_start }}">{{ wechat_timestamp(change.interval_start, change.interval_start_label) }}</time></div>
+                            {% endif %}
                             <div class="wechat-source-label">to <time datetime="{{ change.interval_end }}">{{ wechat_timestamp(change.interval_end, change.interval_end_label) }}</time></div>
                         </td>
                         <td>
@@ -390,14 +396,26 @@
                             <div class="wechat-source-label">{{ change.username }}</div>
                         </td>
                         <td>
+                            {% if change.kind == 'absent_after_join' %}
+                            <div>Not listed at next snapshot</div>
+                            <div class="wechat-source-label" title="Join notice and member snapshot · {{ change.account_id }}">Departure time and reason unknown</div>
+                            {% else %}
                             <div>{{ 'Newly listed' if change.kind == 'newly_listed' else 'No longer listed' }}</div>
                             <div class="wechat-source-label" title="Member snapshots · {{ change.account_id }}">{{ snapshot_change_detail(change) }}</div>
+                            {% endif %}
                         </td>
                     </tr>
                     {% else %}
                     <tr data-wechat-membership-event="{{ event.kind }}">
                         <td>
-                            {% if event.timestamp_value and event.timestamp_label %}
+                            {% if event.earlier_invitations is defined %}
+                            {% for notice in [event] + event.earlier_invitations %}
+                            <div><a href="{{ url_for('local_resources.wechat_message_source', message_id=notice.message_id) }}" title="{{ notice.text }}"><time datetime="{{ notice.timestamp_value }}">{{ wechat_timestamp(notice.timestamp_value, notice.timestamp_label) }}</time></a></div>
+                            {% for duplicate_id in notice.duplicate_message_ids|default(()) %}
+                            <div class="wechat-source-label"><a href="{{ url_for('local_resources.wechat_message_source', message_id=duplicate_id) }}">Other source</a></div>
+                            {% endfor %}
+                            {% endfor %}
+                            {% elif event.timestamp_value and event.timestamp_label %}
                             <time datetime="{{ event.timestamp_value }}">{{ wechat_timestamp(event.timestamp_value, event.timestamp_label) }}</time>
                             {% else %}
                             <span class="wechat-source-note">Date unavailable</span>
@@ -421,9 +439,13 @@
                         </td>
                         <td>
                             <div>{{ 'Joined' if event.method == 'unknown' and event.kind == 'joined' else membership_status_text(event) }}</div>
+                            {% if event.earlier_invitations is defined %}
+                            <div class="wechat-source-label">{{ '{:,}'.format(1 + event.earlier_invitations|length) }} invitation notices</div>
+                            {% else %}
                             {% for duplicate_id in event.duplicate_message_ids|default(()) %}
                             <div class="wechat-source-label"><a href="{{ url_for('local_resources.wechat_message_source', message_id=duplicate_id) }}">Other source</a></div>
                             {% endfor %}
+                            {% endif %}
                         </td>
                     </tr>
                     {% endif %}

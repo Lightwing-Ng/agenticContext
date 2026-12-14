@@ -1,10 +1,11 @@
 """Read group membership events from system notices and departure reports.
 
-Code version: v1.5.0-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from collections import defaultdict
 from datetime import datetime
+import hashlib
 from itertools import groupby
 import json
 import re
@@ -607,6 +608,14 @@ def group_membership_history(connection, message_table, conversation):
                 fields = _retained_membership(connection, row, proof, conversation, account)
                 if fields is not None:
                     event = _event(row["text"], conversation, {**proof, "system_membership": fields})
+            if event["method"] == "invited" and len(event["subject_ids"]) == 1:
+                # Preserve each occurrence. Only the original template can distinguish
+                # different inviters who share the same rendered nickname.
+                identity = _native_notice_identity(proof, conversation, account)
+                if identity:
+                    event["invitation_digest"] = identity[2]
+                elif "macos_recovery" not in proof and "<sysmsg" in row["text"]:
+                    event["invitation_digest"] = hashlib.sha256(row["text"].encode()).hexdigest()
             event.update(
                 timestamp_value=row["timestamp_value"],
                 timestamp_label=row["timestamp_label"],

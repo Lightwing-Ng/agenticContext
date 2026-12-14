@@ -1,4 +1,4 @@
-/* Code version: v1.19.0-codex.0 */
+/* Code version: v1.21.5-codex.0 */
 
 (function initializeWechatRefresh() {
     "use strict";
@@ -10,6 +10,7 @@
     const pendingReadSelector = '[data-wechat-read-pending][data-state="running"]';
     const resultKey = "agenticContextWechatRefreshV1";
     const pendingKey = "agenticContextWechatPendingRefreshV1";
+    const backgroundKey = "agenticContextWechatHistoryCheckV1:" + button?.dataset.wechatSessionId;
     const contactReturnKey = "agenticContextWechatContactReturnV1";
     // The active refresh gets its full status watch after leaving the queue.
     const statusLifetime = 2 * 60 * 60 * 1_000;
@@ -127,6 +128,9 @@
         const upgraded = count(snapshot.upgraded);
         const reparsed = count(snapshot.reparsed);
         const total = count(snapshot.total);
+        // Older refresh notices can carry a zero placeholder for an unknown count.
+        const hasTotal = Number.isSafeInteger(snapshot.total) && snapshot.total >= 0
+            && (total > 0 || !document.querySelector("[data-wechat-resources] [data-chat-message-id]"));
         const actions = [];
         if (added) actions.push(`Added ${messageCount(added)}.`);
         if (snapshot.account && count(snapshot.parts_total)) {
@@ -146,11 +150,11 @@
         }
         if (upgraded) actions.push(`Restored ${formatCount(upgraded)} message placeholder${upgraded === 1 ? "" : "s"}.`);
         if (reparsed) actions.push(`Repaired details for ${messageCount(reparsed)}.`);
-        if (!added && !upgraded && !reparsed) {
+        if (!added && !upgraded && !reparsed && (snapshot.account || hasTotal)) {
             actions.push(snapshot.partial ? "No new messages were added." : "No new messages found.");
         }
         actions.push(...comparisonDetails(snapshot));
-        if (!snapshot.account) {
+        if (!snapshot.account && hasTotal) {
             actions.push(`The conversation ${added ? "now contains" : "contains"} ${messageCount(total)}.`);
         }
         if (snapshot.partial) {
@@ -163,19 +167,10 @@
         const memberSnapshot = memberSnapshotMessage(snapshot);
         if (memberSnapshot) actions.push(memberSnapshot);
         const subject = snapshot.account ? "WeChat account" : "Chat history";
-        showNotice(`${subject}${snapshot.partial ? " refresh completed with gaps" : " refreshed"}`, actions);
-        if (!snapshot.account && !snapshot.followLatest && bannerCopy &&
-            !new URL(window.location.href).searchParams.get("q")) {
-            const pages = document.querySelector('nav[aria-label="Message pages"]:not([data-wechat-read-placeholder])');
-            const links = pages?.querySelectorAll('a[aria-label^="Message page "]');
-            const lastPage = links?.[links.length - 1];
-            if (lastPage && !lastPage.hasAttribute("aria-current")) {
-                const link = document.createElement("a");
-                link.href = lastPage.href;
-                link.textContent = "Open latest messages";
-                bannerCopy.append(link);
-            }
-        }
+        const heading = snapshot.background
+            ? "Background history check completed" + (snapshot.partial ? " with gaps" : "")
+            : `${subject}${snapshot.partial ? " refresh completed with gaps" : " refreshed"}`;
+        showNotice(heading, actions);
     }
 
     function historyObject() {
@@ -194,6 +189,16 @@
         } catch (_) {
             // A restricted history entry must not hide a completed refresh result.
         }
+    }
+
+    function stopOnReaderInput(port, stop, signal) {
+        for (const event of ["wheel", "touchstart", "pointerdown"]) {
+            port.addEventListener(event, stop, { passive: true, signal });
+        }
+        document.addEventListener("keydown", (event) => {
+            if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Tab"].includes(event.key)) stop();
+        }, { signal });
+        window.addEventListener("pagehide", stop, { once: true, signal });
     }
 
     function followLatestMessage(url) {
@@ -225,13 +230,7 @@
         // The scrollport's own height can stay constant throughout that reflow.
         observer?.observe(port);
         for (const row of port.children) observer?.observe(row);
-        for (const event of ["wheel", "touchstart", "pointerdown"]) {
-            port.addEventListener(event, stop, { passive: true, signal });
-        }
-        document.addEventListener("keydown", (event) => {
-            if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Tab"].includes(event.key)) stop();
-        }, { signal });
-        window.addEventListener("pagehide", stop, { once: true, signal });
+        stopOnReaderInput(port, stop, signal);
         window.addEventListener("pageshow", schedule, { once: true, signal });
         window.addEventListener("resize", schedule, { passive: true, signal });
         document.fonts?.ready.then(schedule);
@@ -255,7 +254,11 @@
 
     function showRefreshResult(result) {
         const scope = result.account ? "WeChat account" : "Chat history";
-        if (result.interrupted) {
+        if (result.incremental) {
+            const message = result.tracking ? "The full history check continues in Cache tasks."
+                : "The status of the background history check is unavailable.";
+            showNotice("Recent messages synced", [message, memberSnapshotMessage(result)].filter(Boolean));
+        } else if (result.interrupted) {
             if (result.publicationUnknown === false) {
                 showNotice(`${scope} refresh interrupted`,
                     "The local service stopped before this refresh finished. You can try again.");
@@ -319,6 +322,179 @@
         return pending?.url === window.location.href ? pending : null;
     }
 
+    function saveBackground(statusUrl, expiresAt) {
+        const job = statusUrl ? { statusUrl, expiresAt } : null;
+        try {
+            if (job) window.sessionStorage.setItem(backgroundKey, JSON.stringify(job));
+            else window.sessionStorage.removeItem(backgroundKey);
+        } catch (_) {
+            // A restricted tab may still allow this history entry to survive a reload.
+            const previous = historyObject();
+            if (!previous) return false;
+            try {
+                window.history.replaceState({ ...previous, [backgroundKey]: job }, "");
+            } catch (_) {
+                return false;
+            }
+        }
+        return Boolean(job);
+    }
+
+    function getBackground() {
+        let job;
+        try {
+            job = JSON.parse(window.sessionStorage.getItem(backgroundKey));
+        } catch (_) {
+            job = historyObject()?.[backgroundKey];
+        }
+        const statusUrl = refreshStatusUrl(job?.statusUrl);
+        if (!statusUrl || (job.expiresAt !== null && !Number.isSafeInteger(job.expiresAt))) return null;
+        return { statusUrl, expiresAt: job.expiresAt };
+    }
+
+    let watching;
+    let transferring;
+    async function watchBackground(job) {
+        if (!job || watching === job.statusUrl) return;
+        watching = job.statusUrl;
+        const activity = window.CacheActivity?.track({
+            id: "wechat:history-check",
+            label: "Background chat history check",
+            message: "Checking the full chat history.",
+            unit: "sources",
+            showMeter: false,
+        });
+        const result = await waitForRefresh(job.statusUrl, job.expiresAt, (snapshot) => {
+            if (snapshot.state !== "running") return;
+            activity?.update({ phase: snapshot.phase, ...taskProgress(snapshot, false) });
+        }, saveBackground);
+        activity?.finish();
+        if (watching !== job.statusUrl) return;
+        watching = null;
+        if (getBackground()?.statusUrl !== job.statusUrl) return;
+        // A poll on the outgoing page can finish while the next document is loading.
+        if (result.state !== "status-unavailable" && transferring !== job.statusUrl) saveBackground();
+        // Updating the notice leaves the current page, focus, and scroll position intact.
+        if (result.state === "succeeded") {
+            showResult({ ...result, background: true });
+        } else if (result.state === "failed") {
+            showNotice("Background history check failed", refreshError(result), true);
+        } else if (result.state === "interrupted" && result.publication_unknown === false) {
+            showNotice("Background history check interrupted", "The local service stopped before the check finished.");
+        } else {
+            showNotice("Background history check status unavailable", "The local service could not confirm the result.");
+        }
+    }
+
+    function readingPosition() {
+        const port = document.querySelector("[data-wechat-resources] [data-chat-scrollport]");
+        if (!port) return null;
+        const top = port.getBoundingClientRect().top;
+        const anchor = Array.from(port.querySelectorAll("[data-chat-message-id][id]"))
+            .find((message) => message.getBoundingClientRect().bottom > top + 1);
+        return {
+            scrollTop: port.scrollTop,
+            anchor: anchor?.id,
+            offset: anchor ? anchor.getBoundingClientRect().top - top : 0,
+        };
+    }
+
+    function restorePosition(position) {
+        const port = document.querySelector("[data-wechat-resources] [data-chat-scrollport]");
+        if (!port || !position) return;
+        const url = window.location.href;
+        const anchor = position.anchor && document.getElementById(position.anchor);
+        function align() {
+            port.scrollTop = anchor && port.contains(anchor)
+                ? port.scrollTop + anchor.getBoundingClientRect().top - port.getBoundingClientRect().top - position.offset
+                : position.scrollTop;
+        }
+        align();
+        if (!document.fonts) return;
+        // Font loading can change scrollTop without any input from the reader.
+        const listeners = new AbortController();
+        stopOnReaderInput(port, () => listeners.abort(), listeners.signal);
+        document.fonts.ready.then(() => window.requestAnimationFrame(() => {
+            if (!listeners.signal.aborted && port.isConnected && window.location.href === url) align();
+            listeners.abort();
+        }));
+    }
+
+    async function prepareConversation(destination, originalUrl) {
+        // Only request the existing read job. No chat content is inserted into this document.
+        let url = destination.href;
+        let retry = false;
+        let followed = false;
+        for (let reads = 0; reads < 1_800 && window.location.href === originalUrl; reads++) {
+            const response = await fetch(url, {
+                method: retry ? "POST" : "GET", cache: "no-store", redirect: "error",
+                headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok) break;
+            let task;
+            if (!reads && response.headers.get("Content-Type")?.startsWith("text/html")) {
+                // Keep live capture running across an asset update. The old route exposes
+                // the same read job in the document. Never attach this fragment to the page.
+                const fragment = document.createElement("template");
+                fragment.innerHTML = await response.text();
+                const pending = fragment.content.querySelector("[data-wechat-read-pending]");
+                if (!pending) return Boolean(fragment.content.querySelector("[data-wechat-conversation-kind]"));
+                const { state, taskId, statusUrl } = pending.dataset;
+                task = { state, task_id: taskId, status_url: statusUrl };
+            } else {
+                task = await response.json();
+            }
+            if (task.state === "succeeded") return true;
+            if (!/^[A-Za-z0-9_-]{24,128}$/.test(task.task_id)
+                || task.status_url !== "/api/browser/wechat/read/" + task.task_id
+                || (reads && !retry && task.status_url !== url)) break;
+            url = task.status_url;
+            retry = !followed && task.state === "failed" && task.reason === "source_generation_changed";
+            if (retry) followed = true;
+            else if (task.state !== "running") break;
+            if (!retry) await wait(reads < 3 ? 250 : 1_000);
+        }
+        return false;
+    }
+
+    async function reloadIncremental(snapshot) {
+        const originalUrl = window.location.href;
+        const destination = new URL(window.location.href);
+        const view = button.dataset.wechatRefreshLiveView;
+        const contact = historyObject()?.[contactReturnKey]?.url === destination.href;
+        const stay = contact || destination.hash || destination.searchParams.get("q")
+            || !button.hasAttribute("data-wechat-refresh-latest");
+        if (view) {
+            destination.searchParams.set("live_after", view);
+            if (stay) destination.searchParams.set("live_stay", "1");
+        }
+        const statusUrl = refreshStatusUrl(snapshot.background_status_url);
+        const tracking = Boolean(statusUrl && saveBackground(statusUrl, Date.now() + statusLifetime));
+        if (view) {
+            if (tracking) watchBackground(getBackground());
+            showNotice("Recent messages synced", "Checking the updated conversation. You can keep reading.");
+            const ready = await prepareConversation(destination, originalUrl).catch(() => false);
+            if (window.location.href !== originalUrl || document.documentElement.hasAttribute("data-navigation-target")) {
+                return false;
+            }
+            if (!ready) {
+                showNotice("Recent messages synced", "The updated view could not be verified. Reload to try again.", true);
+                return false;
+            }
+            // A fast check can finish during a long read. Restore its receipt on the next page.
+            if (tracking && !getBackground()) saveBackground(statusUrl, Date.now() + statusLifetime);
+        }
+        if (tracking) transferring = statusUrl;
+        saveResult(destination.href, {
+            incremental: true, tracking, member_snapshot: snapshot.member_snapshot,
+            originalUrl: stay ? window.location.href : null,
+            position: stay && !destination.hash && !contact ? readingPosition() : null,
+        });
+        if (destination.href === window.location.href) window.location.reload();
+        else window.location.replace(destination.href);
+        return true;
+    }
+
     function reloadAfterRefresh(snapshot, account) {
         const previous = historyObject();
         const destination = new URL(window.location.href);
@@ -351,7 +527,7 @@
             scope_recheck_reasons: snapshot.scope_recheck_reasons,
             upgraded: count(snapshot.upgraded),
             reparsed: count(snapshot.reparsed),
-            total,
+            total: Number.isSafeInteger(snapshot.total) ? snapshot.total : null,
             partial: snapshot.partial === true,
             skipped_parts: count(snapshot.skipped_parts),
             unavailable_parts: count(snapshot.unavailable_parts),
@@ -370,6 +546,12 @@
     }
 
     function progressCopy(snapshot, account, { showSourceCounts = true, listSource = false } = {}) {
+        if (!account && snapshot.phase === "syncing") {
+            return { copy: "Syncing recent messages and recalls.", details: [] };
+        }
+        if (!account && snapshot.phase === "members" && !snapshot.parts_total) {
+            return { copy: "Saving the local group member snapshot.", details: [] };
+        }
         if (snapshot.phase === "queued") {
             return {
                 copy: "This refresh is queued. It will start automatically after earlier refreshes finish saving.",
@@ -421,6 +603,16 @@
         const processed = count(snapshot.parts_completed);
         if (processed >= total) return null;
         return { label: "WeChat refresh source processing progress", unit: "sources", total, processed };
+    }
+
+    function taskProgress(snapshot, account, sources = sourceScanProgress(snapshot)) {
+        const { copy, details } = progressCopy(snapshot, account, { showSourceCounts: !sources });
+        return {
+            message: [copy, ...details].join(" "),
+            showMeter: Boolean(sources),
+            total: sources?.total,
+            processed: sources?.processed,
+        };
     }
 
     function refreshProgress(snapshot, sources, account) {
@@ -477,7 +669,7 @@
         return memberSnapshot ? `${message}\n${memberSnapshot}` : message;
     }
 
-    async function waitForRefresh(statusUrl, expiresAt, onProgress) {
+    async function waitForRefresh(statusUrl, expiresAt, onProgress, saveDeadline = savePendingRefresh) {
         let outageStart;
         while (statusUrl && (expiresAt === null || Date.now() < expiresAt)) {
             await wait(1_000);
@@ -495,14 +687,14 @@
                     const snapshot = await payload(response);
                     if (snapshot.state === "interrupted") return snapshot;
                     if (["succeeded", "failed"].includes(snapshot.state)) {
-                        onProgress(snapshot);
+                        if (!snapshot.incremental) onProgress(snapshot);
                         return snapshot;
                     }
                     if (snapshot.state === "running") {
                         outageStart = undefined;
                         if ((snapshot.phase === "queued") !== (expiresAt === null)) {
                             expiresAt = snapshot.phase === "queued" ? null : Date.now() + statusLifetime;
-                            savePendingRefresh(statusUrl, expiresAt);
+                            saveDeadline(statusUrl, expiresAt);
                         }
                         onProgress(snapshot);
                         continue;
@@ -520,8 +712,27 @@
     }
 
     banner?.querySelector("[data-wechat-refresh-dismiss]")?.addEventListener("click", clearSavedResult);
+    const saved = historyObject()?.[resultKey];
+    const synced = saved?.incremental && saved.url === window.location.href ? saved : null;
     restoreResult();
+    const livePage = document.querySelector("[data-wechat-live-page]")?.dataset.wechatLivePage;
+    const current = new URL(window.location.href);
+    const stay = current.searchParams.get("live_stay") === "1";
+    if (livePage || (stay && button?.dataset.wechatSessionId)) {
+        current.searchParams.delete("live_after");
+        current.searchParams.delete("live_stay");
+        if (livePage && !stay) current.searchParams.set("page", livePage);
+        // Keep the exact original encoding for URL-bound contact return checkpoints.
+        const destination = stay && synced?.originalUrl ? synced.originalUrl : current.href;
+        window.history.replaceState(window.history.state, "", destination);
+        if (!stay && !current.hash) followLatestMessage(current.href);
+    }
+    if (synced?.position && !document.querySelector(pendingReadSelector)) {
+        restorePosition(synced.position);
+    }
     if (!(button instanceof HTMLButtonElement)) return;
+    const background = button.dataset.wechatSessionId && getBackground();
+    if (background) watchBackground(background);
 
     async function refresh(pending) {
         if (refreshing || (!pending && button.disabled)) return;
@@ -545,7 +756,8 @@
         button.title = `Refreshing ${scope}…`;
         if (banner instanceof HTMLElement) banner.hidden = true;
         const title = `Refreshing ${scope}`;
-        const initialCopy = progressCopy({ phase: "preparing" }, account);
+        const live = !account && !pending && button.querySelector("[data-wechat-live-status-url]:not([hidden])");
+        const initialCopy = progressCopy({ phase: live ? "syncing" : "preparing" }, account);
         const activity = window.CacheActivity?.track({
             id: "wechat:refresh",
             label: title,
@@ -565,13 +777,7 @@
                 ...progressCopy(snapshot, account, { showSourceCounts: progress?.unit !== "sources", listSource: true }),
                 progress,
             });
-            const { copy, details } = progressCopy(snapshot, account, { showSourceCounts: !sources });
-            activity?.update({
-                message: [copy, ...details].join(" "),
-                showMeter: Boolean(sources),
-                total: sources?.total,
-                processed: sources?.processed,
-            });
+            activity?.update(taskProgress(snapshot, account, sources));
         };
 
         let outcome;
@@ -604,6 +810,12 @@
             if (result.state !== "status-unavailable") savePendingRefresh();
             if (result.state === "failed" && result.member_snapshot !== "saved") {
                 throw new Error(refreshError(result));
+            }
+            if (!account && result.state === "succeeded" && result.incremental === true) {
+                notice?.finish();
+                activity?.finish();
+                reloading = await reloadIncremental(result);
+                return;
             }
             if (["succeeded", "failed"].includes(result.state)) {
                 reloadAfterRefresh(result, account);

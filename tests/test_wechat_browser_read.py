@@ -1,9 +1,16 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.6.0-codex.0
+Code version: v1.8.5-codex.0
 """
 
+from contextlib import closing
 from dataclasses import replace
+import hashlib
+from itertools import count
+import os
+import shutil
+import sqlite3
+import sys
 from threading import Event, current_thread
 from types import SimpleNamespace
 import time
@@ -36,6 +43,55 @@ def _done(service, token):
         assert time.monotonic() < deadline
         time.sleep(0.002)
     return service.status(token)
+
+
+def _append_live_group_row(store, conversation, frame):
+    text = f"Synthetic live group row {frame}"
+    sender = "wxid_synthetic_live_group_member"
+    event = {
+        "session_id": conversation["id"], "peer_id": conversation["peer_id"],
+        "message": {
+            "local_id": 500 + frame, "local_type": 1, "server_id": str(900 + frame),
+            "sender_id": sender, "sender_label": sender, "direction": "received",
+            "create_time": 1_800_000_000 + frame, "text": text,
+            "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "native_text": {"text_extraction_kind": "plain_text", "text": text},
+        },
+    }
+    owner = conversation["account_key"].removeprefix("account:")
+    assert store.publish(owner, "message/message_0.db", {"frame": frame}, [event]) == 1
+    return text.encode()
+
+
+def _block_group_detail_queries(monkeypatch, *, before_read=False):
+    from app.web import local_resource_routes as routes
+
+    original = routes.query_chat_history
+    completed = [Event(), Event()]
+    release = [Event(), Event()]
+    calls = count()
+
+    def load(*args, **kwargs):
+        assert kwargs.get("strict_wechat_timeline") and kwargs.get("session")
+        index = next(calls)
+        if before_read and index < len(release):
+            completed[index].set()
+            assert release[index].wait(4)
+        page = original(*args, **kwargs)
+        if not before_read and index < len(release):
+            completed[index].set()
+            assert release[index].wait(4)
+        return page
+
+    monkeypatch.setattr(routes, "query_chat_history", load)
+    return completed, release
+
+
+def _live_group_address(conversation):
+    return (
+        "/browser?view=text&source=wechat&session_view=1&chat_kind=group"
+        "&q=Synthetic+live+group+row&session=" + conversation["id"]
+    )
 
 
 def test_account_keyword_search_uses_one_strict_load_without_global_preflight(tmp_path, monkeypatch):
@@ -150,6 +206,109 @@ def test_input_drift_never_delivers_old_result(tmp_path, when):
         service.shutdown()
 
 
+@pytest.mark.parametrize("first,last", [(7, sys.maxsize), (sys.maxsize, 7)])
+def test_verified_last_page_reuses_one_read_and_rechecks_proofs(tmp_path, monkeypatch, first, last):
+    calls, proofs = [], []
+
+    def load(_root, **params):
+        calls.append(params["page"])
+        return replace(
+            _page(), current_page=min(params["page"], 7), total_pages=7,
+            session_id=params["session"], current_session=SimpleNamespace(
+                stable_id=params["session"], messaging={},
+            ),
+        )
+
+    service = WechatBrowserReadService(tmp_path, query_history=load)
+    monkeypatch.setattr(service, "_view_proofs", lambda *_: tuple(proofs))
+    parameters = {"session": "selected", "page": first}
+    alternate = dict(parameters, page=last)
+    try:
+        _, job = service.acquire(parameters, wait=False)
+        token = job["task_id"]
+        assert _done(service, token)["state"] == "succeeded"
+        page, opened = service.acquire(parameters, wait=False)
+        equivalent, reused = service.acquire(alternate, wait=False, after_view=token)
+        assert opened["task_id"] == reused["task_id"] == token
+        assert equivalent is page and calls == [first]
+        for different in (dict(alternate, page=6), dict(alternate, page=8), dict(alternate, query="term")):
+            _, separate = service.acquire(different, wait=False)
+            assert separate["task_id"] != token
+            assert _done(service, separate["task_id"])["state"] == "succeeded"
+        proofs.append("new proof")
+        fresh, replacement = service.acquire(alternate, wait=False)
+        assert fresh is not page and replacement["task_id"] != token
+        assert service.status(token)["state"] == "failed"
+        assert _done(service, replacement["task_id"])["state"] == "succeeded"
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("change", ["expired", "archive", "live"])
+def test_last_page_follow_refuses_an_expired_or_changed_source(tmp_path, monkeypatch, change):
+    from app.core import wechat_browser_read as reads
+
+    page = replace(_page(), session_id="selected", current_session=SimpleNamespace(
+        stable_id="selected", messaging={},
+    ))
+    service = WechatBrowserReadService(tmp_path, query_history=lambda *_a, **_kw: page)
+    monkeypatch.setattr(service, "_pin", lambda: "archive")
+    monkeypatch.setattr(service, "_live_pin", lambda *_a, **_kw: reads.LiveSessionPin((1,), 1, 1))
+    try:
+        _, first = service.acquire({"session": "selected", "page": 1}, wait=False, _consume=False)
+        token = first["task_id"]
+        assert _done(service, token)["state"] == "succeeded"
+        if change == "archive":
+            monkeypatch.setattr(service, "_pin", lambda: "replacement")
+        elif change == "live":
+            monkeypatch.setattr(service, "_live_pin", lambda *_a, **_kw: reads.LiveSessionPin((1,), 2, 2))
+        else:
+            monkeypatch.setattr(reads, "RESULT_SECONDS", 0)
+        _, next_job = service.acquire(
+            {"session": "selected", "page": sys.maxsize}, wait=False, after_view=token,
+        )
+        assert next_job["task_id"] != token
+    finally:
+        service.shutdown()
+
+
+def test_live_append_never_presents_a_primary_only_preview_as_a_verified_tail(tmp_path, monkeypatch):
+    from app.core import wechat_browser_read as reads
+
+    release = Event()
+    revision = [1]
+    params = {"session": "selected", "page": 2}
+
+    def load(_root, **options):
+        primary = options["wechat_live_read_pin"].sequence == 1
+        if not primary:
+            assert release.wait(3)
+        return replace(_page(primary_archive_only=primary), session_id="selected",
+                       current_session=SimpleNamespace(stable_id="selected", messaging={}))
+
+    service = WechatBrowserReadService(tmp_path, query_history=load)
+    monkeypatch.setattr(service, "_pin", lambda: "archive")
+
+    def live_pin(_session, *, through=None):
+        end = through if through is not None else revision[0]
+        return reads.LiveSessionPin((1,), end, end)
+
+    monkeypatch.setattr(service, "_live_pin", live_pin)
+    try:
+        _, first = service.acquire(params, wait=False)
+        assert _done(service, first["task_id"])["state"] == "succeeded"
+        assert service.acquire(params)[0].messaging["primary_archive_only"]
+        revision[0] = 2
+        page, next_job = service.acquire(params, wait=False)
+        assert page is None and next_job["task_id"] != first["task_id"]
+        release.set()
+        assert _done(service, next_job["task_id"])["state"] == "succeeded"
+        assert not service.acquire(params)[0].messaging["primary_archive_only"]
+    finally:
+        release.set()
+        service.shutdown()
+
+
 def test_opened_detail_survives_ready_deadline_but_is_revalidated_after_proof_drift(tmp_path, monkeypatch):
     from app.core import wechat_browser_read as reads
 
@@ -232,6 +391,72 @@ def test_strict_validator_failure_does_not_call_query_and_retry_is_explicit(tmp_
         assert retried["task_id"] != first["task_id"]
         assert _done(service, retried["task_id"])["state"] == "succeeded"
         assert len(calls) == 1
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("database", ["history.sqlite3", "macos_recovery.sqlite3"])
+def test_conversation_can_follow_a_publication_but_not_a_persistent_projection_failure(event_store, database):
+    from app.core.wechat_archive import WechatTimelineProjectionError
+
+    history = event_store.repository.path
+    target = history.with_name(database)
+    if target != history:
+        shutil.copyfile(history, target)
+    staged = history.with_name(".replacement")
+    shutil.copyfile(target, staged)
+
+    def load(_root, **options):
+        assert options["strict_wechat_timeline"]
+        if staged.exists():
+            os.replace(staged, target)
+        raise WechatTimelineProjectionError("invalid")
+
+    service = WechatBrowserReadService(event_store.store, query_history=load)
+    try:
+        _, receipt = service.acquire({"session": test_wechat_conversation_events.SESSION}, wait=False)
+        failed = _done(service, receipt["task_id"])
+        assert failed["state"] == "failed" and failed["reason"] == "source_generation_changed"
+        retry = _done(service, service.retry(receipt["task_id"])["task_id"])
+        assert retry["state"] == "failed" and "reason" not in retry
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("change", ["roster", "live", "preferences", "timestamp", "unverified", "blocked", "duplicate"])
+def test_conversation_projection_retry_requires_an_eligible_verified_publication(event_store, monkeypatch, change):
+    from app.core import wechat_browser_read as reads
+
+    history = event_store.repository.path
+    sequence = 1
+
+    def load(_root, **options):
+        nonlocal sequence
+        assert options["strict_wechat_timeline"]
+        if change == "roster":
+            history.with_name("group_rosters.sqlite3").touch()
+        elif change == "live":
+            sequence += 1
+        elif change == "preferences":
+            history.with_name("display_names.json").write_text("{}")
+        elif change == "timestamp":
+            history.touch()
+        else:
+            staged = history.with_name(".replacement")
+            shutil.copyfile(history, staged)
+            os.replace(staged, history)
+            if change == "unverified":
+                history.with_name(history.name + "-wal").touch()
+        raise reads.WechatTimelineProjectionError("duplicate_page_identity" if change == "duplicate" else "invalid")
+
+    service = WechatBrowserReadService(
+        event_store.store, query_history=load, source_change_verified=lambda _: change != "blocked",
+    )
+    monkeypatch.setattr(service, "_live_pin", lambda _session: reads.LiveSessionPin((1,), sequence, sequence))
+    try:
+        _, receipt = service.acquire({"session": test_wechat_conversation_events.SESSION}, wait=False)
+        failed = _done(service, receipt["task_id"])
+        assert failed["state"] == "failed" and "reason" not in failed
     finally:
         service.shutdown()
 
@@ -355,6 +580,225 @@ def test_real_route_returns_pending_shell_and_safe_poll_while_loader_blocked(ses
         app.extensions["runtime_shutdown"]()
 
 
+@pytest.mark.parametrize("expired", (False, True), ids=("verified-previous", "expired-previous"))
+@pytest.mark.parametrize("before_read", (False, True), ids=("after-sql", "before-sql"))
+def test_active_group_get_builds_a_newer_live_revision_after_appends(
+    session_app, monkeypatch, expired, before_read,
+):
+    from app.core import wechat_browser_read as reads
+    from app.core.wechat_live_store import LiveStore
+    from tests.test_wechat_resource_timeline import _session
+
+    app, root = session_app
+    conversation = _session(root, kind="group")
+    address = _live_group_address(conversation)
+    client = app.test_client()
+    service = app.extensions["wechat_browser_read"]
+    completed, release = _block_group_detail_queries(monkeypatch, before_read=before_read)
+    try:
+        with closing(LiveStore(root)) as live:
+            first_row = _append_live_group_row(live, conversation, 1)
+            assert b"data-wechat-read-pending" in client.get(address).data
+            assert completed[0].wait(3)
+            first = next(iter(service._tasks))
+            for frame in (2, 3, 4):
+                latest_row = _append_live_group_row(live, conversation, frame)
+            assert b"data-wechat-read-pending" in client.get(address).data
+            assert list(service._tasks) == [first]
+            release[0].set()
+            assert _done(service, first)["state"] == "succeeded"
+
+            if expired:
+                assert first_row in client.get(address).data
+            with monkeypatch.context() as age:
+                if expired:
+                    age.setattr(reads, "RESULT_SECONDS", 0)
+                previous = client.get(address)
+            assert previous.status_code == 200
+            assert latest_row not in previous.data
+            assert (first_row in previous.data) is not expired
+            assert (b"data-wechat-read-pending" in previous.data) is expired
+            assert completed[1].wait(3)
+            stay = address + "&live_after=" + first + "&live_stay=1"
+            # A manual refresh of search results must not accept the stale fallback.
+            assert b"data-wechat-read-pending" in client.get(stay).data
+            next_task, = set(service._tasks) - {first}
+            release[1].set()
+            assert _done(service, next_task)["state"] == "succeeded"
+            current = client.get(stay)
+            assert current.status_code == 200
+            assert latest_row in current.data and b"data-wechat-read-pending" not in current.data
+            assert b"data-wechat-live-page=" not in current.data
+            assert latest_row in client.get(address).data
+    finally:
+        for gate in release:
+            gate.set()
+        app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("stay", [False, True])
+def test_live_updates_are_scoped_and_follow_the_verified_last_page(session_app, monkeypatch, stay):
+    from app.core.wechat_live_store import LiveStore
+    from tests.test_wechat_resource_timeline import _session
+
+    app, root = session_app
+    conversation = _session(root, kind="group")
+    owner = conversation["account_key"].removeprefix("account:")
+    address = _live_group_address(conversation).replace("&q=Synthetic+live+group+row", "")
+    client = app.test_client()
+    service = app.extensions["wechat_browser_read"]
+    endpoint = "/api/browser/wechat/live/status"
+    completed, release = _block_group_detail_queries(monkeypatch)
+    try:
+        with closing(LiveStore(root)) as live:
+            _append_live_group_row(live, conversation, 1)
+            assert b"data-wechat-read-pending" in client.get(address).data
+            assert completed[0].wait(3)
+            first = next(iter(service._tasks))
+            release[0].set()
+            assert _done(service, first)["state"] == "succeeded"
+            assert b"data-wechat-read-pending" not in client.get(address).data
+            query = {"account_id": owner, "view_id": first}
+            assert client.get(endpoint, query_string=query).json["updates"] is False
+            for frame in range(2, 104):
+                latest = _append_live_group_row(live, conversation, frame)
+            assert client.get(endpoint, query_string=query).json["updates"] is True
+            for override in ({"account_id": "wxid_wrong"}, {"view_id": "missing"}):
+                assert "updates" not in client.get(endpoint, query_string=query | override).json
+            follow = address + "&live_after=" + first + ("&live_stay=1" if stay else "")
+            pending = client.get(follow, headers={"Accept": "application/json"})
+            assert pending.cache_control.no_store and pending.json["state"] == "running"
+            assert latest not in pending.data and b"Synthetic live group row" not in pending.data
+            assert completed[1].wait(3)
+            second, = set(service._tasks) - {first}
+            assert pending.json["task_id"] == second
+            assert b"data-wechat-read-pending" in client.get(follow).data
+            release[1].set()
+            assert _done(service, second)["state"] == "succeeded"
+            assert client.get(follow, headers={"Accept": "application/json"}).json["state"] == "succeeded"
+            refreshed = client.get(follow).data
+            assert b"data-wechat-read-pending" not in refreshed
+            assert (latest in refreshed) is not stay
+            context = BeautifulSoup(refreshed, "html.parser").select_one("[data-wechat-conversation-kind]")
+            if stay:
+                assert not context.has_attr("data-wechat-live-page")
+            else:
+                assert int(context["data-wechat-live-page"]) > 1
+                explicit = address + "&page=" + context["data-wechat-live-page"]
+                assert latest in client.get(explicit).data
+                assert set(service._tasks) == {first, second}
+            _append_live_group_row(live, conversation, 104)
+            # A second request must wait for a newer page, even if the last
+            # verified view can still be served on an ordinary open.
+            again = client.get(address + "&live_after=" + second)
+            assert b"data-wechat-read-pending" in again.data or b"Synthetic live group row 104" in again.data
+    finally:
+        for gate in release:
+            gate.set()
+        app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("source", ("archive", "live"))
+@pytest.mark.parametrize("when", ("during", "ready"))
+def test_group_detail_never_serves_a_result_after_same_path_replacement(session_app, monkeypatch, source, when):
+    from app.core.wechat_archive import wechat_archive_path
+    from app.core.wechat_live_store import LiveStore
+    from tests.test_wechat_resource_timeline import _session
+
+    app, root = session_app
+    conversation = _session(root, kind="group")
+    with closing(LiveStore(root)) as live:
+        row = _append_live_group_row(live, conversation, 1)
+        live_path = live.path
+    path = wechat_archive_path(root) if source == "archive" else live_path
+    address = _live_group_address(conversation)
+    client = app.test_client()
+    service = app.extensions["wechat_browser_read"]
+    completed, release = _block_group_detail_queries(monkeypatch)
+    try:
+        assert b"data-wechat-read-pending" in client.get(address).data
+        assert completed[0].wait(3)
+        first = next(iter(service._tasks))
+        if when == "ready":
+            release[0].set()
+            assert _done(service, first)["state"] == "succeeded"
+            assert row in client.get(address).data
+
+        replacement = path.with_suffix(".replacement")
+        shutil.copy2(path, replacement)
+        os.replace(replacement, path)
+        if when == "during":
+            release[0].set()
+            assert _done(service, first)["state"] == "failed"
+
+        pending = client.get(address)
+        assert pending.status_code == 200
+        assert b"data-wechat-read-pending" in pending.data and row not in pending.data
+        assert completed[1].wait(3)
+        next_task, = set(service._tasks) - {first}
+        release[1].set()
+        assert _done(service, next_task)["state"] == "succeeded"
+        assert row in client.get(address).data
+    finally:
+        for gate in release:
+            gate.set()
+        app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("appended", (False, True), ids=("same-sequence", "with-append"))
+def test_routing_an_older_live_row_invalidates_a_group_page(session_app, monkeypatch, appended):
+    from app.core.wechat_archive import _identifier, wechat_archive_path
+    from app.core.wechat_live_store import LiveStore, session_revision
+    from tests.test_wechat_resource_timeline import _session
+
+    app, root = session_app
+    history = wechat_archive_path(root)
+    conversation = _session(root, kind="group")
+    owner = conversation["account_key"].removeprefix("account:")
+    room = "12345@chatroom"
+    session = "wechat:" + _identifier(conversation["partition_id"], room)
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("UPDATE conversations SET id=?,peer_id=? WHERE id=?", (session, room, conversation["id"]))
+        db.execute("UPDATE messages SET conversation_id=? WHERE conversation_id=?", (session, conversation["id"]))
+    conversation = {**conversation, "id": session, "peer_id": room}
+    address = _live_group_address(conversation)
+    client = app.test_client()
+    service = app.extensions["wechat_browser_read"]
+    completed, release = _block_group_detail_queries(monkeypatch)
+
+    try:
+        with closing(LiveStore(root)) as live:
+            older = _append_live_group_row(live, conversation, 1)
+            with closing(sqlite3.connect(live.path)) as db, db:
+                db.execute("UPDATE events SET conversation_id='' WHERE sequence=1")
+            later = _append_live_group_row(live, conversation, 2)
+            assert session_revision(history, session) == 2
+            assert b"data-wechat-read-pending" in client.get(address).data
+            assert completed[0].wait(3)
+            first = next(iter(service._tasks))
+            release[0].set()
+            assert _done(service, first)["state"] == "succeeded"
+            opened = client.get(address)
+            assert later in opened.data and older not in opened.data
+
+            assert live.route_saved_groups(owner) == 1
+            assert session_revision(history, session) == 2
+            if appended:
+                _append_live_group_row(live, conversation, 3)
+            pending = client.get(address)
+            assert b"data-wechat-read-pending" in pending.data and later not in pending.data
+            assert completed[1].wait(3)
+            next_task, = set(service._tasks) - {first}
+            release[1].set()
+            assert _done(service, next_task)["state"] == "succeeded"
+            recovered = client.get(address)
+            assert older in recovered.data and later in recovered.data
+    finally:
+        for gate in release:
+            gate.set()
+        app.extensions["runtime_shutdown"]()
+
+
 def test_selected_native_resource_failure_retains_refresh_guidance(session_app):
     from tests.test_wechat_resource_timeline import _session
 
@@ -428,6 +872,60 @@ def test_stale_media_projection_opens_only_the_selected_primary_transcript(sessi
         assert history.read_bytes() == before
     finally:
         app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("change", ["snapshot", "name", "member", "proof", "input", "live", "video", "expired"])
+def test_roster_only_refresh_reprojects_the_group_without_reusing_stale_messages(
+    roster_app, monkeypatch, change
+):
+    from app.core import wechat_browser_read as reads
+    from tests.test_wechat_group_rosters import LATE, snapshot
+
+    service = roster_app.app.extensions["wechat_browser_read"]
+    load = service._load_conversation
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return load(*args)
+
+    monkeypatch.setattr(service, "_load_conversation", counted)
+    params = {"session": roster_app.group, "page": 1, "chat_kind": "group"}
+    initial = roster_app.state["snapshot"]
+    roster_app.repository.save(initial)
+    try:
+        _, job = service.acquire(params, wait=False)
+        assert _done(service, job["task_id"])["state"] == "succeeded"
+        original, _ = service.acquire(params)
+        member = initial["members"][0]
+        roster_app.repository.save(snapshot(
+            ("wxid_another" if change == "member" else member["username"],
+             "Renamed" if change == "name" else member["display_name"]),
+            account=roster_app.owner, peer=initial["peer_id"], observed_at=LATE,
+        ))
+        if change == "proof":
+            monkeypatch.setattr(service, "_view_proofs", lambda *_: ("new",))
+        elif change == "input":
+            (roster_app.store / "messaging/wechat/display_names.json").write_text("{}")
+        elif change == "live":
+            from app.core.wechat_live_store import LiveStore
+            with closing(LiveStore(roster_app.store)) as live:
+                _append_live_group_row(live, {"account_key": "account:" + roster_app.owner,
+                    "id": roster_app.group, "peer_id": initial["peer_id"]}, 1)
+        elif change == "video":
+            monkeypatch.setattr(service, "_video_evidence_pin", lambda: ("changed",))
+        elif change == "expired":
+            monkeypatch.setitem(service._tasks[job["task_id"]], "finished", time.monotonic() - reads.RESULT_SECONDS - 1)
+        latest = dict(params, page=sys.maxsize)
+        _, new = service.acquire(latest, wait=False, after_view=job["task_id"])
+        assert new["task_id"] != job["task_id"]
+        assert _done(service, new["task_id"])["state"] == "succeeded"
+        page, _ = service.acquire(latest)
+        assert page.current_session.messaging["group_roster"]["snapshot_count"] == 2
+        assert original.current_session.messaging["group_roster"]["snapshot_count"] == 1
+        assert len(calls) == (1 if change == "snapshot" else 2)
+    finally:
+        roster_app.app.extensions["runtime_shutdown"]()
 
 
 def test_reused_detail_isolates_roster_feedback_and_rechecks_presentation_inputs(roster_app, monkeypatch):

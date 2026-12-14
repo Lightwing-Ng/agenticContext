@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.7.2-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from contextlib import closing
@@ -28,6 +28,7 @@ from app.core.wechat_mac_refresh_source import (
     RefreshIssue,
     RefreshNotice,
     SourceAccountBindingUnavailable,
+    SourceSnapshotChanged,
 )
 from app.web.wechat_refresh_routes import WECHAT_REFRESH_EXTENSION, register_wechat_refresh_routes
 from tests import test_wechat_macos_recovery as fixtures
@@ -241,6 +242,40 @@ def _large_bank_publication(refresh_archive, monkeypatch, *, bank_gib=3, capacit
         service=service, root=root, history=history, packets=packets,
         baseline=baseline, staged=staged, published=published, receipt=receipt,
     )
+
+
+def test_single_refresh_updates_only_its_summary_and_matches_full_staging(
+    bank_archive, monkeypatch
+):
+    fixture = bank_archive
+    service = refresh.WechatMacRefreshService(
+        fixture.root, key_registry=Registry(), platform="darwin"
+    )
+    updated = []
+    compare = bank._stage_comparison_scope
+
+    def observe_updates(connection, output, *args):
+        output.create_function("record_update", 1, updated.append)
+        output.execute(
+            "CREATE TEMP TRIGGER observe_summary AFTER UPDATE OF message_count "
+            "ON main.conversations BEGIN SELECT record_update(NEW.id); END"
+        )
+        return compare(connection, output, *args)
+
+    try:
+        service._publish([fixture.direct], OWNER, bank.FrozenMacBankInputs(fixture.history))
+        reference = fixture.history.with_name("full-staging.sqlite3")
+        bank.stage_mac_recovery_bank(
+            fixture.root, [fixture.group], reference, account_ids=[OWNER],
+            conversation_id=fixture.group_session,
+        )
+        monkeypatch.setattr(bank, "_stage_comparison_scope", observe_updates)
+        service._publish([fixture.group], OWNER, bank.FrozenMacBankInputs(fixture.history))
+    finally:
+        service.shutdown()
+    assert updated == [fixture.group_session]
+    with closing(sqlite3.connect(reference)) as full, closing(sqlite3.connect(fixture.bank_path)) as actual:
+        assert bank._rows_digest(actual) == bank._rows_digest(full)
 
 
 @pytest.mark.parametrize("bank_gib", [3, 12])
@@ -747,6 +782,110 @@ def test_group_refresh_api_updates_member_snapshot_independently_of_new_messages
     assert history.read_bytes() == original_archive
 
 
+def test_live_refresh_finishes_before_bank_verification_and_reuses_only_the_background_job(
+    group_refresh_archive, monkeypatch,
+):
+    root, history, session, records = group_refresh_archive
+    original_history = history.read_bytes()
+    scope = projection.resolve_scope(root, session)
+    verifying, release = Event(), Event()
+    sweeps, stages, snapshots = [], [], []
+    stage = bank.stage_mac_recovery_bank
+
+    def drain(selected, *, check_cancel):
+        check_cancel()
+        assert selected == scope
+        sweeps.append(selected)
+        return True
+
+    def capture(owner, peer, **kwargs):
+        snapshots.append((owner, peer))
+        return snapshot((MEMBER, "Current member"), account=owner, peer=peer, observed_at=LATE)
+
+    def slow_stage(*args, **kwargs):
+        stages.append(kwargs["conversation_id"])
+        verifying.set()
+        assert release.wait(10)
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(roster_source, "roster_source_available", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(roster_source, "capture_group_roster", capture)
+    monkeypatch.setattr(refresh, "read_database", lambda *_args, **_kwargs: _database(scope, records))
+    monkeypatch.setattr(bank, "stage_mac_recovery_bank", slow_stage)
+    service = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(), platform="darwin", durable_status=True,
+        live_capture=SimpleNamespace(sync_conversation=drain),
+    )
+    app = Flask(__name__)
+    app.extensions[WECHAT_REFRESH_EXTENSION] = service
+    blueprint = Blueprint("local_resources", __name__)
+    register_wechat_refresh_routes(blueprint)
+    app.register_blueprint(blueprint)
+    client = app.test_client()
+
+    def click():
+        response = client.post("/api/browser/wechat/refresh", json={"session_id": session})
+        assert response.status_code == 202 and response.cache_control.no_store
+        result = response.json
+        assert result["state"] == "succeeded" and result["incremental"]
+        assert "total" not in result and "added" not in result and OWNER.encode() not in response.data
+        return result
+
+    try:
+        foreground = click()
+        assert foreground["member_snapshot"] == "saved"
+        url = foreground["background_status_url"]
+        assert verifying.wait(5)
+        assert client.get(url).json["phase"] == "checking"
+        assert click()["background_status_url"] == url
+        assert len(sweeps) == 2 and stages == [session] and snapshots == [(OWNER, ROOM)]
+        assert not bank.mac_recovery_bank_path(root).exists()
+        release.set()
+        token = url.rsplit("/", 1)[-1]
+        assert _wait(service, token)["state"] == "succeeded"
+        result = client.get(url).json
+        assert result["added"] > 0 and result["member_snapshot"] == "saved"
+        assert bank.mac_recovery_bank_path(root).exists() and history.read_bytes() == original_history
+        assert service._receipts.read(token)["state"] == "succeeded"
+    finally:
+        release.set()
+        service.shutdown()
+
+
+@pytest.mark.parametrize("synced", [True, False])
+def test_background_failure_or_incomplete_checkpoint_never_claims_verified_history(
+    refresh_archive, monkeypatch, synced,
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    original = history.read_bytes()
+    release, entered = Event(), Event()
+
+    def read(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+
+    monkeypatch.setattr(refresh, "read_database", read)
+    service = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(), platform="darwin",
+        live_capture=SimpleNamespace(sync_conversation=lambda selected, **_: selected == scope and synced),
+    )
+    try:
+        started = service.start(session)
+        assert bool(started.get("incremental")) == synced
+        assert entered.wait(5)
+        token = started["task_id"]
+        assert service.status(token)["state"] == "running"
+        release.set()
+        final = _wait(service, token)
+        assert final["state"] == "failed" and final["partial"]
+        assert history.read_bytes() == original and not bank.mac_recovery_bank_path(root).exists()
+    finally:
+        release.set()
+        service.shutdown()
+
+
 @pytest.mark.parametrize("last_shard", ["valid", "unavailable"])
 def test_sparse_first_shard_does_not_block_independently_bound_later_sources(
     refresh_archive, monkeypatch, last_shard
@@ -787,6 +926,50 @@ def test_sparse_first_shard_does_not_block_independently_bound_later_sources(
     assert history.read_bytes() == before
     assert not list(history.parent.glob(".mac-refresh-*"))
     service.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["stable", "persistent", "cancelled"])
+def test_single_refresh_retries_only_the_changing_shard(
+    refresh_archive, monkeypatch, outcome
+):
+    root, history, session, records = refresh_archive
+    scope = projection.resolve_scope(root, session)
+    service = refresh.WechatMacRefreshService(
+        root, key_registry=Registry(reference_count=2), platform="darwin"
+    )
+    reads = []
+
+    def reader(reference, **_kwargs):
+        reads.append(reference)
+        if len(reads) == 1:
+            return _database(scope, records)
+        if outcome == "persistent" or len(reads) < 4:
+            raise SourceSnapshotChanged("The source changed during the read.")
+        return _database(scope, records, include_target=False)
+
+    def wait_for_retry(_delay):
+        if outcome == "cancelled":
+            service.shutdown(wait=False)
+
+    monkeypatch.setattr(refresh, "read_database", reader)
+    monkeypatch.setattr(service._shutdown, "wait", wait_for_retry)
+    before = history.read_bytes()
+    try:
+        state = _wait(service, service.start(session)["task_id"])
+    finally:
+        service.shutdown()
+    assert reads[0] is not reads[1]
+    assert reads[1:] == [reads[1]] * (1 if outcome == "cancelled" else 3)
+    assert history.read_bytes() == before
+    if outcome != "stable":
+        assert state["state"] == "failed" and state["added"] == 0
+        if outcome == "cancelled":
+            assert state["message"] == RefreshIssue.INTERRUPTED.value
+        assert not bank.mac_recovery_bank_path(root).exists()
+    else:
+        assert state["state"] == "succeeded" and state["parts_completed"] == 2
+        assert (state["added"], state["total"], state["checked"]) == (2, 4, 4)
+        assert bank.mac_recovery_bank_path(root).exists()
 
 
 @pytest.mark.parametrize(

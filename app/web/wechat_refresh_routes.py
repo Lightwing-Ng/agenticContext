@@ -1,6 +1,6 @@
 """Expose account-scoped local WeChat refresh jobs without exposing credentials.
 
-Code version: v1.5.0-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from app.core.storage import (
     classify_wechat_identifier,
     safe_wechat_refresh_progress as safe_progress,
 )
-from app.web.wechat_read_routes import WECHAT_SUMMARY_EXTENSION
+from app.web.wechat_read_routes import WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION
 
 
 WECHAT_REFRESH_EXTENSION = "wechat_mac_refresh"
@@ -69,6 +69,14 @@ def _start_refresh(start, identifier, scope):
     token = started.get("task_id") if isinstance(started, dict) else None
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return _response({"error": "The refresh could not be started."}, 503)
+    if scope == "conversation" and started.get("incremental") is True and started.get("state") == "succeeded":
+        payload = {
+            "state": "succeeded", "incremental": True,
+            "background_status_url": url_for("local_resources.browser_wechat_refresh_status", token=token),
+        }
+        if started.get("member_snapshot") in ("saved", "failed", "unavailable"):
+            payload["member_snapshot"] = started["member_snapshot"]
+        return _response(payload, 202)
     result = {
         "state": "running",
         "status_url": url_for("local_resources.browser_wechat_refresh_status", token=token),
@@ -106,7 +114,14 @@ def register_wechat_refresh_routes(blueprint):
         state = result.get("state") if isinstance(result, dict) else None
         if state not in ("live", "catching_up", "paused", "unavailable"):
             state = "unavailable"
-        return _response({"state": state})
+        payload = {"state": state}
+        token = request.args.get("view_id", "")
+        reader = current_app.extensions.get(WECHAT_READ_EXTENSION)
+        if reader is not None and _TOKEN.fullmatch(token):
+            updates = reader.live_updates(token, account)
+            if updates is not None:
+                payload["updates"] = updates
+        return _response(payload)
 
     @blueprint.post("/api/browser/wechat/refresh")
     def browser_wechat_refresh():

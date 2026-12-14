@@ -1,4 +1,4 @@
-/* Code version: v1.0.0-codex.0 */
+/* Code version: v1.2.1-codex.0 */
 
 (function observeWechatLiveStatus() {
     "use strict";
@@ -8,7 +8,7 @@
     const button = marker.closest("button");
     const originalTitle = button.title;
     const descriptions = {
-        live: "Live capture is up to date.",
+        live: "Live capture is up to date for this account.",
         catching_up: "Live capture is catching up.",
         paused: "Live capture is paused.",
         unavailable: "Live capture is unavailable.",
@@ -16,9 +16,13 @@
     let timer;
     let controller;
 
-    function show(state) {
+    function show(state, changed = false) {
         marker.hidden = state !== "live";
-        const description = descriptions[state] || descriptions.unavailable;
+        let description = descriptions[state] || descriptions.unavailable;
+        if (button.hasAttribute("data-wechat-conversation-refresh") && state === "live") {
+            if (changed) description += " This chat has updates.";
+            description += " Refresh syncs recent messages and recalls first, then checks the full history in the background.";
+        }
         button.setAttribute("aria-description", description);
         if (!button.hasAttribute("aria-busy")) {
             button.title = state === "unavailable" ? originalTitle : originalTitle + " · " + description;
@@ -36,20 +40,22 @@
         if (document.hidden || controller) return;
         const request = new AbortController();
         controller = request;
+        let delay = 10_000;
         const deadline = window.setTimeout(() => request.abort(), 4_000);
         try {
             const response = await fetch(marker.dataset.wechatLiveStatusUrl, {
                 cache: "no-store", signal: request.signal, headers: { Accept: "application/json" },
             });
-            const state = response.ok ? (await response.json()).state : "unavailable";
-            if (controller === request) show(state);
+            const status = response.ok ? await response.json() : { state: "unavailable" };
+            if (status.state === "catching_up") delay = 1_000;
+            if (controller === request) show(status.state, status.updates === true);
         } catch {
             if (controller === request) show("unavailable");
         } finally {
             window.clearTimeout(deadline);
             if (controller === request) {
                 controller = null;
-                timer = window.setTimeout(check, 10_000);
+                timer = window.setTimeout(check, delay);
             }
         }
     }

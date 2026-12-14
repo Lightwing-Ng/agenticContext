@@ -1,6 +1,6 @@
 """Member snapshot actions resolve canonical scope and expose safe observations.
 
-Code version: v1.5.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from copy import deepcopy
@@ -281,6 +281,106 @@ def test_membership_history_uses_scoped_notice_identities_and_links_to_evidence(
         assert source_response.status_code == 302
         location = urlsplit(source_response.headers["Location"])
         assert parse_qs(location.query)["session"] == [fixture.group]
+
+
+def _invitation_interval(fixture, notices, *current, other_account=False, new_stream=False):
+    primary = source(fixture.owner)
+    merge(fixture.store, [primary], [
+        _record(primary, second, text) for second, text in notices
+    ], snapshot="between-rosters")
+    owner = "wxid_other_owner" if other_account else fixture.owner
+    staying = ("wxid_staying", "Staying")
+    fixture.repository.save(snapshot(
+        staying, account=owner, peer=ROOM, observed_at="2026-11-10T17:11:15+08:00",
+    ))
+    after = snapshot(
+        staying, *current, account=owner, peer=ROOM, observed_at="2026-11-10T17:11:45+08:00",
+    )
+    if new_stream:
+        after["source"]["account_directory"] = owner + "_other_device"
+    fixture.repository.save(after)
+    return _membership_history(_detail(fixture).get_data(as_text=True))
+
+
+def _invitation(member, actor=("wxid_host", "Host")):
+    return _membership_template(
+        "$username$ invited $names$ to the group chat.", username=actor, names=member,
+    )
+
+
+def test_repeated_invitations_share_one_row_but_keep_both_source_times(roster_app):
+    member = ("wxid_guest", "Guest")
+    invite = _invitation(member)
+    history = _invitation_interval(roster_app, [(18, invite), (39, invite)], member)
+    row, = re.findall(r'<tr data-wechat-membership-event="joined">(.*?)</tr>', history, re.DOTALL)
+    assert "Newly listed" not in history
+    assert row.count("Invited by Host") == 1
+    assert "17:11:18" in row and "17:11:39" in row
+    assert "2 invitation notices" in row
+    links = set(re.findall(r'href="(/browser/wechat/messages/[^"]+)"', row))
+    assert len(links) == 2
+    for link in links:
+        assert roster_app.client.get(link).status_code == 302
+
+
+@pytest.mark.parametrize("boundary", [
+    "exit", "removed", "different member", "different inviter", "same inviter label", "snapshot",
+])
+def test_distinct_invitation_histories_remain_separate(roster_app, boundary):
+    member = ("wxid_guest", "Guest")
+    other = ("wxid_other", "Guest")
+    first = second = _invitation(member)
+    notices = [(18, first)]
+    if boundary == "exit":
+        notices.append((28, _membership_template("$username$ left the group chat.", username=member)))
+    elif boundary == "removed":
+        notices.append((28, _membership_template(
+            "$username$ removed $names$ from the group chat.", username=("wxid_admin", "Admin"), names=member,
+        )))
+    elif boundary == "different member":
+        second = _invitation(other)
+    elif boundary == "different inviter":
+        second = _invitation(member, ("wxid_else", "Someone else"))
+    elif boundary == "same inviter label":
+        second = _invitation(member, ("wxid_else", "Host"))
+    elif boundary == "snapshot":
+        notices[0] = (13, first)
+    history = _invitation_interval(roster_app, [*notices, (39, second)], member, other)
+    assert history.count('data-wechat-membership-event="joined"') == 2
+    assert "2 invitation notices" not in history
+
+
+def test_join_and_absence_between_captures_show_only_a_bounded_departure(roster_app):
+    member = ("wxid_guest", "Guest")
+    history = _invitation_interval(roster_app, [(18, _invitation(member))])
+    row, = re.findall(r'<tr data-wechat-membership-observation="absent_after_join">(.*?)</tr>', history, re.DOTALL)
+    assert "17:11:18" in row and "17:11:45" in row and "17:11:15" not in row
+    assert "Guest" in row and "wxid_guest" in row
+    assert "Not listed at next snapshot" in row and "Departure time and reason unknown" in row
+    assert "Left voluntarily" not in row and "Removed" not in row
+    assert "Invited by Host" in history and "/browser/wechat/messages/" in row
+
+
+@pytest.mark.parametrize("case", ["other account", "new stream", "no ID", "left", "reported", "before baseline"])
+def test_absence_requires_a_scoped_join_and_no_departure_evidence(roster_app, case):
+    member = ("wxid_guest", "Guest")
+    invite = '"Host" invited "Guest" to the group chat.' if case == "no ID" else _invitation(member)
+    notices = [(12 if case == "before baseline" else 18, invite)]
+    if case == "left":
+        notices.append((22, _membership_template("$username$ left the group chat.", username=member)))
+    if case == "reported":
+        merge(roster_app.store, [source(roster_app.owner)], [_record(
+            source(roster_app.owner), 30,
+            "[退群监测]\n用户: Guest\n群备注: \n微信号: wxid_guest\n退群时间: 2026-11-10 17:11:22",
+            system=False,
+        )], snapshot="departure-report")
+    history = _invitation_interval(
+        roster_app, notices, other_account=case == "other account", new_stream=case == "new stream",
+    )
+    assert "Invited by Host" in history
+    if case == "reported":
+        assert "Reported departure" in history
+    assert "absent_after_join" not in history
 
 
 def test_membership_history_shows_departures_from_older_and_other_account_snapshots(roster_app):

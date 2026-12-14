@@ -1,4 +1,4 @@
-/* Code version: v1.5.1-codex.0 */
+/* Code version: v1.5.2-codex.0 */
 
 (function initializeWechatReadPage() {
     "use strict";
@@ -22,7 +22,9 @@
     const primaryArchivePreview = root.dataset.wechatReadPrimaryPreview === "true";
     const signedAccountPreview = keepAccountPreview && !primaryArchivePreview;
     const accountSearch = root.dataset.wechatAccountSearch === "true";
-    let searchResubscribed = false;
+    const conversation = Boolean(root.closest(".browser-wechat-session"));
+    // A replacement may itself become stale before the matching document reloads.
+    let canFollowOnce = accountSearch || (conversation && window.history.state?.[guardKey]?.url !== originalUrl);
     let stopped = false;
     let reads = 0;
     let statusUrl = root.dataset.statusUrl;
@@ -170,10 +172,12 @@
                     return;
                 }
                 if (snapshot.state === "succeeded") { ready(snapshot); return; }
-                if ((signedAccountPreview || (accountSearch && !searchResubscribed)) && snapshot.state === "failed"
+                if ((signedAccountPreview || canFollowOnce) && snapshot.state === "failed"
                     && snapshot.reason === "source_generation_changed" && retryUrl) {
+                    if (!canReloadCurrentView()) return;
+                    canFollowOnce = false;
+                    if (conversation && copy) copy.textContent = "Saved records changed. Checking this conversation again.";
                     if (!await subscribeToCurrentSource(run)) return;
-                    searchResubscribed = true;
                 } else if (snapshot.state !== "running") {
                     fail(snapshot.message || "Saved records could not be checked. Try again.",
                         keepAccountPreview && snapshot.state === "failed");
@@ -231,6 +235,14 @@
         stopped = false;
         if (resumable) poll();
     });
+    // Older documents can report failure before the first poll. Only the task
+    // status identifies a source change that permits another conversation read.
+    if (root.dataset.state === "failed" && conversation && canFollowOnce && statusUrl && retryUrl) {
+        root.dataset.state = "running";
+        if (title) title.hidden = true;
+        if (retry) retry.hidden = true;
+        resumable = true;
+    }
     if (root.dataset.state === "failed" || !statusUrl) {
         fail(copy?.textContent || "Try loading this view again.", keepAccountPreview);
     }

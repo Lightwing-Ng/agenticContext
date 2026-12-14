@@ -1,6 +1,6 @@
 """Proven cross-source session events preserve original rows and uncertain repeats.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from contextlib import closing
@@ -248,14 +248,16 @@ def test_unique_source_sequence_prefers_ipad_without_local_id_equivalence(event_
     assert events.cache_only_summaries(fixture.repository) == {SESSION: 3}
 
 
-def test_warm_cache_does_not_scan_source_messages(event_store, monkeypatch):
+def test_warm_cache_does_not_scan_source_messages(event_store):
     connection, first = _run(event_store)
-    connection.close()
-    monkeypatch.setattr(
-        events, "_scan", lambda *args: pytest.fail("Warm event cache must not rescan.")
-    )
-    connection, second = _run(event_store)
-    connection.close()
+    with closing(connection):
+        connection.set_authorizer(
+            lambda action, table, *_: sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_READ and table == "messages" else sqlite3.SQLITE_OK
+        )
+        second = events.conversation_events(
+            event_store.repository, connection, SESSION, {"id": SESSION}, "main.messages"
+        )
     assert first == second
 
 

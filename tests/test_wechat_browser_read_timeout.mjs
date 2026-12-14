@@ -1,4 +1,4 @@
-/* Code version: v1.6.1-codex.0 */
+/* Code version: v1.6.2-codex.0 */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -7,7 +7,7 @@ import vm from "node:vm";
 const source = readFileSync(new URL("../app/web/static/wechat-browser-read.js", import.meta.url), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(state, fetch, { preview = false, accountPreview = false, primaryPreview = false, accountRefreshing = false, accountSearch = false, historyState = null } = {}) {
+function fixture(state, fetch, { preview = false, accountPreview = false, primaryPreview = false, accountRefreshing = false, accountSearch = false, conversation = false, historyState = null } = {}) {
     const statusUrl = "/api/browser/wechat/read/synthetic-task-identifier";
     let reloads = 0;
     const location = {
@@ -41,7 +41,8 @@ function fixture(state, fetch, { preview = false, accountPreview = false, primar
             wechatAccountSearch: String(accountSearch),
         },
         querySelector: selector => elements[selector],
-        closest: () => ({ querySelectorAll: () => [placeholder, ...previewNodes] }),
+        closest: selector => selector === ".browser-workspace"
+            ? { querySelectorAll: () => [placeholder, ...previewNodes] } : conversation ? {} : null,
     };
     let now = 0;
     const waits = [];
@@ -313,6 +314,32 @@ test("an actual failure or a primary-only preview does not subscribe to another 
         assert.equal(page.root.dataset.state, "failed");
         assert.ok(!page.retry.hidden && page.previewNodes.every(n => !n.hidden));
     }
+});
+
+test("an initially failed conversation checks its reason and cannot loop across reloads", async () => {
+    const next = "replacement-conversation-0123456789";
+    const statusUrl = "/api/browser/wechat/read/" + next;
+    const calls = [];
+    const fetch = async (url, { method }) => {
+        calls.push(method);
+        const value = method === "POST" ? {
+            task_id: next, generation: 1, state: "running", status_url: statusUrl, retry_url: statusUrl,
+        } : url.endsWith(next) ? {
+            task_id: next, generation: 1, state: "succeeded",
+        } : { task_id: "synthetic-task", generation: 1, state: "failed", reason: "source_generation_changed" };
+        return { ok: true, json: async () => value };
+    };
+    const page = fixture("failed", fetch, { conversation: true });
+    await flush();
+    assert.deepEqual(calls, ["GET", "POST"]);
+    page.waits.shift()();
+    await flush();
+    assert.equal(page.reloads(), 1);
+    const again = fixture("running", fetch, { conversation: true, historyState: page.history.state });
+    await flush();
+    assert.deepEqual(calls, ["GET", "POST", "GET", "GET"]);
+    assert.equal(again.reloads(), 0);
+    assert.equal(again.retry.hidden, false);
 });
 
 test("an account keyword search can outlast its preview and follow one source change", async () => {

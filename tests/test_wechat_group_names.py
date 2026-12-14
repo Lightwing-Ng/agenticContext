@@ -1,11 +1,14 @@
 """Archived group renames follow the original conversation across saved views.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
+from contextlib import closing
 from datetime import datetime
+import sqlite3
 
 from app.core.wechat_archive import wechat_archive_path
+from app.core.wechat_group_names import group_name_projections
 from app.core.wechat_history_browser import query_wechat_history
 from tests.test_wechat_reconcile import merge, record, source
 
@@ -109,3 +112,61 @@ def test_tied_rename_notices_preserve_both_observations_without_choosing_a_title
     history = detail.current_session.messaging["group_name_history"]
     assert history["title"] == ""
     assert {item["title"] for item in history["changes"]} == {"First name", "Other name"}
+
+
+def test_one_group_uses_a_scalar_scope_across_archive_and_live_notices():
+    room = {"id": "selected-room", "peer_id": ROOM, "kind": "group"}
+    other = {"id": "other-room", "peer_id": OTHER_ROOM, "kind": "group"}
+    direct = {"id": "direct", "peer_id": "wxid_peer", "kind": "direct"}
+
+    def notice(session, title, second):
+        stamp = f"2026-11-10T09:11:{second:02d}+00:00"
+        return (
+            session, f"notice-{second}", f'You changed the group name to "{title}"',
+            stamp, stamp, '{"message_type":10000,"text_extraction_kind":"system_text"}',
+            second, '["system_notice"]',
+        )
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE saved (
+                conversation_id TEXT, id TEXT, text TEXT, timestamp_value TEXT,
+                timestamp_label TEXT, provenance TEXT, time_sort INTEGER, quality_flags TEXT
+            );
+            CREATE TEMP TABLE arrivals AS SELECT * FROM saved WHERE 0;
+            CREATE TEMP VIEW layered_names AS
+                SELECT * FROM saved UNION ALL SELECT * FROM arrivals;
+        """)
+        connection.execute(
+            "INSERT INTO saved VALUES(?,?,?,?,?,?,?,?)",
+            notice(room["id"], "Saved name", 1),
+        )
+        connection.executemany(
+            "INSERT INTO arrivals VALUES(?,?,?,?,?,?,?,?)",
+            [
+                notice(room["id"], "Live name", 2),
+                notice(other["id"], "Other name", 3),
+                notice(direct["id"], "Direct text", 4),
+            ],
+        )
+
+        statements = []
+        connection.set_trace_callback(statements.append)
+        single = group_name_projections(connection, "temp.layered_names", [room, direct])
+        (statement,) = statements
+        # A JSON subquery here can prevent scope pushdown through a compound timeline.
+        assert "WHERE m.conversation_id='selected-room'" in statement
+        assert "json_each" not in statement
+        multiple = group_name_projections(
+            connection, "temp.layered_names", [room, other, direct]
+        )
+
+    assert set(single) == {room["id"]}
+    assert set(multiple) == {room["id"], other["id"]}
+    assert multiple[room["id"]] == single[room["id"]]
+    assert single[room["id"]]["title"] == "Live name"
+    assert [change["title"] for change in single[room["id"]]["changes"]] == [
+        "Live name", "Saved name",
+    ]
+    assert multiple[other["id"]]["title"] == "Other name"

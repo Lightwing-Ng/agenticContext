@@ -1,4 +1,4 @@
-/* Code version: v1.20.0-codex.0 */
+/* Code version: v1.21.0-codex.0 */
 
 (function initializeMessagingDisclosures() {
     "use strict";
@@ -268,6 +268,52 @@
     document.fonts?.addEventListener("loadingdone", refreshNaturalWidths);
     alignTimestamps();
 
+    function prepareMembershipHistory(table) {
+        const body = table.parentElement;
+        const count = table.tBodies[0]?.rows.length;
+        if (!count) return;
+        body.tabIndex = 0;
+        body.setAttribute("role", "region");
+        body.setAttribute("aria-label", "Membership records");
+
+        // Keep the source guidance accessible without pushing the newest rows out of view.
+        const notes = document.createElement("details");
+        notes.className = "ui-collapse wechat-membership-notes";
+        const summary = document.createElement("summary");
+        const overview = document.createElement("span");
+        overview.textContent = count.toLocaleString("en-US") + (count === 1 ? " record" : " records");
+        const latest = body.querySelector(".wechat-group-roster > p:has(> time)");
+        if (latest) {
+            overview.append(" · ", ...latest.childNodes);
+            latest.remove();
+        }
+        const label = document.createElement("span");
+        label.textContent = "About";
+        summary.append(overview, label);
+        const guidance = document.createElement("div");
+        guidance.className = "ui-collapse-body";
+        guidance.append(...body.querySelectorAll(":scope > .wechat-group-roster, :scope > .wechat-source-note"));
+        notes.append(summary, guidance);
+        notes.open = window.location.hash === "#wechat_group_roster"
+            || Boolean(guidance.querySelector('[role="status"], [data-wechat-group-roster="invalid"]'));
+        table.before(notes);
+
+        // On short screens, reveal the panel within the conversation without scrolling the transcript.
+        const history = body.parentElement;
+        const resources = history.parentElement;
+        history.addEventListener("toggle", async () => {
+            if (!history.open) return;
+            await Promise.allSettled(history.getAnimations().map(animation => animation.finished));
+            if (!history.open) return;
+            const panel = history.getBoundingClientRect();
+            const area = resources.getBoundingClientRect();
+            const offset = Math.min(panel.bottom - area.bottom, panel.top - area.top);
+            if (offset > 0) resources.scrollTop += Math.ceil(offset);
+        });
+    }
+
+    document.querySelectorAll(".wechat-group-membership-history-table").forEach(prepareMembershipHistory);
+
     const messageWidthTarget = (details) => details.parentElement.matches(".wechat-message")
         ? details.parentElement : null;
     window.SharedDisclosureMotion?.enhance(document, {
@@ -282,7 +328,7 @@
         },
     });
     window.SharedDisclosureMotion?.enhance(document, {
-        selector: "details.wechat-forwarded, details.wechat-group-name-history, details.wechat-group-membership-history",
+        selector: "details.wechat-forwarded, details.wechat-group-name-history, details.wechat-group-membership-history, details.wechat-membership-notes",
         widthTarget: messageWidthTarget,
     });
     document.querySelectorAll(".wechat-message").forEach((card) => {

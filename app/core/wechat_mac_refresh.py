@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.18.0-codex.0
+Code version: v1.19.0-codex.0
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ from .wechat_mac_refresh_source import (
     RefreshNotice,
     SourceAccountBindingUnavailable,
     read_database,
+    read_database_with_retry,
 )
 from .wechat_refresh_receipts import (
     MAX_REFRESH_TASKS as MAX_TASKS,
@@ -190,11 +191,12 @@ class WechatMacRefreshService:
     """Expose metadata availability and explicit account or conversation refreshes."""
 
     def __init__(self, local_store_root, *, key_registry=None, platform=None, durable_status=False,
-                 account_receipt_id=None):
+                 account_receipt_id=None, live_capture=None):
         self.root = Path(local_store_root)
         self.registry = key_registry if key_registry is not None else KeyRegistry()
         self.platform = sys.platform if platform is None else platform
         self._account_receipt_id = account_receipt_id
+        self._live_capture = live_capture
         self._guard = RLock()
         self._tasks = {}
         self._active = None
@@ -227,14 +229,41 @@ class WechatMacRefreshService:
         return roster_source_available(account_id, registry=self.registry)
 
     def start(self, session_id):
-        """Resolve scope server-side and return an opaque token plus safe initial state."""
+        """Drain committed changes and reserve a separate, durable reconciliation."""
         self._check_running()
         scope = resolve_scope(self.root, session_id)
         if self.platform != "darwin":
             raise RefreshNotice(RefreshIssue.UNSUPPORTED_HOST)
         if not self.available(scope.account_id, scope.peer_id, scope.kind):
             raise RefreshNotice(RefreshIssue.CONFIGURATION_UNAVAILABLE)
-        return self._start_scope(scope)
+        if self._live_capture is None or scope.recovery_group:
+            return self._start_scope(scope)
+
+        # The listener alone owns the WAL cursor. Even a repeated click during
+        # a long verification must cross a fresh boundary in every shard.
+        synced = self._live_capture.sync_conversation(scope, check_cancel=self._check_running)
+        self._check_running()
+        if synced is not True:
+            return self._start_scope(scope)
+        if resolve_scope(self.root, session_id) != scope:
+            raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+        started = self._start_scope(scope, incremental=True)
+        token = started["task_id"]
+        # Give the serialized worker a short chance to include a fresh roster
+        # in this view. A queued job still owns its snapshot and final receipt.
+        if scope.kind == "group" and started["phase"] != "queued":
+            with self._guard:
+                task = self._tasks.get(token)
+            if task is not None:
+                task["members_done"].wait(1.0)
+        self._check_running()
+        current = self.status(token)
+        if not current or current["state"] != "running":
+            return started
+        return {
+            "state": "succeeded", "incremental": True, "task_id": token,
+            **({"member_snapshot": current["member_snapshot"]} if "member_snapshot" in current else {}),
+        }
 
     def account_available(self, account_id):
         """Require a canonical archive scope and configured metadata for this Mac."""
@@ -257,7 +286,7 @@ class WechatMacRefreshService:
             raise RefreshNotice(RefreshIssue.ACCOUNT_UNAVAILABLE)
         return self._start_scope(_AccountScope(account_id))
 
-    def _start_scope(self, scope):
+    def _start_scope(self, scope, *, incremental=False):
         with self._guard:
             if self._shutdown.is_set():
                 raise RefreshNotice(RefreshIssue.INTERRUPTED)
@@ -323,6 +352,7 @@ class WechatMacRefreshService:
                     raise
             self._tasks[token] = {
                 "scope": scope, "public": public, "thread": thread, "lease": lease, "slot": slot,
+                "incremental": incremental, "members_done": Event(),
                 "publication_possible": False, "checkpoint_at": time.monotonic(),
             }
             if active:
@@ -399,6 +429,8 @@ class WechatMacRefreshService:
                         task["checkpoint_at"] = now
                         task["publication_possible"] = publication_possible
             task["public"] = state
+            if "member_snapshot" in state or state["state"] != "running":
+                task["members_done"].set()
 
     def _check_running(self):
         if self._shutdown.is_set():
@@ -464,7 +496,8 @@ class WechatMacRefreshService:
                 account_ids=[owner],
                 conversation_id=conversation_id,
                 progress=staged_packet,
-                scope_comparison=conversation_id is None,
+                # Recalculate only packet scopes. Sealing and publication still verify the whole bank.
+                scope_comparison=True,
                 clone_baseline=True,
                 check_cancel=self._check_running,
                 **({"frozen_inputs": baseline} if frozen else {}),
@@ -585,6 +618,10 @@ class WechatMacRefreshService:
                 return
             if resolve_scope(self.root, scope.session_id) != scope:
                 raise RefreshNotice(RefreshIssue.ARCHIVE_CHANGED)
+            early_roster = scope.kind == "group" and self._tasks[token]["incremental"]
+            if early_roster:
+                self._capture_member_snapshot(token, scope)
+                self._update(token, phase="preparing")
             history = wechat_archive_path(self.root)
             baseline = bank.FrozenMacBankInputs(history, self._check_running)
             group_candidate = None
@@ -597,7 +634,7 @@ class WechatMacRefreshService:
                 ).get(scope.peer_id)
                 if group_candidate is None:
                     raise RefreshNotice(RefreshIssue.CONFIGURATION_UNAVAILABLE)
-            if scope.kind == "group":
+            if scope.kind == "group" and not early_roster:
                 self._capture_member_snapshot(token, scope)
             references = self.registry.references(scope.account_id, load_keys=True)
             if not references:
@@ -621,7 +658,12 @@ class WechatMacRefreshService:
                     self._update(
                         token, phase="reading", part_current=ordinal, part_rows_total=0, part_rows_processed=0,
                     )
-                    database = read_database(reference, check_cancel=self._check_running)
+                    database = read_database_with_retry(
+                        reference,
+                        check_cancel=self._check_running,
+                        reader=read_database,
+                        wait=self._shutdown.wait,
+                    )
                     part_exclusions = Counter()
 
                     def count_exclusion(row):

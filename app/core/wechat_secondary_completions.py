@@ -1,6 +1,6 @@
 """Stage and read evidence-checked message completions in one derived SQL catalog.
 
-Code version: v1.5.0-codex.0
+Code version: v1.5.2-codex.0
 
 Original history, resource catalogs, account boundaries, and recovery-bank pins
 remain unchanged. Strategies produce either exact resource-row replacements or
@@ -9,7 +9,7 @@ independently anchored system-notice additions through the same SQL timeline.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
@@ -54,7 +54,7 @@ from .wechat_resource_sender_evidence import (
 from .wechat_text import native_components_text
 
 
-CODE_VERSION = "v1.5.0-codex.0"
+CODE_VERSION = "v1.5.2-codex.0"
 PROOF_VERSION = "v1.0.0-codex.0"
 VERSION = PROOF_VERSION
 FILENAME = "secondary_message_completions.sqlite3"
@@ -79,6 +79,9 @@ COLUMNS = (
 CONVERSATION_COLUMNS = tuple(bank.legacy._CONVERSATION_COLUMNS)
 _SQL = re.compile(r"(?:(?:main|temp)\.)?[A-Za-z_][A-Za-z0-9_]*")
 _CACHE = {}
+_ACTIVE_SELECTIONS = OrderedDict()
+_MAX_SELECTIONS = 8
+_MAX_SELECTION_IDS = 16_384
 _MAX_VALIDATION_GENERATIONS = 128
 _MAX_VALIDATED_SCOPES = 4096
 _VALIDATING = {}
@@ -2687,9 +2690,42 @@ def _summary_boundary(connection, conversation_id, previous_clock, *, newest):
     ).fetchone()
 
 
+def _selection_key(connection, conversation_table, message_table, session, fingerprint, inputs):
+    """Bind a single verified projection to both the archive and temporary SQL layers."""
+    rows = connection.execute(
+        "SELECT c.partition_id,c.account_key,c.peer_id,p.account_id,p.identity_status FROM "
+        + conversation_table + " c JOIN main.partitions p ON p.id=c.partition_id "
+        "WHERE c.id=? AND p.account_key=c.account_key LIMIT 2", (session,),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    partition, account, peer, owner, verified = rows[0]
+    if not owner or not peer or account != "account:" + owner or verified != "Verified archive ID":
+        return None
+    layers = dict(connection.execute(
+        "SELECT name,sql FROM temp.sqlite_master WHERE type='view' ORDER BY name"
+    ))
+    return _sha([fingerprint, inputs, session, partition, account, peer, conversation_table, message_table, layers])
+
+
+def _remember_selection(connection, key, retained_count, projected_count):
+    if not 0 < projected_count <= _MAX_SELECTION_IDS:
+        return
+    ids = tuple(row[0] for row in connection.execute(
+        "SELECT id FROM temp.secondary_completion_active LIMIT ?", (_MAX_SELECTION_IDS + 1,),
+    ))
+    if len(ids) != projected_count or not all(isinstance(i, str) and len(i) <= 128 for i in ids):
+        return
+    with _LOCK:
+        _ACTIVE_SELECTIONS[key] = (ids, retained_count)
+        _ACTIVE_SELECTIONS.move_to_end(key)
+        while len(_ACTIVE_SELECTIONS) > _MAX_SELECTIONS:
+            _ACTIVE_SELECTIONS.popitem(last=False)
+
+
 def attach_secondary_message_completions(
     connection, history_path, conversation_table, message_table, *, conversation_id=None,
-    conversation_ids=None,
+    conversation_ids=None, selection_pin=None,
 ):
     """Apply validated rows in SQL before paging, search, export, or event grouping."""
     history_path = Path(history_path)
@@ -2722,6 +2758,21 @@ def attach_secondary_message_completions(
         attached = {
             row[1]: row[2] for row in connection.execute("PRAGMA database_list")
         }
+        key = saved = None
+        if (
+            selection_pin and conversation_id and scopes == [conversation_id]
+            and "secondary_completions" not in attached
+        ):
+            fingerprint, current_fingerprint = selection_pin
+            if fingerprint and current_fingerprint() == fingerprint:
+                key = _selection_key(
+                    connection, conversation_table, message_table, conversation_id, fingerprint,
+                    (target_identity, pins, relocation),
+                )
+                with _LOCK:
+                    saved = _ACTIVE_SELECTIONS.get(key)
+                    if saved is not None:
+                        _ACTIVE_SELECTIONS.move_to_end(key)
         if "secondary_completions" in attached:
             if Path(attached["secondary_completions"]).absolute() != target.absolute():
                 raise ValueError(
@@ -2738,9 +2789,14 @@ def attach_secondary_message_completions(
         )
         from .wechat_completion_selection import BoundedActiveSelection
 
-        with BoundedActiveSelection(connection, message_table) as active_selection:
-            for scope in scopes:
-                active_selection.insert_browser_active_ids(conversation_id=scope)
+        if saved is None:
+            with BoundedActiveSelection(connection, message_table) as active_selection:
+                for scope in scopes:
+                    active_selection.insert_browser_active_ids(conversation_id=scope)
+        else:
+            connection.executemany(
+                "INSERT INTO temp.secondary_completion_active VALUES(?)", ((i,) for i in saved[0]),
+            )
         connection.execute("DROP VIEW IF EXISTS temp." + MESSAGE_TABLE)
         columns = ",".join('b."' + column + '"' for column in COLUMNS)
         projected = ",".join(
@@ -2772,10 +2828,23 @@ def attach_secondary_message_completions(
             + conversation_table
             + " WHERE 0"
         )
+        # Expose the validated scopes to the conversation index. Otherwise GROUP BY
+        # walks that entire index even when the active set contains a single room.
+        summary_filter = ""
+        summary_args = ()
+        if conversation_ids is not None:
+            summary_filter = " WHERE m.conversation_id IN (SELECT value FROM json_each(?))"
+            summary_args = (_json(scopes),)
         affected = connection.execute(
             "SELECT m.conversation_id,COUNT(*) FROM secondary_completion_active a "
-            "JOIN secondary_completions.messages m ON m.id=a.id GROUP BY m.conversation_id"
+            "JOIN secondary_completions.messages m ON m.id=a.id"
+            + summary_filter + " GROUP BY m.conversation_id",
+            summary_args,
         ).fetchall()
+        if saved is not None and (
+            len(affected) != 1 or tuple(affected[0]) != (conversation_id, len(saved[0]))
+        ):
+            raise ValueError("The active completion IDs no longer match the verified conversation.")
         for identifier, projected_count in affected:
             original = connection.execute(
                 "SELECT * FROM " + conversation_table + " WHERE id=?", (identifier,)
@@ -2785,10 +2854,12 @@ def attach_secondary_message_completions(
                     "A completion cannot create an unverified conversation."
                 )
             values = dict(original)
-            # Count the two disjoint branches of the visible UNION ALL. A count
-            # does not need to decode the provenance for every projected message.
-            retained_count = connection.execute(
-                "SELECT COUNT(*) FROM " + message_table + " b WHERE b.conversation_id=? AND " + retained,
+            # Keep the count outside the compound timeline so its branches can
+            # probe covering indexes. LIMIT -1 OFFSET 0 prevents flattening and
+            # preserves every retained observation, including repeated IDs.
+            retained_count = saved[1] if saved is not None else connection.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM " + message_table
+                + " b WHERE b.conversation_id=? AND " + retained + " LIMIT -1 OFFSET 0)",
                 (identifier,),
             ).fetchone()[0]
             values["message_count"] = retained_count + projected_count
@@ -2817,8 +2888,11 @@ def attach_secondary_message_completions(
         if (
             _identity(target) != target_identity or _pins(history_path) != pins
             or _completion_relocation_identity(history_path) != relocation
+            or (key is not None and current_fingerprint() != fingerprint)
         ):
             raise ValueError("A completion source changed while building the SQL view.")
+        if key is not None and saved is None and len(affected) == 1 and affected[0][0] == conversation_id:
+            _remember_selection(connection, key, retained_count, affected[0][1])
         return CONVERSATION_TABLE, MESSAGE_TABLE, "ready"
     except (
         OSError,
