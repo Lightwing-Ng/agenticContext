@@ -1,6 +1,6 @@
 """Exercise checkpoint atomicity and the normal timeline using synthetic accounts.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from contextlib import closing
@@ -176,7 +176,8 @@ def test_live_overlap_follows_the_selected_archive_projection_and_read_boundary(
         store.publish(fixture.OWNER, shard, {"frame": 1}, [_event("First")])
         boundary = session_read_pin(history, fixture.SESSION)
         store.publish(fixture.OWNER, shard, {"frame": 2}, [_event("Later")])
-    with closing(sqlite3.connect(history)) as connection:
+    # ATTACH inherits URI support from the connection, including on Windows.
+    with closing(sqlite3.connect(history.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         def visible(source):
             table = live_timeline(connection, history, source, scope, read_pin=boundary)
             return list(connection.execute(f"SELECT id,text FROM {table}"))

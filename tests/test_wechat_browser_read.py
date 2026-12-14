@@ -1,6 +1,6 @@
 """Cold pages remain responsive while exact verified results are built once.
 
-Code version: v1.8.5-codex.0
+Code version: v1.8.6-codex.0
 """
 
 from contextlib import closing
@@ -701,6 +701,7 @@ def test_live_updates_are_scoped_and_follow_the_verified_last_page(session_app, 
 @pytest.mark.parametrize("source", ("archive", "live"))
 @pytest.mark.parametrize("when", ("during", "ready"))
 def test_group_detail_never_serves_a_result_after_same_path_replacement(session_app, monkeypatch, source, when):
+    from app.core.owner_only_files import ensure_owner_only
     from app.core.wechat_archive import wechat_archive_path
     from app.core.wechat_live_store import LiveStore
     from tests.test_wechat_resource_timeline import _session
@@ -726,6 +727,9 @@ def test_group_detail_never_serves_a_result_after_same_path_replacement(session_
 
         replacement = path.with_suffix(".replacement")
         shutil.copy2(path, replacement)
+        if source == "live":
+            # copy2 does not preserve the protected Windows ACL of the live database.
+            ensure_owner_only(replacement)
         os.replace(replacement, path)
         if when == "during":
             release[0].set()
