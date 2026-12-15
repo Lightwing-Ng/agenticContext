@@ -1,6 +1,6 @@
 """Journal closed, monotone parser repairs of the same authenticated native row.
 
-Code version: v1.3.2-codex.0
+Code version: v1.3.3-codex.0
 """
 
 from __future__ import annotations
@@ -193,6 +193,56 @@ def _resource_upgrade(old_row, new_row):
     )
 
 
+def _forwarded_references_preserved(old, new, depth=0):
+    """Allow a flat reply to gain the quote carried in its original data item."""
+    if depth > 8 or not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
+        return False
+    for prior, current in zip(old, new, strict=True):
+        if prior == current:
+            continue
+        if prior.get("kind") == current.get("kind") == "forwarded_group":
+            fields = {"text", "text_components"}
+            prior_children = prior.get("text_components")
+            current_children = current.get("text_components")
+            if (
+                not _forwarded_references_preserved(prior_children, current_children, depth + 1)
+                or prior["text"] != wechat_text.native_components_text(prior_children)
+                or current["text"] != wechat_text.native_components_text(current_children)
+                or {key: value for key, value in prior.items() if key not in fields}
+                != {key: value for key, value in current.items() if key not in fields}
+            ):
+                return False
+            continue
+        if (
+            prior.get("kind") != "forwarded_text"
+            or current.get("kind") != "forwarded_quote"
+            or current.get("appmsg_subtype") != 57
+            or "forwarded_refermsgitem" not in current.get("flags", ())
+        ):
+            return False
+        fields = {"appmsg_subtype", "flags", "text_components", "quoted_reference"}
+        expected = {**prior, "kind": "forwarded_quote", "text": current["text"]}
+        if {key: value for key, value in current.items() if key not in fields} != expected:
+            return False
+        reference = current.get("quoted_reference")
+        parts = current.get("text_components")
+        reply = {"kind": "reply_text", "text": prior["text"]}
+        if not isinstance(reference, dict) or not isinstance(parts, list):
+            return False
+        reference_type = reference.get("original_message_type")
+        if (
+            reference_type not in (1, 3)
+            or current["text"] != wechat_text.native_components_text(parts)
+            or parts[:1] != [reply]
+            or reference_type == 1 and (
+                len(parts) != 2 or parts[1].get("kind") != "quoted_text"
+            )
+            or reference_type == 3 and len(parts) != 1
+        ):
+            return False
+    return True
+
+
 def _reason(old_row, new_row):
     old, new = _projection(old_row), _projection(new_row)
     if any(
@@ -213,6 +263,15 @@ def _reason(old_row, new_row):
         and native_quote_card_metadata_extends(old, new)
     ):
         return "quoted_card_metadata_completion"
+    if (
+        old["text_extraction_kind"] == new["text_extraction_kind"] == "forwarded_text"
+        and old.get("appmsg_subtype") == new.get("appmsg_subtype") == 19
+        and old.get("text_components") != new.get("text_components")
+        and {key: value for key, value in old.items() if key not in {"text", "text_components"}}
+        == {key: value for key, value in new.items() if key not in {"text", "text_components"}}
+        and _forwarded_references_preserved(old.get("text_components"), new.get("text_components"))
+    ):
+        return "forwarded_native_reference_completion"
     if (
         old["text_extraction_kind"] == new["text_extraction_kind"] == "forwarded_text"
         and old.get("appmsg_subtype") == new.get("appmsg_subtype") == 19

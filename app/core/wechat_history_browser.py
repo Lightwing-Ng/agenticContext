@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.4-codex.0
+# Code version: v1.52.5-codex.0
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ from .wechat_quoted_contacts import (
     project_native_quoted_contacts,
 )
 from .wechat_quoted_resources import (
+    MACOS_NESTED_IMAGE_BASIS,
     MACOS_NESTED_INLINE_APP_BASIS,
     _inline_app_resource,
     _merge_app_resources,
@@ -341,7 +342,7 @@ def _present_macos_recovery_quotes(items, *, originals=()):
         quote["resource"] = present_resource(resource, None)
     _project_nested_resources(
         items, {}, {}, {}, authenticate_parent=_macos_recovery_receipt, inline_only=True,
-        inline_basis=MACOS_NESTED_INLINE_APP_BASIS,
+        inline_basis=MACOS_NESTED_INLINE_APP_BASIS, image_reference_basis=MACOS_NESTED_IMAGE_BASIS,
     )
 
 

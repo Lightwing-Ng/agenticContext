@@ -1,6 +1,6 @@
 """Present native nontext quote references without opening attachment payloads.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.5-codex.0
 """
 
 from __future__ import annotations
@@ -15,13 +15,14 @@ from .wechat_resources import present_resource, resource_reference
 from .wechat_text import native_components_text
 
 
-VERSION = "v1.2.4-codex.0"
+VERSION = "v1.2.5-codex.0"
 REFERENCE_BASIS = "native_nontext_quote_type_v1"
 ORIGINAL_BASIS = "exact_native_resource_original_v1"
 NESTED_REFERENCE_BASIS = "native_forwarded_nontext_quote_type_v1"
 INLINE_APP_BASIS = "native_inline_quoted_app_card_v1"
 NESTED_INLINE_APP_BASIS = "native_forwarded_inline_quoted_app_card_v1"
 MACOS_NESTED_INLINE_APP_BASIS = "authenticated_macos_forwarded_inline_quoted_app_card_v1"
+MACOS_NESTED_IMAGE_BASIS = "authenticated_macos_forwarded_quoted_image_type_v1"
 MAX_NESTED_ITEMS = 4_096
 MAX_NESTED_DEPTH = 32
 
@@ -201,13 +202,15 @@ def _exact_resource_original(item, by_server, partitions, names, snapshots):
 
 def _project_nested_resources(
     items, partitions, names, snapshots, *, authenticate_parent=None, inline_only=False,
-    inline_basis=NESTED_INLINE_APP_BASIS,
+    inline_basis=NESTED_INLINE_APP_BASIS, image_reference_basis=None,
 ):
     remaining = MAX_NESTED_ITEMS
     source_remaining = MAX_NESTED_ITEMS
     managed_bases = (
         {inline_basis} if inline_only else {NESTED_REFERENCE_BASIS, inline_basis}
     )
+    if image_reference_basis is not None:
+        managed_bases.add(image_reference_basis)
 
     def source_quotes(parent):
         nonlocal source_remaining
@@ -276,10 +279,13 @@ def _project_nested_resources(
             if trusted and components is not None and candidate is not None and component in components:
                 quote, reference, kind = candidate
                 inline = _inline_app_resource(reference)
-                if "resource" not in quote and (inline is not None or not inline_only):
-                    quote["resource_basis"] = (
-                        inline_basis if inline is not None else NESTED_REFERENCE_BASIS
-                    )
+                basis = None if inline_only else NESTED_REFERENCE_BASIS
+                if inline is not None:
+                    basis = inline_basis
+                elif kind == "image" and "forwarded_refermsgitem" in component.get("flags", ()):
+                    basis = image_reference_basis or basis
+                if "resource" not in quote and basis is not None:
+                    quote["resource_basis"] = basis
                     quote["resource"] = present_resource(
                         inline or {"kind": kind, "availability": "metadata_only"}, None
                     )

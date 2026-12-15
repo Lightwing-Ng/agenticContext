@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.20.2-codex.0
+Code version: v1.20.3-codex.0
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.20.2-codex.0"
+CODE_VERSION = "v1.20.3-codex.0"
 WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -2430,7 +2430,8 @@ def _check_integrity(connection):
 
 def _validate_revision_proofs(connection):
     if connection.execute(
-        "SELECT 1 FROM projection_revisions WHERE reason='native_pat_projection' LIMIT 1"
+        "SELECT 1 FROM projection_revisions "
+        "WHERE reason IN ('native_pat_projection','forwarded_native_reference_completion') LIMIT 1"
     ).fetchone():
         reparse.validate(connection)
     else:

@@ -1,6 +1,6 @@
 """Same native bytes may gain bounded semantics without rewriting prior observations.
 
-Code version: v1.3.4-codex.0
+Code version: v1.3.5-codex.0
 """
 
 from contextlib import closing
@@ -17,6 +17,8 @@ from app.core import wechat_macos_reparse as repair
 from app.core import wechat_macos_recovery_revalidation as revalidation
 from app.core.wechat_mac_refresh_projection import _project_message
 from app.core.wechat_archive import WechatArchiveRepository
+from app.core.wechat_history_browser import query_wechat_history
+from app.core.wechat_quoted_resources import MACOS_NESTED_IMAGE_BASIS
 from app.core.wechat_text import native_components_text
 from tests import test_wechat_macos_recovery_bank as fixtures
 
@@ -551,6 +553,105 @@ def test_same_raw_upgrade_preserves_ids_source_occurrences_and_old_projection(
     assert replay["reparsed"] == replay["added"] == 0
     stale = fixtures._publish(fixture, packets=[old], name="replay-old")
     assert stale["reparsed"] == stale["added"] == 0
+    assert _rows(fixture.bank_path, "occurrences") == prior_occurrences
+    assert len(_rows(fixture.bank_path, "projection_revisions")) == 1
+
+
+def test_native_forwarded_quote_replay_keeps_historical_proof_and_presents_image(
+    bank_archive,
+):
+    fixture = bank_archive
+    raw = (
+        "<msg><appmsg><type>19</type><title>Quoted conversation</title>"
+        "<recorditem><recordinfo><datalist>"
+        '<dataitem datatype="1" dataid="text-item"><datadesc>Text reply</datadesc>'
+        "<srcMsgCreateTime>1700000050</srcMsgCreateTime>"
+        "<refermsgitem><type>1</type><content>Original source text</content>"
+        "<svrid>451</svrid><displayname>Earlier speaker</displayname></refermsgitem></dataitem>"
+        '<dataitem datatype="1" dataid="image-item"><datadesc>Image reply</datadesc>'
+        "<srcMsgCreateTime>1700000060</srcMsgCreateTime>"
+        '<refermsgitem><type>3</type><content><![CDATA[<msg><img aeskey="secret"/></msg>]]></content>'
+        "<svrid>452</svrid><displayname>Image sender</displayname></refermsgitem></dataitem>"
+        '<dataitem datatype="1"><datadesc>Preserved neighbor</datadesc></dataitem>'
+        "</datalist></recordinfo></recorditem></appmsg></msg>"
+    )
+    new = {**deepcopy(fixture.group), "messages": [fixtures._message(90, 49, raw=raw)]}
+    old = deepcopy(new)
+    old_message = old["messages"][0]
+    old_native = old_message["native_text"]
+    for component in old_native["text_components"][:2]:
+        component["kind"] = "forwarded_text"
+        component["text"] = component["text_components"][0]["text"]
+        for key in ("appmsg_subtype", "flags", "text_components", "quoted_reference"):
+            del component[key]
+    old_native["text"] = old_message["text"] = native_components_text(
+        old_native["text_components"]
+    )
+
+    def children(message_id):
+        page = query_wechat_history(
+            fixture.root, session=fixture.group_session, persist_event_cache=False
+        )
+        parent = next(item for item in page.items if item.stable_id == message_id)
+        return parent.messaging["forwarded_record"]["items"]
+
+    fixtures._publish(fixture, packets=[old], name="legacy-forwarded-quotes")
+    (prior,) = _rows(fixture.bank_path, "messages")
+    before = fixture.bank_path.read_bytes()
+    prior_occurrences = _rows(fixture.bank_path, "occurrences")
+    prior_sources = _rows(fixture.bank_path, "sources")
+    prior_children = children(prior[0])
+    assert all("quoted_reply" not in child.messaging for child in prior_children)
+
+    candidate, receipt = fixtures._stage(fixture, packets=[new], name="native-forwarded-quotes")
+    assert receipt["reparsed"] == 1
+    assert receipt["added"] == receipt["upgraded"] == receipt["conflicts"] == 0
+    assert fixture.bank_path.read_bytes() == before
+    assert _rows(candidate, "occurrences") == prior_occurrences
+    assert _rows(candidate, "sources") == prior_sources
+    (current,) = _rows(candidate, "messages")
+    assert current[:6] == prior[:6] and current[7:11] == prior[7:11]
+    assert json.loads(current[11])["macos_recovery"] == json.loads(prior[11])[
+        "macos_recovery"
+    ]
+    assert current[6] == (
+        "Text reply\n\nOriginal source text\n\nImage reply\n\nPreserved neighbor"
+    )
+    with closing(sqlite3.connect(candidate)) as connection:
+        reason, prior_row = connection.execute(
+            "SELECT reason,prior_row FROM projection_revisions"
+        ).fetchone()
+        assert reason == "forwarded_native_reference_completion"
+        columns = [
+            column[1] for column in connection.execute("PRAGMA table_info(messages)")
+        ]
+        archived = json.loads(prior_row)
+        assert tuple(archived[column] for column in columns) == prior
+        bank._validate_bank(connection, fixture.history)
+
+    bank.publish_mac_recovery_bank(fixture.root, candidate, receipt)
+    text_reply, image_reply, neighbor = presented = children(prior[0])
+    assert [(child.stable_id, child.last_seen_at) for child in presented] == [
+        (child.stable_id, child.last_seen_at) for child in prior_children
+    ]
+    assert text_reply.last_seen_at and image_reply.last_seen_at
+    assert [child.messaging["display_text"] for child in presented] == [
+        "Text reply", "Image reply", "Preserved neighbor",
+    ]
+    quote = text_reply.messaging["quoted_reply"]
+    assert (quote["speaker"], quote["text"]) == ("Earlier speaker", "Original source text")
+    image = image_reply.messaging["quoted_reply"]
+    assert image["speaker"] == "Image sender"
+    assert image["resource_basis"] == MACOS_NESTED_IMAGE_BASIS
+    assert image["resource"]["kind"] == "image"
+    assert image["resource"]["status"] == "metadata_only"
+    assert not image["resource"]["can_reveal"] and "secret" not in str(image)
+    assert "quoted_reply" not in neighbor.messaging
+
+    for label, packet in (("updated", new), ("original", old)):
+        replay = fixtures._publish(fixture, packets=[packet], name="forwarded-replay-" + label)
+        assert replay["reparsed"] == replay["added"] == replay["conflicts"] == 0
+    assert _rows(fixture.bank_path, "messages") == [current]
     assert _rows(fixture.bank_path, "occurrences") == prior_occurrences
     assert len(_rows(fixture.bank_path, "projection_revisions")) == 1
 
