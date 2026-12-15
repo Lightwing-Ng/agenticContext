@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.20.1-codex.0
+Code version: v1.20.3-codex.0
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.20.1-codex.0"
+CODE_VERSION = "v1.20.3-codex.0"
 WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -1655,7 +1655,7 @@ def _require_baseline_copy(capability, history, candidate, guard, *, allow_rebin
 
 
 @contextmanager
-def _staging_output(candidate, history, baseline_copy, publication_guard, *, cloned=False):
+def _staging_output(candidate, history, baseline_copy, publication_guard, *, cloned=False, check_cancel=None):
     if baseline_copy is None:
         if not cloned:
             flags = (
@@ -1672,7 +1672,13 @@ def _staging_output(candidate, history, baseline_copy, publication_guard, *, clo
             yield output
         return
     cap = _require_baseline_copy(baseline_copy, history, candidate, publication_guard)
-    _no_baseline_copy_handles(candidate)
+    # A same-tick write can preserve the entire metadata pin. Recheck the closed
+    # working copy before granting SQLite write access to the verified baseline.
+    digest, identity = _stable_candidate_sha(
+        candidate, history.with_name("macos_recovery.sqlite3"), owner_only=True, check_cancel=check_cancel,
+    )
+    if identity != cap.identity or digest != cap.file_sha256:
+        raise ValueError("The baseline copy changed before writable reuse.")
     with closing(sqlite3.connect(
         candidate.resolve().as_uri() + "?mode=rw", uri=True, timeout=0,
     )) as output:
@@ -1921,7 +1927,9 @@ def stage_mac_recovery_bank(
     check_at_publication = large and frozen_inputs is not None and clone_baseline and scope_comparison
     with (
         closing(sqlite3.connect(history_uri, uri=True)) as original,
-        _staging_output(candidate, history, baseline_copy, publication_guard, cloned=cloned) as output,
+        _staging_output(
+            candidate, history, baseline_copy, publication_guard, cloned=cloned, check_cancel=check_cancel,
+        ) as output,
         _cancellable_sqlite(output, check_cancel) if check_cancel is not None else nullcontext(),
     ):
         original.row_factory = sqlite3.Row
@@ -2422,7 +2430,8 @@ def _check_integrity(connection):
 
 def _validate_revision_proofs(connection):
     if connection.execute(
-        "SELECT 1 FROM projection_revisions WHERE reason='native_pat_projection' LIMIT 1"
+        "SELECT 1 FROM projection_revisions "
+        "WHERE reason IN ('native_pat_projection','forwarded_native_reference_completion') LIMIT 1"
     ).fetchone():
         reparse.validate(connection)
     else:

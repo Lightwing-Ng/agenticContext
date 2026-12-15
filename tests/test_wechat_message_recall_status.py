@@ -1,6 +1,6 @@
 """Verify recall labels from scoped native evidence independently of display order.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from contextlib import closing
@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 
 from app.core import wechat_message_recall_status as status
+from app.core.wechat_history_browser import query_wechat_history
 from app.core.wechat_live_store import LiveStore
 from app.core.wechat_notice_history import notice_history
 from tests import test_wechat_live_store as source
@@ -210,6 +211,43 @@ def test_published_aliases_replace_one_pair_and_leave_an_unmatched_notice(event_
         unpaired = [row for row in visible.values() if 'recalled a message' in row["text"]]
         assert len(unpaired) == 1 and not unpaired[0].get("is_recalled")
         assert _notice_links(event_store) == {published[10000]: published[1], unpaired[0]["id"]: ""}
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_live_images_keep_the_card_and_only_the_paired_image_gets_a_badge(event_store, explicit):
+    _verified_partition(event_store)
+    with closing(LiveStore(event_store.store)) as store:
+        images = []
+        for offset in range(2):
+            event = source._event("[Image]")
+            message = event["message"]
+            del message["native_text"]
+            message.update(
+                local_id=321 + offset, server_id=str(127 + offset), local_type=3,
+                resource={"kind": "image", "label": "[Image]", "native_time": message["create_time"]},
+            )
+            if offset:
+                message.update(direction="sent", sender_id=OWNER, sender_label=OWNER)
+            images.append(event)
+        literal = source._event("[Image]")
+        literal["message"].update(local_id=323, server_id="129")
+        store.publish(OWNER, SHARD, {"frame": 1}, [*images, literal])
+        notice = _notice(target="127", local=324, server="130") if explicit else _notice()
+        store.publish(OWNER, SHARD, {"frame": 2}, [notice])
+        page = query_wechat_history(event_store.store, session=SESSION, strict_timeline=True)
+        visible = {m.messaging["provenance"].get("server_id"): m for m in page.items
+                   if m.messaging["provenance"].get("live_capture")}
+        assert set(visible) == {"127", "128", "129"}
+        for server in ("127", "128"):
+            context = visible[server].messaging
+            assert context["resource"]["kind"] == "image"
+            assert context["resource"]["label"] == "Image"
+            assert context["resource"]["can_reveal"] is False
+            assert context["is_recalled"] == (server == "127")
+        assert not visible["129"].messaging.get("resource")
+        assert not visible["129"].messaging["is_recalled"]
+        original = visible["127"]
+        assert _notice_links(event_store) == {original.messaging["recalled_notice_ids"][0]: original.stable_id}
 
 
 @pytest.mark.parametrize("duplicate", [False, True])

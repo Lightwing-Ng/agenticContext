@@ -1,6 +1,6 @@
 """Extract known WeChat textual envelopes without opening attachments or rendering HTML.
 
-Code version: v1.11.0-codex.0
+Code version: v1.11.1-codex.0
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ MAX_XML_BYTES = 2 * 1024 * 1024
 MAX_XML_DEPTH = 32
 MAX_XML_NODES = 20_000
 MAX_FORWARD_DEPTH = 8
-PARSER_VERSION = "v1.10.0-codex.0"
+PARSER_VERSION = "v1.11.1-codex.0"
 _XML_DECLARATION = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _CODE = re.compile(r"[0-9]{1,10}")
 _SYSTEM_ROOM_PREFIX = re.compile(r"(?P<room>[0-9]{1,32}@chatroom):[ \t]*(?:\r\n|\n|\r)")
@@ -254,6 +254,48 @@ def _record_root(
     return None
 
 
+def _forwarded_quote_component(quoted, metadata):
+    return {
+        "kind": "forwarded_quote",
+        "text": quoted["text"],
+        "text_components": quoted["text_components"],
+        "quoted_reference": quoted["quoted_reference"],
+        "appmsg_subtype": 57,
+        "flags": quoted["flags"],
+        **metadata,
+    }
+
+
+def _forwarded_item_quote(item, reply, budget):
+    """Read the quote carried directly by a native forwarded text item."""
+    reference = _child(item, "refermsgitem")
+    if (
+        reference is None
+        or reference.attrib
+        or (reference.text or "").strip()
+        or any(node.tag in {"appmsg", "msg"} for node in item)
+    ):
+        return None
+    fields = {field.tag for field in reference}
+    required = {"type", "content", "svrid"}
+    if (
+        len(fields) != len(reference)
+        or not required <= fields <= required | {"displayname", "referdesc"}
+        or any(
+            field.attrib or len(field) or (field.tail or "").strip()
+            for field in reference
+        )
+        or _leaf(reference, "type") not in {"1", "3"}
+        or not _usable(_leaf(reference, "content"))
+        or re.fullmatch(r"[1-9][0-9]{0,19}", _leaf(reference, "svrid")) is None
+    ):
+        return None
+    quoted = _quoted_reply(reply, reference, budget)
+    if quoted is not None:
+        quoted["flags"].append("forwarded_refermsgitem")
+    return quoted
+
+
 def _forward_components(
     root: ElementTree.Element,
     budget: _Budget,
@@ -319,29 +361,18 @@ def _forward_components(
                 )
                 incomplete = True
             elif quoted is not None:
-                components.append(
-                    {
-                        "kind": "forwarded_quote",
-                        "text": quoted["text"],
-                        "text_components": quoted["text_components"],
-                        "quoted_reference": quoted["quoted_reference"],
-                        "appmsg_subtype": 57,
-                        "flags": quoted["flags"],
-                        **metadata,
-                    }
-                )
+                components.append(_forwarded_quote_component(quoted, metadata))
             else:
                 omitted += 1
                 incomplete = True
         elif kind == 1:
             text = _leaf(item, "datadesc")
             if _usable(text):
+                quoted = _forwarded_item_quote(item, text, budget)
                 components.append(
-                    {
-                        "kind": "forwarded_text",
-                        "text": text,
-                        **metadata,
-                    }
+                    _forwarded_quote_component(quoted, metadata)
+                    if quoted is not None
+                    else {"kind": "forwarded_text", "text": text, **metadata}
                 )
         elif kind == 17:
             if depth + budget.forward_depth > MAX_FORWARD_DEPTH:
@@ -481,11 +512,15 @@ def _quoted_app_card(document, appmsg, subtype, reference):
 
 
 def _quoted(appmsg: ElementTree.Element, budget: _Budget) -> dict[str, Any] | None:
+    return _quoted_reply(_leaf(appmsg, "title"), _child(appmsg, "refermsg"), budget)
+
+
+def _quoted_reply(
+    reply: str, reference: ElementTree.Element | None, budget: _Budget
+) -> dict[str, Any] | None:
     components = []
-    reply = _leaf(appmsg, "title")
     if _usable(reply):
         components.append({"kind": "reply_text", "text": reply})
-    reference = _child(appmsg, "refermsg")
     reference_type = _code(_leaf(reference, "type"))
     flags = ["quoted_reply_envelope"]
     metadata = {

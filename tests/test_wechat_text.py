@@ -1,6 +1,6 @@
 """Known text envelopes retain source evidence without accessing media.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from __future__ import annotations
@@ -224,6 +224,77 @@ def test_explicit_quote_inside_forwarding_preserves_roles_and_literal_xml_stays_
     assert literal["kind"] == "forwarded_text" and literal["text"] == quote
     assert file["kind"] == "forwarded_resource" and file["resource_kind"] == "file"
     assert result["text"] == current["text"] + "\n\n" + quote
+
+
+@pytest.mark.parametrize(
+    "message_type,content,quoted_text",
+    [
+        (1, "Earlier &lt;b&gt;literal&lt;/b&gt; text", "Earlier <b>literal</b> text"),
+        (3, '<![CDATA[<msg><img aeskey="secret" cdnthumburl="private"/></msg>]]>', ""),
+    ],
+)
+def test_native_forwarded_text_item_retains_its_direct_quote(
+    message_type, content, quoted_text
+):
+    raw = _forwarded_app(
+        _record(
+            '<dataitem datatype="1" dataid="source-item">'
+            "<sourcename>Reply speaker</sourcename>"
+            f"<refermsgitem><content>{content}</content>"
+            "<svrid>9223372036854775807</svrid><displayname>Quoted speaker</displayname>"
+            f"<type>{message_type}</type><referdesc>Preview only</referdesc></refermsgitem>"
+            "<datadesc>Reply text</datadesc></dataitem>"
+        )
+    )
+    result = extract_wechat_text(49, raw)
+    (quote,) = result["text_components"]
+    assert quote["kind"] == "forwarded_quote"
+    assert quote["flags"][-1] == "forwarded_refermsgitem"
+    assert quote["source_sender_label"] == "Reply speaker"
+    assert quote["source_data_id"] == "source-item"
+    assert quote["forwarded_item_path"] == [1]
+    assert quote["quoted_reference"] == {
+        "original_message_type": message_type,
+        "source_sender_id": "",
+        "source_sender_label": "Quoted speaker",
+        "source_chat_id": "",
+        "source_timestamp": "",
+        "source_ids": {"svrid": "9223372036854775807"},
+    }
+    assert quote["text_components"][0] == {"kind": "reply_text", "text": "Reply text"}
+    if quoted_text:
+        assert quote["text_components"][1] == {
+            "kind": "quoted_text", "text": quoted_text, **quote["quoted_reference"]
+        }
+        assert result["text"] == f"Reply text\n\n{quoted_text}"
+    else:
+        assert len(quote["text_components"]) == 1
+        assert result["text"] == "Reply text"
+    assert all(value not in str(result) for value in ("Preview only", "secret", "private"))
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "<type>1</type><type>3</type><svrid>42</svrid><content>Ambiguous</content>",
+        "<type>1</type><svrid>invalid</svrid><content>Unsupported identity</content>",
+        "<type>1</type><svrid>42</svrid><content><p>Nested</p></content>",
+        "<type>49</type><svrid>42</svrid><content>Unsupported quote</content>",
+    ],
+)
+def test_unrecognized_forwarded_item_reference_keeps_original_reply_text(reference):
+    raw = _forwarded_app(
+        _record(
+            f'<dataitem datatype="1"><refermsgitem>{reference}</refermsgitem>'
+            "<datadesc>Reply text</datadesc></dataitem>"
+        )
+    )
+    result = extract_wechat_text(49, raw)
+    (item,) = result["text_components"]
+    assert result["text"] == item["text"] == "Reply text"
+    assert result["flags"] == ["forwarded_text_only"]
+    assert item["kind"] == "forwarded_text"
+    assert "quoted_reference" not in item
 
 
 def test_nested_forwarded_long_text_remains_exact_without_display_truncation():

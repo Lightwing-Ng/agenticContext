@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.8.0-codex.0
+Code version: v1.8.1-codex.0
 """
 
 from contextlib import closing
@@ -1658,6 +1658,16 @@ def test_global_binding_revalidates_only_known_coordinate_witnesses(
         stored.executescript(
             "CREATE TABLE sources(id TEXT,account_id TEXT,proof TEXT);"
             "CREATE TABLE conversation_proofs(conversation_id TEXT,source_id TEXT,proof TEXT,PRIMARY KEY(conversation_id,source_id));"
+        )
+        # An older shard can have very few entries among thousands of later sources.
+        unrelated = json.dumps({
+            "account_id": OWNER,
+            "account_binding": {"account_directory": native.account_directory},
+            "source": {"database_relative_path": "db_storage/message/message_88.db"},
+        })
+        stored.executemany(
+            "INSERT INTO sources VALUES(?,?,?)",
+            ((f"newer-{n}", OWNER, unrelated) for n in range(4400)),
         )
         # Neither dimension of the shard identity may consume the proof lookup budget.
         for name, source_overrides, binding_overrides in (

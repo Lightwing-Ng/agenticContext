@@ -1,6 +1,6 @@
 """Account and conversation-type filters share desktop and narrow UI contracts.
 
-Code version: v1.9.5-codex.0
+Code version: v1.9.6-codex.0
 """
 
 from __future__ import annotations
@@ -318,6 +318,13 @@ def _assert_conversation_table_controller(page, *, narrow):
         port.evaluate("port => { port.scrollLeft = 0; }")
 
 
+def _dismiss_first_use_guide(page):
+    guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+    if guide.is_visible():
+        guide.get_by_role("button", name="Close key setup", exact=True).click()
+        expect(guide).to_be_hidden()
+
+
 @pytest.fixture(scope="module")
 def wechat_server(tmp_path_factory):
     sandbox = tmp_path_factory.mktemp("wechat-browser")
@@ -411,6 +418,7 @@ def test_group_name_history_dates_align_character_columns(
     try:
         page = context.new_page()
         page.goto(url, wait_until="networkidle")
+        _dismiss_first_use_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
@@ -469,6 +477,7 @@ def test_filters_pagination_and_human_message_variants(
         page.goto(
             wechat_server + "/browser?view=text&source=wechat", wait_until="networkidle"
         )
+        _dismiss_first_use_guide(page)
         expect(page.locator(".wechat-conversation-share")).to_have_count(0)
         badges = page.locator(".wechat-conversation-kind .wechat-kind-badge")
         expect(badges).to_have_count(6)
@@ -511,6 +520,8 @@ def test_filters_pagination_and_human_message_variants(
         _assert_conversation_kind_badges(
             page, ".wechat-conversation-labels .wechat-kind-badge", color_scheme
         )
+        page.wait_for_load_state("domcontentloaded")
+        _dismiss_first_use_guide(page)
         page.get_by_role("link", name="All conversations", exact=True).click()
         if page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true":
             page.locator("#sidebar_toggle").click()
@@ -530,6 +541,7 @@ def test_filters_pagination_and_human_message_variants(
             re.compile(r"account=(?:account%3A|account:)wxid_account_a")
         )
         page.wait_for_load_state("networkidle")
+        _dismiss_first_use_guide(page)
         if (
             width < 600
             and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true"
@@ -556,6 +568,8 @@ def test_filters_pagination_and_human_message_variants(
             )
         page.get_by_role("link", name="Same title", exact=True).click()
         expect(page.locator(".wechat-chat--group")).to_be_visible()
+        # The final transcript can paint before the deferred export menu binds focusin.
+        page.wait_for_load_state("domcontentloaded")
         share = page.get_by_role("link", name="Export conversation as CSV", exact=True)
         expect(share).to_be_visible()
         if width < 600:
@@ -698,6 +712,7 @@ def _open_conversation_back_fixture(
         + "&chat_kind=group&sort=oldest&session_view=1",
         wait_until="networkidle",
     )
+    _dismiss_first_use_guide(page)
     session = page.get_by_role("link", name="Same title", exact=True)
     destination = urlsplit(urljoin(wechat_server, session.get_attribute("href")))
     values = parse_qs(destination.query)
@@ -969,6 +984,7 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
             f"{wechat_server}/browser?view={initial}&source={source}&sort=oldest&page=7",
             wait_until="networkidle",
         )
+        _dismiss_first_use_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") != "true":
             toggle.click()
@@ -1157,6 +1173,7 @@ def test_conversation_back_stays_before_search_within_desktop_toolbar(
             + "&chat_kind=group&sort=newest&session_view=1",
             wait_until="networkidle",
         )
+        _dismiss_first_use_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
@@ -1237,6 +1254,7 @@ def test_partial_message_shadow_does_not_draw_blank_body_below_scrollport(
             + "/browser?view=text&source=wechat&account=account:wxid_account_a&chat_kind=group",
             wait_until="networkidle",
         )
+        _dismiss_first_use_guide(page)
         page.get_by_role("link", name="Same title", exact=True).click()
         # Deferred messaging scripts establish bubble widths before scroll geometry is measured.
         page.wait_for_load_state("domcontentloaded")
@@ -1331,6 +1349,7 @@ def test_exported_group_messages_align_left_with_compact_context(
             + "/browser?view=text&source=wechat&account=source:xlsx-2&chat_kind=group",
             wait_until="networkidle",
         )
+        _dismiss_first_use_guide(page)
         page.get_by_role(
             "link", name="Group Name is not type evidence", exact=True
         ).click()

@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.1-codex.0
+# Code version: v1.52.5-codex.0
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from .wechat_forwarded_authors import WechatForwardedAuthors
 from .wechat_forwarded_original_authors import project_forwarded_original_authors
 from .wechat_forwarded_previews import WechatForwardedPreviews
 from .wechat_html_forwarded_resources import WechatHtmlForwardedResources
+from .wechat_live_store import live_image_reference
 from .wechat_mac_resources import WechatMacResourceResolver
 from .wechat_payment_copy import localize_payment_presentation
 from .wechat_payments import payment_presentation
@@ -47,6 +48,7 @@ from .wechat_quoted_contacts import (
     project_native_quoted_contacts,
 )
 from .wechat_quoted_resources import (
+    MACOS_NESTED_IMAGE_BASIS,
     MACOS_NESTED_INLINE_APP_BASIS,
     _inline_app_resource,
     _merge_app_resources,
@@ -340,7 +342,7 @@ def _present_macos_recovery_quotes(items, *, originals=()):
         quote["resource"] = present_resource(resource, None)
     _project_nested_resources(
         items, {}, {}, {}, authenticate_parent=_macos_recovery_receipt, inline_only=True,
-        inline_basis=MACOS_NESTED_INLINE_APP_BASIS,
+        inline_basis=MACOS_NESTED_INLINE_APP_BASIS, image_reference_basis=MACOS_NESTED_IMAGE_BASIS,
     )
 
 
@@ -1523,6 +1525,10 @@ def query_wechat_history(
         )
 
     current = conversation(result["current"]) if result["current"] else None
+    if current and current.messaging.get("kind") == "group":
+        from .wechat_sender_overlay import resolve_group_senders
+
+        result = {**result, "messages": resolve_group_senders(local_store_root, result["messages"])}
     roster_names = _group_roster_names(current.messaging if current else None, display_names)
     source_snapshots = result.get("source_snapshots", {})
     context_evidence = WechatContextEvidence(local_store_root).project(
@@ -1600,6 +1606,8 @@ def query_wechat_history(
         reference = resource_reference(
             provenance, metadata["account_id"], metadata["peer_id"]
         )
+        if reference is None and isinstance(provenance, dict) and "live_capture" in provenance:
+            reference = live_image_reference(row, provenance, metadata["account_id"], metadata["peer_id"])
         if reference is not None:
             if fields := row.get("retained_app_card_fields"):
                 reference = {**reference, **fields}
@@ -1664,10 +1672,13 @@ def query_wechat_history(
         if observations:
             metadata["source_observations"] = observations
         owner = metadata["account_id"]
+        sender_partition = row.get("_direct_sender_partition", metadata["partition_id"])
+        if sender_partition != metadata["partition_id"] and "live_capture" in provenance:
+            metadata["source_label"] = metadata["source_file"] = "WeChat for Mac live capture"
         native_owner = (
             isinstance(owner, str)
             and bool(owner)
-            and metadata["partition_id"]
+            and sender_partition
             == "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
         )
         metadata["sender_identifier_namespace"] = (
@@ -1685,7 +1696,7 @@ def query_wechat_history(
                 "conversation_id": row["conversation_id"],
                 "sender_id": metadata["sender_id"],
                 "sender_label": row["sender_label"],
-                "source_id": metadata["partition_id"],
+                "source_id": sender_partition,
                 "source_snapshot_id": metadata.get("source_snapshot_id", ""),
                 "account_id": metadata["account_id"],
                 "peer_id": metadata["peer_id"],
@@ -1780,11 +1791,20 @@ def query_wechat_history(
                         "resolution_reason": "verified_conversation_event_sources",
                     }
                     break
+        # Preserve the selected archive in Source details. A proven Mac row
+        # can use its account's native contact scope for display names only.
+        sender_context = item.messaging
+        partition = requests_by_id[item.stable_id]["source_id"]
+        if partition != sender_context["partition_id"]:
+            sender_account = next(row for row in account_rows if row["partition_id"] == partition)
+            sender_context = {
+                **sender_context, "partition_id": partition, "identity_status": sender_account["identity_status"],
+            }
         name = display_names.contact_name(contact)
         name_source = "local_user_preference"
         if not name:
             name = display_names.owner_message_name(
-                contact, item.messaging, verified_accounts=account_rows
+                contact, sender_context, verified_accounts=account_rows
             )
             name_source = "verified_native_account_alias"
         if (
@@ -1832,11 +1852,11 @@ def query_wechat_history(
                     if item.messaging.get("resource") else ""
                 )
                 direct_peer = item.role == "received" and _is_exact_direct_peer(
-                    display_names, item.messaging, contact, sender
+                    display_names, sender_context, contact, sender
                 )
                 if not profile_name and (item.messaging["kind"] == "group" or direct_peer):
                     profile_name = _scoped_native_profile_name(
-                        contact_repository, display_names, contact, sender, item.messaging, scoped_profiles,
+                        contact_repository, display_names, contact, sender, sender_context, scoped_profiles,
                         allow_remark=direct_peer,
                     )
                 if profile_name:

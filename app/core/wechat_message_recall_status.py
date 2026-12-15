@@ -1,6 +1,6 @@
 """Collapse exactly paired recall notifications in the displayed message stream.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from collections import defaultdict
@@ -9,9 +9,14 @@ import hashlib
 import json
 
 from .wechat_archived_recall_status import archived_recall_pairs, cached_recall_pairs
-from .wechat_live_store import _TABLE
+from .wechat_live_store import _TABLE, live_event_source
 from .wechat_recall_notices import recall_notice
 from .wechat_recall_originals import _readable, retained_recall_originals
+
+
+def _indexed_source(connection):
+    source = live_event_source(connection)
+    return source + " INDEXED BY live_server" if source == "live_capture.events" else source
 
 
 def _row_coordinate(row, proof):
@@ -35,7 +40,7 @@ def _explicit_pairs(connection, archive, timeline, conversation, verified_events
     targets = sorted({notice["target_server_id"] for notice in notices})
     digest = hashlib.sha256(json.dumps(notices, sort_keys=True).encode())
     for row in connection.execute(
-        "SELECT id,provenance FROM live_capture.events INDEXED BY live_server "
+        f"SELECT id,provenance FROM {_indexed_source(connection)} "
         "WHERE account=? AND peer=? AND conversation_id=? AND sequence<=? "
         "AND server IN (SELECT value FROM json_each(?)) ORDER BY server,id",
         (*scope, json.dumps(targets)),
@@ -68,10 +73,10 @@ def _live_pairs(connection, archive, timeline, conversation, verified_events, *,
     if (owner, peer, session) != (conversation["account_id"], conversation["peer_id"], conversation["id"]):
         return {}
     scope = (owner, peer, session, revision)
-    query = "SELECT id,sequence,server,text,provenance FROM live_capture.events "
+    query = "SELECT id,sequence,server,text,provenance FROM "
     scope_filter = "WHERE account=? AND peer=? AND conversation_id=? AND sequence<=? "
-    by_server = query + "INDEXED BY live_server " + scope_filter + "AND server IN (SELECT value FROM json_each(?)) "
-    notices, params = query + scope_filter, scope
+    by_server = query + _indexed_source(connection) + " " + scope_filter + "AND server IN (SELECT value FROM json_each(?)) "
+    notices, params = query + live_event_source(connection) + " " + scope_filter, scope
     if replacement_servers is not None:
         notices, params = by_server, (*scope, json.dumps(sorted(replacement_servers)))
     explicit = []
@@ -96,7 +101,7 @@ def _live_pairs(connection, archive, timeline, conversation, verified_events, *,
         for row in connection.execute(by_server, args):
             proof = json.loads(row["provenance"])
             if proof["message_type"] not in (10000, 10002) and proof["text_extraction_kind"] != "system_text":
-                identifier = row["id"] if _readable(row, proof) else None
+                identifier = row["id"] if _readable(row, proof, owner=owner, peer=peer) else None
                 originals[_row_coordinate(row, proof)].append(
                     (row["sequence"], proof["live_capture"]["commit_id"], identifier)
                 )
@@ -116,7 +121,7 @@ def _visible_live_ids(connection, upstream, session, identifiers):
         by_value = defaultdict(list)
         for row in connection.execute(
             "SELECT id,server,time_sort,text,json_extract(provenance,'$.message_type') "
-            f"FROM live_capture.events WHERE id IN ({marks}) AND conversation_id=?", (*batch, session)
+            f"FROM {live_event_source(connection)} WHERE id IN ({marks}) AND conversation_id=?", (*batch, session)
         ):
             by_value[(row[1], row[2], row[3], row[4])].append(row[0])
         if not by_value:

@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.10.1-codex.0
+# Code version: v1.10.2-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -43,6 +43,7 @@ from ..shadow_backup import (
 )
 
 _LAZY_EXPORTS = {
+    "wechat_card_types": frozenset({"card_type_hints"}),
     "wechat_notice_history": frozenset({"NoticeHistoryChanged", "NoticeSourcesPending", "notice_history"}),
     "wechat_browser_read": frozenset({"WechatBrowserReadService", "WechatReadSourceChanged"}),
     "wechat_contact_analysis": frozenset({

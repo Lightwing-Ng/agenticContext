@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.30.1-codex.0
+# Code version: v1.30.3-codex.0
 
 from __future__ import annotations
 
@@ -233,7 +233,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     from app.web import wechat_key_guide
     from app.core.storage import (
         ACCOUNT_SUMMARY_KINDS, WechatBrowserReadService, WechatMacRefreshService, WechatReadSourceChanged,
-        account_summary_page_pin, account_summary_pin, read_account_summary, read_primary_account_summary,
+        account_summary_page_pin, account_summary_pin, card_type_hints, read_account_summary, read_primary_account_summary,
     )
     from app.web.wechat_read_routes import (
         WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
@@ -303,6 +303,8 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     from app.web.wechat_group_roster_routes import register_wechat_group_roster_routes
 
     register_wechat_group_roster_routes(blueprint, root)
+
+    app.template_global("wechat_card_types")(partial(card_type_hints, root))
     app.template_global("browser_media_url")(browser_media_url)
     app.template_global("wechat_contact_analysis_url")(wechat_contact_analysis_url)
 

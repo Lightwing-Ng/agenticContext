@@ -1,6 +1,6 @@
 """Resolve explicit recall targets to readable originals on the accepted timeline.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import json
 import re
 
 from .wechat_group_membership import _verified_account
+from .wechat_live_store import has_direct_projection, live_event_source
 
 
 _MAX_EVENTS = 1000
@@ -35,7 +36,7 @@ def _candidate_ids(connection, owner, peer, session, servers):
     ids = set()
     if any(r[1] == "live_capture" for r in connection.execute("PRAGMA database_list")):
         ids.update(row[0] for row in connection.execute(
-            "SELECT id FROM live_capture.events WHERE account=? AND peer=? AND conversation_id=? AND server"
+            f"SELECT id FROM {live_event_source(connection)} WHERE account=? AND peer=? AND conversation_id=? AND server"
             + lookup + " LIMIT ?", (owner, peer, session, targets, _MAX_CANDIDATES + 1),
         ))
     if "macos_recovery_bank_validated" in temp_names:
@@ -56,7 +57,8 @@ def _candidate_ids(connection, owner, peer, session, servers):
     return ids if len(ids) <= _MAX_CANDIDATES else set()
 
 
-def _readable(row, proof):
+def _readable(row, proof, *, owner, peer):
+    from .wechat_live_store import live_image_reference
     from .wechat_reconcile import _APP_TEXT_KINDS
 
     kind = proof.get("text_extraction_kind")
@@ -65,6 +67,8 @@ def _readable(row, proof):
         return False
     if message_type == 1 and kind == "plain_text":
         return True
+    if message_type == 3:
+        return live_image_reference(row, proof, owner, peer) is not None
     if message_type == 49 and kind in _APP_TEXT_KINDS:
         return True
     # Generic labels and missing media contain no original text. A retained
@@ -81,7 +85,7 @@ def _verified_source(connection, row, proof, conversation, partition, snapshots)
         if not any(r[1] == "live_capture" for r in connection.execute("PRAGMA database_list")):
             return False
         return connection.execute(
-            "SELECT 1 FROM live_capture.events WHERE id=? AND account=? AND peer=? "
+            f"SELECT 1 FROM {live_event_source(connection)} WHERE id=? AND account=? AND peer=? "
             "AND conversation_id=? AND server=? AND provenance=? AND text=?",
             (row["id"], owner, peer, conversation["id"], proof.get("server_id"),
              row["provenance"], row["text"]),
@@ -144,6 +148,8 @@ def retained_recall_originals(connection, message_table, conversation, recalls):
         raise ValueError("Recall originals require a validated timeline table.")
     conversation = dict(conversation)
     owner = _verified_account(conversation)
+    if not owner and message_table == "temp.live_timeline" and has_direct_projection(connection):
+        owner = conversation.get("account_id")
     if not owner or not conversation.get("peer_id") or len(recalls) > _MAX_EVENTS:
         return {}
     from .wechat_mac_refresh_projection import is_native_server_id
@@ -192,7 +198,8 @@ def retained_recall_originals(connection, message_table, conversation, recalls):
                 or not _verified_source(connection, row, proof, conversation, partition, snapshots)
             ):
                 continue
-            matches[server].append(row["id"] if _readable(row, proof) else None)
+            readable = _readable(row, proof, owner=owner, peer=conversation["peer_id"])
+            matches[server].append(row["id"] if readable else None)
     return {
         notice: matches[server][0] for notice, server in targets.items()
         if len(matches[server]) == 1 and matches[server][0] is not None

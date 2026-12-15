@@ -1,4 +1,5 @@
-{# Code version: v1.56.3-codex.0 #}
+{# Code version: v1.56.5-codex.0 #}
+{% set card_types = wechat_card_types(text_page.items) if wechat_card_types is defined and text_page and text_page.items else {} %}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
 {% from "_wechat_display_name.html" import display_name as render_display_name %}
@@ -116,6 +117,8 @@
     <hr class="wechat-quote-separator" aria-hidden="true">
     {% endif %}
     {% set speaker_label = context.viewer_display_name or message.author_label %}
+    {% set card_type = card_types.get(message.stable_id) if not embedded else none %}
+    {% if card_type %}{% set speaker_label = card_type.label %}{% endif %}
     {% set contact = context.contact or {} %}
     {% set probable_label = context.probable_video_sender.label if context.probable_video_sender
         and not context.sender_id and (not speaker_label or speaker_label == 'Unknown sender')
@@ -123,7 +126,7 @@
     <details class="ui-collapse wechat-provenance">
         <summary aria-label="Source details">
             <span class="browser-chat-message-header wechat-message-header{% if recalled %} wechat-message-header--recalled{% endif %}">
-                {% set contact_url = wechat_contact_analysis_url(contact, key) if not probable_label and wechat_contact_analysis_url is defined and contact.get('registry_persisted', true) else '' %}
+                {% set contact_url = wechat_contact_analysis_url(contact, key) if not probable_label and not card_type and wechat_contact_analysis_url is defined and contact.get('registry_persisted', true) else '' %}
                 {% set speaker_tag = 'a' if contact_url else 'span' %}
                 <{{ speaker_tag }} class="wechat-speaker{% if contact_url %} wechat-contact-link{% endif %}" id="wechat_sender_{{ key }}"{% if contact_url %} href="{{ contact_url }}" data-wechat-contact-link title="Analyze contact"
                     data-wait-navigation data-wait-title="Loading messages"
@@ -138,6 +141,9 @@
                 <dt>Source account</dt><dd>{{ context.account_id or 'Unconfirmed; this source stays separate' }}</dd>
                 {% if context.viewer_display_name %}<dt>Source display name</dt><dd>{{ message.author_label }}</dd>{% endif %}
                 <dt>Archive</dt><dd>{{ context.source_file }}</dd>
+                {% if card_type %}
+                <dt>Message type</dt><dd>{{ card_type.label }} · {{ card_type.source }} app subtype {{ card_type.subtype }}</dd>
+                {% endif %}
                 {% set card_witness = context.provenance.native_card_witness|default({}) %}
                 {% if card_witness.indexed_display_text %}
                 <dt>iPad search index</dt><dd>{{ card_witness.indexed_display_text }}</dd>
@@ -213,7 +219,16 @@
     {% elif context.payment %}
     {{ payment_card(context.payment, display_text) }}
     {% elif context.resource %}
+    {% if card_type %}
+    {% set limitation = 'Participants and original text unavailable.' if card_type.subtype == 62 else 'Sender and original content unavailable.' %}
+    {% if context.resource.can_reveal %}
+    {{ resource_card(dict(context.resource, label=limitation, status_label='Local folder only' if context.resource.status == 'folder' else context.resource.status_label), message.stable_id) }}
+    {% else %}
+    <span class="wechat-source-note">{{ limitation }}</span>
+    {% endif %}
+    {% else %}
     {{ resource_card(context.resource, message.stable_id, embedded) }}
+    {% endif %}
     {% if indexed_card.indexed_display_text and context.provenance.resource_reference.app_subtype|default('') == '4' and indexed_card.indexed_display_text != context.resource.label %}
     <small class="wechat-source-note">iPad search index</small>
     <div class="wechat-message-text" lang="zh-CN">{{ indexed_card.indexed_display_text }}</div>

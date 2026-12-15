@@ -1,6 +1,6 @@
 """Detached runner for one durable Secure MCP Tunnel verification job.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 
 ``TunnelCheckStore`` launches this file directly with ``python -I`` so the runner
 imports nothing from the application and cannot change the checked project's
@@ -186,7 +186,6 @@ def run(job_dir: Path) -> int:
     spec["job_dir"] = str(job_dir)
     argv = [str(part) for part in spec["argv"]]
     timeout_seconds = float(spec["timeout_seconds"])
-    log = _BoundedLog(job_dir / "output.log", int(spec["max_output_bytes"]))
     stop_requested = threading.Event()
 
     def request_stop(_signum: int, _frame: Any) -> None:
@@ -195,6 +194,8 @@ def run(job_dir: Path) -> int:
     signal.signal(signal.SIGTERM, request_stop)
     if os.name == "nt" and hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, request_stop)
+    # TunnelCheckStore.stop treats the log as the signal-handler readiness marker.
+    log = _BoundedLog(job_dir / "output.log", int(spec["max_output_bytes"]))
     group_options: dict[str, Any] = (
         {"start_new_session": True}
         if os.name == "posix"

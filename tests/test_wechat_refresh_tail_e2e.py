@@ -1,6 +1,6 @@
 """A completed refresh follows new messages after the verified conversation reloads.
 
-Code version: v1.4.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from __future__ import annotations
@@ -182,6 +182,8 @@ def test_refresh_restores_the_result_after_the_saved_view_is_ready(
                 const port = element.closest('[data-chat-scrollport]');
                 return port.scrollHeight - port.clientHeight - port.scrollTop > 100;
             }""")
+        # The banner can render before the deferred read script clears its reload guard.
+        page.wait_for_load_state("domcontentloaded")
         assert page.evaluate("history.state") == {"unrelated": "preserved"}
         if requested_page == "1" and not follows_latest:
             pages = page.get_by_role("navigation", name="Message pages")

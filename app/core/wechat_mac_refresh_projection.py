@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.15.1-codex.0
+Code version: v1.15.2-codex.0
 """
 
 from __future__ import annotations
@@ -847,17 +847,18 @@ def _stored_witnesses(local_store_root, scope, source, directory, check_cancel):
             return int(operations > 100)
 
         stored.set_progress_handler(bounded_query, 1_000)
-        # Proofs for other shards must not consume the stored-witness limit.
+        # Reject other shards before extracting account metadata. SQLite can
+        # short-circuit WHEN conditions, keeping sparse shards within the scan budget.
         matching_proof = (
             "CASE WHEN length(CAST(proof AS BLOB)) <= ? THEN "
-            "CASE WHEN json_valid(proof) THEN "
-            "json_extract(proof,'$.account_id')=? AND "
+            "CASE WHEN json_valid(proof) THEN CASE WHEN "
+            "json_extract(proof,'$.source.database_relative_path')=? AND "
             "json_extract(proof,'$.account_binding.account_directory')=? AND "
-            "json_extract(proof,'$.source.database_relative_path')=? END END"
+            "json_extract(proof,'$.account_id')=? THEN 1 END END END"
         )
         source_parameters = (
-            _MAX_STORED_WITNESS_PROOF_BYTES, scope.account_id, directory,
-            source["database_relative_path"],
+            _MAX_STORED_WITNESS_PROOF_BYTES, source["database_relative_path"],
+            directory, scope.account_id,
         )
         queries = (
             (

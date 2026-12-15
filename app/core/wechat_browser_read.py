@@ -1,6 +1,6 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.11.4-codex.0
+Code version: v1.11.5-codex.0
 """
 
 from collections import OrderedDict, deque
@@ -122,6 +122,7 @@ class WechatBrowserReadService:
         from .wechat_archive_relocation import FILENAME, receipt_identity
         from .wechat_browser_snapshot import _code_fingerprint
         from .wechat_conversation_events import _inputs
+        from .wechat_sender_overlay import FILENAME as sender_filename
 
         repository = WechatArchiveRepository(self.root)
         if repository.path.exists():
@@ -148,7 +149,11 @@ class WechatBrowserReadService:
                 relocation = receipt_identity(repository.path)
                 if relocation is not None:
                     inputs[str(relocation_path)] = relocation
-            if str(relocation_path) in inputs or str(base.resolve() / FILENAME) in inputs:
+            sender_path = signing_path.with_name(sender_filename)
+            sender_state = _state(sender_path)
+            if sender_state:
+                inputs[str(sender_path)] = sender_state
+            if sender_state or str(relocation_path) in inputs or str(base.resolve() / FILENAME) in inputs:
                 inputs[str(signing_path)] = _state(signing_path)
             return inputs
 
