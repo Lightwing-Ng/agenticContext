@@ -1,12 +1,13 @@
 """Present native nontext quote references without opening attachment payloads.
 
-Code version: v1.2.5-codex.0
+Code version: v1.2.6-codex.0
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 
+from .wechat_live_store import matches_live_message
 from .wechat_quote_padding import MAX_PAGE_ITEMS, _HEX, _key, _proof, _server
 from .wechat_quoted_contacts import _exact_original_quoted_author, _native_quote
 from .wechat_reconcile import native_text_metadata, validate_quoted_app_card_metadata
@@ -15,9 +16,10 @@ from .wechat_resources import present_resource, resource_reference
 from .wechat_text import native_components_text
 
 
-VERSION = "v1.2.5-codex.0"
+VERSION = "v1.2.6-codex.0"
 REFERENCE_BASIS = "native_nontext_quote_type_v1"
 ORIGINAL_BASIS = "exact_native_resource_original_v1"
+LIVE_IMAGE_BASIS = "live_quoted_image_type_v1"
 NESTED_REFERENCE_BASIS = "native_forwarded_nontext_quote_type_v1"
 INLINE_APP_BASIS = "native_inline_quoted_app_card_v1"
 NESTED_INLINE_APP_BASIS = "native_forwarded_inline_quoted_app_card_v1"
@@ -338,6 +340,7 @@ def project_native_quoted_resources(
         if isinstance(quote, dict) and quote.get("resource_basis") in {
             REFERENCE_BASIS,
             ORIGINAL_BASIS,
+            LIVE_IMAGE_BASIS,
             INLINE_APP_BASIS,
         }:
             for field in ("resource", "resource_basis", "resource_original"):
@@ -348,6 +351,19 @@ def project_native_quoted_resources(
         quote, reference, kind = candidate
         current = _proof(item, partitions, display_names, source_snapshots)
         if current is None:
+            # A Live reply has no archive snapshot. Its typed reference can
+            # describe a photo without proving a link to any particular file.
+            ctx = item.messaging
+            proof = ctx["provenance"]
+            target = reference.get("source_ids", {}).get("svrid")
+            if (
+                kind == "image" and _server(target) and target != proof.get("server_id")
+                and matches_live_message(
+                    item.stable_id, item.content_text, proof, ctx.get("account_id"), ctx.get("peer_id"), 49,
+                )
+            ):
+                quote["resource_basis"] = LIVE_IMAGE_BASIS
+                quote["resource"] = present_resource({"kind": "image", "availability": "metadata_only"}, None)
             continue
         resource = {
             "kind": kind,

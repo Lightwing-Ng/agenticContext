@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.5.1-codex.0
+Code version: v1.5.2-codex.0
 """
 
 from contextlib import closing
@@ -98,24 +98,33 @@ def _event_id(owner, peer, server, message_type, recall, text):
     return hashlib.sha256(("wechat-live-v1\0" + _json(key)).encode()).hexdigest()
 
 
-def live_image_reference(row, proof, owner, peer):
-    """Bind historical and incoming Live image metadata to the original scoped event."""
+def matches_live_message(identifier, text, proof, owner, peer, message_type):
+    """Check a non-recall Live event against the same identity used by the writer."""
     from .wechat_mac_refresh_projection import is_native_server_id
 
-    resource = proof.get("resource_reference")
     capture = proof.get("live_capture")
     server = proof.get("server_id")
     epoch = proof.get("unix_timestamp")
+    return (
+        isinstance(owner, str) and bool(owner) and isinstance(peer, str) and bool(peer)
+        and is_native_server_id(server) and proof.get("message_type") == message_type
+        and type(epoch) is int and epoch > 0
+        and isinstance(capture, dict) and type(capture.get("local_id")) is int
+        and capture["local_id"] > 0 and bool(capture.get("shard")) and bool(capture.get("commit_id"))
+        and identifier == _event_id(owner, peer, server, message_type, False, text)
+    )
+
+
+def live_image_reference(row, proof, owner, peer):
+    """Bind historical and incoming Live image metadata to the original scoped event."""
+    resource = proof.get("resource_reference")
     if (
-        not owner or not peer or not is_native_server_id(server)
-        or proof.get("message_type") != 3 or proof.get("text_extraction_kind") != "resource_placeholder"
+        proof.get("text_extraction_kind") != "resource_placeholder"
         or not isinstance(resource, dict) or resource.get("kind") != "image"
         or resource.get("availability") != "metadata_only"
         or resource.get("account_id", owner) != owner or resource.get("peer_id", peer) != peer
-        or type(epoch) is not int or epoch <= 0 or resource.get("native_time") != epoch
-        or not isinstance(capture, dict) or type(capture.get("local_id")) is not int
-        or capture["local_id"] <= 0 or not capture.get("shard") or not capture.get("commit_id")
-        or row["id"] != _event_id(owner, peer, server, 3, False, row["text"])
+        or resource.get("native_time") != proof.get("unix_timestamp")
+        or not matches_live_message(row["id"], row["text"], proof, owner, peer, 3)
     ):
         return None
     return {**resource, "account_id": owner, "peer_id": peer}
