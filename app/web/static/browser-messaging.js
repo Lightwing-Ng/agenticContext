@@ -1,4 +1,4 @@
-/* Code version: v1.21.0-codex.0 */
+/* Code version: v1.21.1-codex.0 */
 
 (function initializeMessagingDisclosures() {
     "use strict";
@@ -373,7 +373,7 @@
             return;
         }
         if (target?.hasAttribute("data-wechat-source-alias")) {
-            target = target.closest("article.wechat-message");
+            target = target.closest("article.wechat-message, .wechat-system-message-row");
         }
         if (!target?.closest("[data-wechat-resources] [data-chat-scrollport]")) return;
         let disclosure = target.parentElement?.closest("details[data-wechat-forwarded]");

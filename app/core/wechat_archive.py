@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.21.2-codex.0
+# Code version: v1.21.3-codex.0
 
 from __future__ import annotations
 
@@ -129,6 +129,7 @@ def _message_page_rows(
     conversation_id,
     page_size,
     offset,
+    order_table=None,
 ):
     """Select compact identities, then read only their original full source rows."""
     order = " ORDER BY (m.time_sort=0),m.time_sort,m.ordinal,m.id"
@@ -136,7 +137,7 @@ def _message_page_rows(
         row[0]
         for row in connection.execute(
             "SELECT m.id FROM "
-            + message_table
+            + (order_table or message_table)
             + " m"
             + message_where
             + order
@@ -2052,6 +2053,13 @@ class WechatArchiveRepository:
                 message_table, recall_pairs = recalled_message_timeline(
                     connection, archived_table, message_table, current, events
                 )
+                from .wechat_notice_order import notice_order_table
+
+                order_table, notice_aliases = notice_order_table(connection, message_table, current)
+                if notice_aliases:
+                    connection.executemany(
+                        "INSERT INTO temp.conversation_event_links VALUES(?,?)", notice_aliases.items(),
+                    )
                 message_where = " WHERE m.conversation_id=?"
                 message_params = [session]
                 for term in terms:
@@ -2064,7 +2072,10 @@ class WechatArchiveRepository:
                     )
                     message_params.extend((term, term))
                 window = None
-                if tail_fingerprint and int(page) * page_size >= current["message_count"] - len(recall_pairs):
+                if order_table != message_table:
+                    if page == sys.maxsize and not terms and 0 < page_size <= 1_000:
+                        window = _message_tail(connection, order_table + " m", session, page_size)
+                elif tail_fingerprint and int(page) * page_size >= current["message_count"] - len(recall_pairs):
                     window = _live_message_tail(
                         connection, archived_table, session, page_size, tail_fingerprint, events, recall_pairs,
                     )
@@ -2075,7 +2086,7 @@ class WechatArchiveRepository:
                     safe_page = pages = max(1, math.ceil(total / page_size))
                 else:
                     total = window[0] if window is not None else connection.execute(
-                        f"SELECT COUNT(*) FROM {message_table} m" + message_where,
+                        f"SELECT COUNT(*) FROM {order_table} m" + message_where,
                         message_params,
                     ).fetchone()[0]
                     pages = max(1, math.ceil(total / page_size))
@@ -2083,12 +2094,12 @@ class WechatArchiveRepository:
                     rows = _message_page_rows(
                         connection, message_table, message_where, message_params,
                         conversation_id=session, page_size=page_size,
-                        offset=(safe_page - 1) * page_size,
+                        offset=(safe_page - 1) * page_size, order_table=order_table,
                     )
-                if message_table != archived_table:
+                if order_table != archived_table:
                     current["message_count"] = (
                         connection.execute(
-                            f"SELECT COUNT(*) FROM {message_table} WHERE conversation_id=?", (session,)
+                            f"SELECT COUNT(*) FROM {order_table} WHERE conversation_id=?", (session,)
                         ).fetchone()[0] if terms else total
                     )
                 messages = [dict(row) for row in rows]
@@ -2102,7 +2113,12 @@ class WechatArchiveRepository:
                 recall_notices = defaultdict(list)
                 for notice_id, original_id in recall_pairs.items():
                     recall_notices[original_id].append(notice_id)
+                alias_ids = defaultdict(list)
+                for old, preferred in notice_aliases.items():
+                    alias_ids[preferred].append(old)
                 for message in messages:
+                    if message["id"] in alias_ids:
+                        message["notice_aliases"] = alias_ids[message["id"]]
                     if message["id"] in recall_notices:
                         message["is_recalled"] = True
                         message["recalled_notice_ids"] = sorted(recall_notices[message["id"]])
@@ -2123,6 +2139,7 @@ class WechatArchiveRepository:
                         current["partition_id"],
                     ),
                     "current": current,
+                    "notice_order_changed": order_table != message_table,
                     "event_projection": events,
                     "count": total,
                     "message_count": current["message_count"],
