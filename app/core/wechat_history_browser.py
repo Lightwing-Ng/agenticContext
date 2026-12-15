@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.5-codex.0
+# Code version: v1.52.8-codex.0
 
 from __future__ import annotations
 
@@ -1556,6 +1556,7 @@ def query_wechat_history(
             **context(result["current"]),
             "is_recalled": row.get("is_recalled") is True,
             "recalled_notice_ids": row.get("recalled_notice_ids", []),
+            "notice_aliases": row.get("notice_aliases", []),
             "direction": row["direction"],
             "sender_id": row["sender_id"] or "",
             "timestamp_label": row["timestamp_label"],
@@ -1963,7 +1964,7 @@ def query_wechat_history(
         )
     project_native_quoted_contacts(
         items, contact_repository, display_names, account_rows, source_snapshots,
-        originals=resource_originals,
+        originals=resource_originals, live_authors=result.get("live_quote_authors"),
     )
     _resolve_macos_recovery_quoted_contacts(
         items, contact_repository, display_names, originals=resource_originals,
@@ -2043,6 +2044,7 @@ def query_wechat_history(
             "selected_account": account,
             "chat_kind": result["kind"],
             "event_projection": result.get("event_projection", {}),
+            **({"notice_order_changed": True} if result.get("notice_order_changed") else {}),
             "requested_session": session,
             "message_count": result["message_count"],
             "source_snapshots": source_snapshots,

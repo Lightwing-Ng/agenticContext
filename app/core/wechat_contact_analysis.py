@@ -1,6 +1,6 @@
 """Aggregate one verified contact's text occurrences without merging namesakes.
 
-Code version: v1.25.3-codex.0
+Code version: v1.25.4-codex.0
 """
 
 from __future__ import annotations
@@ -3938,31 +3938,42 @@ def message_source_location(local_store_root, message_id, *, page_size=100):
         archived_table = canonical_message_table(connection, table, events)
         table = live_timeline(connection, path, archived_table, current, verified_events=events)
         table, recall_pairs = recalled_message_timeline(connection, archived_table, table, dict(current), events)
-        if not embedded and parent_id in recall_pairs:
+        from .wechat_notice_order import notice_order_table
+
+        order_table, notice_aliases = notice_order_table(connection, table, current)
+        replacement = recall_pairs.get(parent_id) or notice_aliases.get(parent_id)
+        if not embedded and replacement:
             original = connection.execute(
                 f"SELECT id,time_sort,ordinal FROM {table} WHERE id=? AND conversation_id=?",
-                (recall_pairs[parent_id], row["conversation_id"]),
+                (replacement, row["conversation_id"]),
             ).fetchone()
             if original is None:
                 return None
             row.update(dict(original))
             parent_id = row["id"]
             anchor_id = "wechat_message_" + parent_id
+        sort_time = row["time_sort"]
+        if not sort_time and order_table != table:
+            position = connection.execute(
+                "SELECT clock FROM temp.notice_positions WHERE id=?", (parent_id,),
+            ).fetchone()
+            if position:
+                sort_time = position[0]
         before = "(m.time_sort!=0 OR (m.time_sort=0 AND m.ordinal<?))"
         values = [row["ordinal"]]
-        if row["time_sort"] != 0:
+        if sort_time != 0:
             before = "(m.time_sort!=0 AND (m.time_sort<? OR (m.time_sort=? AND m.ordinal<?)))"
-            values = [row["time_sort"], row["time_sort"], row["ordinal"]]
+            values = [sort_time, sort_time, row["ordinal"]]
         rank = connection.execute(
-            f"SELECT COUNT(*) FROM {table} m WHERE m.conversation_id=? AND " + before,
+            f"SELECT COUNT(*) FROM {order_table} m WHERE m.conversation_id=? AND " + before,
             [row["conversation_id"], *values],
         ).fetchone()[0]
         ties = [
             item[0]
             for item in connection.execute(
-                f"SELECT m.id FROM {table} m WHERE m.conversation_id=? AND m.time_sort=? AND m.ordinal=? "
+                f"SELECT m.id FROM {order_table} m WHERE m.conversation_id=? AND m.time_sort=? AND m.ordinal=? "
                 "ORDER BY (m.time_sort=0),m.time_sort,m.ordinal,m.id",
-                (row["conversation_id"], row["time_sort"], row["ordinal"]),
+                (row["conversation_id"], sort_time, row["ordinal"]),
             )
         ]
         if parent_id not in ties or _file_identity(path) != history_identity:

@@ -1,4 +1,4 @@
-{# Code version: v1.56.5-codex.0 #}
+{# Code version: v1.56.6-codex.0 #}
 {% set card_types = wechat_card_types(text_page.items) if wechat_card_types is defined and text_page and text_page.items else {} %}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
@@ -83,6 +83,9 @@
 {% if context.is_system_notice %}
 {% set has_system_time = context.timestamp_label and message.last_seen_at %}
 <div class="wechat-system-message-row" id="wechat_message_{{ key }}"{% if not embedded %} data-chat-message-id="{{ message.stable_id }}" data-wechat-source-message-id="{{ message.stable_id }}"{% endif %} role="note" aria-label="System message"{% if has_system_time %} aria-describedby="wechat_time_{{ key }}"{% else %} title="{{ context.time_basis or 'Source timestamp unavailable' }}"{% endif %}>
+    {% if not embedded %}{% for alias in context.notice_aliases|default([]) %}
+    <span hidden id="wechat_message_{{ alias }}" data-wechat-source-alias aria-hidden="true"></span>
+    {% endfor %}{% endif %}
     {% if has_system_time %}<time class="wechat-message-time" id="wechat_time_{{ key }}" datetime="{{ message.last_seen_at }}" title="{{ context.time_basis }}">{{ wechat_timestamp(message.last_seen_at, context.timestamp_label, context.time_basis|default('', true)) }}</time>{% endif %}
     <p class="wechat-system-notice" lang="zh-CN">{{ display_text }}</p>
 </div>
@@ -247,7 +250,7 @@
 {% endfor %}
 {% endmacro %}
 {% set page_messaging = text_page.messaging|default({}, true) %}
-<section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if page_messaging.event_projection is defined and page_messaging.event_projection.count_delta|default(0) %} data-wechat-event-projection="true"{% endif %}>
+<section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if page_messaging.notice_order_changed|default(false) or (page_messaging.event_projection is defined and page_messaging.event_projection.count_delta|default(0)) %} data-wechat-event-projection="true"{% endif %}>
     {% if page_messaging.primary_archive_only|default(false) %}
     <p class="wechat-source-note" id="wechat_primary_archive_notice" role="status" data-wechat-primary-archive-only>
         {% if text_page.session_detail %}

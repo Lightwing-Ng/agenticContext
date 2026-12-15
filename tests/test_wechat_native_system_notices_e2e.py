@@ -1,12 +1,13 @@
 """Known system clocks keep their rail; untimed HTML notices stay compact.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,8 @@ from app.web.app import create_app
 from app.web.config_store import SavedConfigStore
 from tests import test_sidebar_e2e
 from tests.test_wechat_archive import make_archive
+from tests.test_wechat_html_forwarded import _macro_message, _message_macro_module
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 from tests.test_wechat_system_notices_e2e import _assert_source_csv, _notice_geometry
 
 
@@ -395,6 +398,7 @@ def test_native_system_notices_preserve_the_real_right_aligned_timestamp(
         page.goto(
             fixture.url + "/browser?" + urlencode(query), wait_until="networkidle"
         )
+        _dismiss_key_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
@@ -484,3 +488,24 @@ def test_native_system_notices_preserve_the_real_right_aligned_timestamp(
         assert fixture.history.read_bytes() == fixture.preserved_history
     finally:
         context.close()
+
+
+def test_saved_export_notice_link_reveals_the_visible_timed_row(disposable_browser):
+    notice = _macro_message(text="Contact added")
+    alias = "a" * 64
+    notice.messaging.update(is_system_notice=True, notice_aliases=[alias])
+    page = disposable_browser.new_page(viewport={"width": 390, "height": 700})
+    try:
+        page.set_content(
+            '<section data-wechat-resources><div data-chat-scrollport style="height:400px;overflow:auto">'
+            '<div style="height:1200px"></div>' + str(_message_macro_module().message_row(notice))
+            + '<div style="height:1200px"></div></div></section>'
+        )
+        page.add_script_tag(path=Path(__file__).resolve().parents[1] / "app/web/static/browser-messaging.js")
+        row = page.get_by_role("note", name="System message")
+        expect(row).not_to_be_in_viewport()
+        expect(row.locator("#wechat_message_" + alias)).to_have_count(1)
+        page.evaluate("id => { location.hash = id; }", "wechat_message_" + alias)
+        expect(row).to_be_in_viewport()
+    finally:
+        page.close()
