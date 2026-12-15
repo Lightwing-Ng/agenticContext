@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.6-codex.0
+# Code version: v1.52.7-codex.0
 
 from __future__ import annotations
 
@@ -1964,7 +1964,7 @@ def query_wechat_history(
         )
     project_native_quoted_contacts(
         items, contact_repository, display_names, account_rows, source_snapshots,
-        originals=resource_originals,
+        originals=resource_originals, live_authors=result.get("live_quote_authors"),
     )
     _resolve_macos_recovery_quoted_contacts(
         items, contact_repository, display_names, originals=resource_originals,

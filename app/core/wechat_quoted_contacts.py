@@ -1,6 +1,6 @@
 """Project verified native quoted-speaker names without rewriting source labels.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from __future__ import annotations
@@ -282,7 +282,7 @@ def _proven_original_author(item, snapshot, reference):
 
 
 def project_native_quoted_contacts(
-    items, repository, display_names, account_rows, source_snapshots, *, originals=()
+    items, repository, display_names, account_rows, source_snapshots, *, originals=(), live_authors=None,
 ):
     """Add viewer fields to native quotes inside their verified receiving accounts.
 
@@ -294,9 +294,10 @@ def project_native_quoted_contacts(
 
     resource_originals = _originals_by_server(items, originals)
     requests, quotes, expected_contacts = [], {}, {}
+    live_senders = {}
     remaining = _MAX_CHILDREN
 
-    def collect(item, parent, owner, snapshot, peer):
+    def collect(item, parent, owner, snapshot, peer, *, live_sender=""):
         context = item.messaging
         candidate = _native_quote(context)
         if candidate is None:
@@ -305,7 +306,7 @@ def project_native_quoted_contacts(
         primary_group = (
             item is parent and isinstance(peer, str) and _ROOM.fullmatch(peer)
         )
-        proved_sender = (
+        proved_sender = live_sender or (
             _proven_original_author(item, snapshot, reference) if primary_group else ""
         )
         if not proved_sender and item is parent:
@@ -329,7 +330,7 @@ def project_native_quoted_contacts(
                 "id": identifier,
                 "conversation_id": parent.conversation_id,
                 "source_id": parent.messaging["partition_id"],
-                "source_snapshot_id": snapshot["snapshot_id"],
+                "source_snapshot_id": snapshot["snapshot_id"] if snapshot else "",
                 "account_id": owner,
                 "sender_id": sender,
                 "sender_label": reference.get("source_sender_label")
@@ -343,6 +344,8 @@ def project_native_quoted_contacts(
             }
         )
         quotes[identifier] = quote
+        if live_sender:
+            live_senders[identifier] = live_sender
         if proved_sender:
             expected_contacts[identifier] = canonical_contact_id(
                 proved_sender, authority="native_message_sender"
@@ -397,6 +400,10 @@ def project_native_quoted_contacts(
             item.messaging, partitions, display_names, source_snapshots
         )
         if envelope is None:
+            context = item.messaging
+            sender = (live_authors or {}).get(item.stable_id)
+            if sender and context.get("kind") == "group" and (owner := display_names.account_owner(context)):
+                collect(item, item, owner, None, context["peer_id"], live_sender=sender)
             continue
         owner, snapshot = envelope
         collect(item, item, owner, snapshot, item.messaging.get("peer_id", ""))
@@ -415,6 +422,8 @@ def project_native_quoted_contacts(
             name = display_names.contact_name(contact)
             viewer = name or contact.get("preferred_name") or contact.get("display_name")
             if not isinstance(viewer, str) or not viewer:
+                continue
+            if identifier in live_senders and viewer in (live_senders[identifier], "Unknown sender"):
                 continue
             quotes[identifier]["viewer_display_name"] = viewer
             quotes[identifier]["contact"] = {

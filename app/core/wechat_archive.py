@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.21.3-codex.0
+# Code version: v1.21.4-codex.0
 
 from __future__ import annotations
 
@@ -2125,6 +2125,7 @@ class WechatArchiveRepository:
                 quote_originals = self._quoted_resource_originals(
                     connection, messages, session, message_table=source_message_table,
                 )
+                from .wechat_live_quotes import live_quote_authors
                 from .wechat_secondary_completions import present_retained_app_cards
 
                 present_retained_app_cards(connection, messages)
@@ -2133,6 +2134,7 @@ class WechatArchiveRepository:
                     "accounts": accounts,
                     "messages": messages,
                     "quote_resource_originals": quote_originals,
+                    "live_quote_authors": live_quote_authors(connection, current, messages, quote_originals),
                     "source_snapshots": self._source_snapshots(
                         connection,
                         [*messages, *quote_originals],
