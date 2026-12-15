@@ -1,6 +1,6 @@
 """Collapse exactly paired recall notifications in the displayed message stream.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from collections import defaultdict
@@ -96,7 +96,7 @@ def _live_pairs(connection, archive, timeline, conversation, verified_events, *,
         for row in connection.execute(by_server, args):
             proof = json.loads(row["provenance"])
             if proof["message_type"] not in (10000, 10002) and proof["text_extraction_kind"] != "system_text":
-                identifier = row["id"] if _readable(row, proof) else None
+                identifier = row["id"] if _readable(row, proof, owner=owner, peer=peer) else None
                 originals[_row_coordinate(row, proof)].append(
                     (row["sequence"], proof["live_capture"]["commit_id"], identifier)
                 )

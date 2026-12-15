@@ -1,6 +1,6 @@
 """Resolve explicit recall targets to readable originals on the accepted timeline.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -56,7 +56,8 @@ def _candidate_ids(connection, owner, peer, session, servers):
     return ids if len(ids) <= _MAX_CANDIDATES else set()
 
 
-def _readable(row, proof):
+def _readable(row, proof, *, owner, peer):
+    from .wechat_live_store import live_image_reference
     from .wechat_reconcile import _APP_TEXT_KINDS
 
     kind = proof.get("text_extraction_kind")
@@ -65,6 +66,8 @@ def _readable(row, proof):
         return False
     if message_type == 1 and kind == "plain_text":
         return True
+    if message_type == 3:
+        return live_image_reference(row, proof, owner, peer) is not None
     if message_type == 49 and kind in _APP_TEXT_KINDS:
         return True
     # Generic labels and missing media contain no original text. A retained
@@ -192,7 +195,8 @@ def retained_recall_originals(connection, message_table, conversation, recalls):
                 or not _verified_source(connection, row, proof, conversation, partition, snapshots)
             ):
                 continue
-            matches[server].append(row["id"] if _readable(row, proof) else None)
+            readable = _readable(row, proof, owner=owner, peer=conversation["peer_id"])
+            matches[server].append(row["id"] if readable else None)
     return {
         notice: matches[server][0] for notice, server in targets.items()
         if len(matches[server]) == 1 and matches[server][0] is not None

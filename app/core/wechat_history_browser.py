@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.1-codex.0
+# Code version: v1.52.2-codex.0
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from .wechat_forwarded_authors import WechatForwardedAuthors
 from .wechat_forwarded_original_authors import project_forwarded_original_authors
 from .wechat_forwarded_previews import WechatForwardedPreviews
 from .wechat_html_forwarded_resources import WechatHtmlForwardedResources
+from .wechat_live_store import live_image_reference
 from .wechat_mac_resources import WechatMacResourceResolver
 from .wechat_payment_copy import localize_payment_presentation
 from .wechat_payments import payment_presentation
@@ -1600,6 +1601,8 @@ def query_wechat_history(
         reference = resource_reference(
             provenance, metadata["account_id"], metadata["peer_id"]
         )
+        if reference is None and isinstance(provenance, dict) and "live_capture" in provenance:
+            reference = live_image_reference(row, provenance, metadata["account_id"], metadata["peer_id"])
         if reference is not None:
             if fields := row.get("retained_app_card_fields"):
                 reference = {**reference, **fields}
