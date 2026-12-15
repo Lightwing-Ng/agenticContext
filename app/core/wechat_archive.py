@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.21.1-codex.0
+# Code version: v1.21.2-codex.0
 
 from __future__ import annotations
 
@@ -218,8 +218,9 @@ def _live_message_tail(connection, archived_table, session, page_size, fingerpri
             while len(_ARCHIVE_TAILS) > _MAX_ARCHIVE_TAILS:
                 _ARCHIVE_TAILS.popitem(last=False)
     # live_visible has already applied this exact read boundary and typed overlap rules.
+    live_source = "temp.live_direct_events" if "live_direct_events" in layers else "live_capture.events"
     live = _message_tail(
-        connection, "temp.live_visible v CROSS JOIN live_capture.events m ON m.sequence=v.sequence",
+        connection, f"temp.live_visible v CROSS JOIN {live_source} m ON m.sequence=v.sequence",
         session, page_size, omit_notices=bool(recalls),
     )
     if not _sortable_tail(live[1]):
@@ -2020,7 +2021,7 @@ class WechatArchiveRepository:
                     connection, message_table, events
                 )
                 current["message_count"] -= events["count_delta"]
-                from .wechat_live_store import live_timeline
+                from .wechat_live_store import live_timeline, mark_direct_senders
 
                 archived_table = message_table
                 message_table = live_timeline(
@@ -2094,6 +2095,7 @@ class WechatArchiveRepository:
                 from .wechat_macos_recovery import mark_mac_recovery_rows
 
                 mark_mac_recovery_rows(connection, messages)
+                mark_direct_senders(connection, current, messages)
                 from .wechat_ipad_supplement import mark_source_context
 
                 mark_source_context(connection, messages)

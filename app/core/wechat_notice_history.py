@@ -1,6 +1,6 @@
 """On-demand, source-pinned pages of saved WeChat departures and recalls.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from collections import OrderedDict
@@ -52,10 +52,12 @@ def _snapshot(repository, session, *, through=None):
 
 def _page(connection, table, conversation, before, archived_table="main.messages"):
     from .wechat_history_browser import _system_notice_display_text
+    from .wechat_live_store import has_direct_projection
     from .wechat_message_recall_status import can_match_replacement, visible_recall_pairs
     from .wechat_recall_originals import _verified_source, retained_recall_originals
 
     session = conversation["id"]
+    projected = table == "temp.live_timeline" and has_direct_projection(connection)
     args = [session]
     boundary = ""
     if before:
@@ -131,7 +133,11 @@ def _page(connection, table, conversation, before, archived_table="main.messages
         if len(events) == _PAGE_SIZE:
             break
     originals = retained_recall_originals(connection, table, conversation, events)
-    if replacements:
+    if projected and any(event["kind"] == "recalled" for event in events):
+        # An exported alias carries no Live proof of its own. Resolve its
+        # authenticated counterpart with the transcript's exact overlap rules.
+        originals.update(visible_recall_pairs(connection, archived_table, table, conversation))
+    elif replacements:
         # Limit the indexed live lookup to this page and preserve explicit target decisions.
         pairs = visible_recall_pairs(connection, archived_table, table, conversation,
                                      replacement_servers=set(replacements.values()))

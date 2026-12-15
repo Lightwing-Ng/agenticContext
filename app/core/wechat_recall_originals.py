@@ -1,6 +1,6 @@
 """Resolve explicit recall targets to readable originals on the accepted timeline.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import json
 import re
 
 from .wechat_group_membership import _verified_account
+from .wechat_live_store import has_direct_projection, live_event_source
 
 
 _MAX_EVENTS = 1000
@@ -35,7 +36,7 @@ def _candidate_ids(connection, owner, peer, session, servers):
     ids = set()
     if any(r[1] == "live_capture" for r in connection.execute("PRAGMA database_list")):
         ids.update(row[0] for row in connection.execute(
-            "SELECT id FROM live_capture.events WHERE account=? AND peer=? AND conversation_id=? AND server"
+            f"SELECT id FROM {live_event_source(connection)} WHERE account=? AND peer=? AND conversation_id=? AND server"
             + lookup + " LIMIT ?", (owner, peer, session, targets, _MAX_CANDIDATES + 1),
         ))
     if "macos_recovery_bank_validated" in temp_names:
@@ -84,7 +85,7 @@ def _verified_source(connection, row, proof, conversation, partition, snapshots)
         if not any(r[1] == "live_capture" for r in connection.execute("PRAGMA database_list")):
             return False
         return connection.execute(
-            "SELECT 1 FROM live_capture.events WHERE id=? AND account=? AND peer=? "
+            f"SELECT 1 FROM {live_event_source(connection)} WHERE id=? AND account=? AND peer=? "
             "AND conversation_id=? AND server=? AND provenance=? AND text=?",
             (row["id"], owner, peer, conversation["id"], proof.get("server_id"),
              row["provenance"], row["text"]),
@@ -147,6 +148,8 @@ def retained_recall_originals(connection, message_table, conversation, recalls):
         raise ValueError("Recall originals require a validated timeline table.")
     conversation = dict(conversation)
     owner = _verified_account(conversation)
+    if not owner and message_table == "temp.live_timeline" and has_direct_projection(connection):
+        owner = conversation.get("account_id")
     if not owner or not conversation.get("peer_id") or len(recalls) > _MAX_EVENTS:
         return {}
     from .wechat_mac_refresh_projection import is_native_server_id
