@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.30.1-codex.0
+# Code version: v1.30.2-codex.0
 
 from __future__ import annotations
 
@@ -303,6 +303,9 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     from app.web.wechat_group_roster_routes import register_wechat_group_roster_routes
 
     register_wechat_group_roster_routes(blueprint, root)
+    from app.web.wechat_card_types import card_type_hints
+
+    app.template_global("wechat_card_types")(partial(card_type_hints, root))
     app.template_global("browser_media_url")(browser_media_url)
     app.template_global("wechat_contact_analysis_url")(wechat_contact_analysis_url)
 

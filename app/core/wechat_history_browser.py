@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.2-codex.0
+# Code version: v1.52.3-codex.0
 
 from __future__ import annotations
 
@@ -1524,6 +1524,10 @@ def query_wechat_history(
         )
 
     current = conversation(result["current"]) if result["current"] else None
+    if current and current.messaging.get("kind") == "group":
+        from .wechat_sender_overlay import resolve_group_senders
+
+        result = {**result, "messages": resolve_group_senders(local_store_root, result["messages"])}
     roster_names = _group_roster_names(current.messaging if current else None, display_names)
     source_snapshots = result.get("source_snapshots", {})
     context_evidence = WechatContextEvidence(local_store_root).project(
