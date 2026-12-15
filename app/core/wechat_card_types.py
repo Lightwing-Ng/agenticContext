@@ -1,6 +1,6 @@
 """Read verified native card types without inferring people or message bodies.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -9,10 +9,10 @@ import hmac
 import json
 import sqlite3
 
-from app.core.wechat_archive import wechat_archive_path
-from app.core.wechat_browser_snapshot import _cache_file_state, _directory_identity, _read_signing_key
-from app.core.wechat_mac_refresh_projection import is_native_server_id
-from app.core.wechat_sender_overlay import matches_ipad_event
+from .wechat_archive import wechat_archive_path
+from .wechat_browser_snapshot import _cache_file_state, _directory_identity, _read_signing_key
+from .wechat_mac_refresh_projection import is_native_server_id
+from .wechat_sender_overlay import matches_ipad_event
 
 
 FILENAME = "native-card-types-v1.sqlite3"

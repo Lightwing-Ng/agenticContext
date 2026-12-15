@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.5.0-codex.0
+Code version: v1.5.1-codex.0
 """
 
 from contextlib import closing
@@ -301,7 +301,15 @@ def _database_generation(path):
     return value.st_dev, value.st_ino, getattr(value, "st_birthtime_ns", 0)
 
 
-def native_direct_session(connection, session):
+@dataclass(frozen=True)
+class _DirectRoute:
+    session: str
+    partition: str
+    owner: str
+    peer: str
+
+
+def _native_direct_route(connection, session):
     """Return the unique verified native route of a corroborated direct export."""
     from .wechat_contacts import classify_wechat_identifier
 
@@ -313,14 +321,16 @@ def native_direct_session(connection, session):
         (session,),
     ).fetchone()
     if not row:
-        return ""
+        return None
     export, owner, peer = row
     if (
         not owner or not peer or not re.fullmatch(r"html-[0-9a-f]{24}(?:-text-completion-v1)?", export)
         or session != "wechat:" + _identifier(export, peer)
         or classify_wechat_identifier(peer)["kind"] not in {"wechat_account", "wechat_identity"}
     ):
-        return ""
+        return None
+    # Match the legacy WeChat partition name. The digest is only a path
+    # convention. The database must verify both identities independently.
     partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
     native = "wechat:" + _identifier(partition, peer)
     candidates = connection.execute(
@@ -330,7 +340,9 @@ def native_direct_session(connection, session):
         "AND p.account_id=? AND p.identity_status='Verified archive ID' LIMIT 2",
         ("account:" + owner, peer, partition, owner),
     ).fetchall()
-    return native if len(candidates) == 1 and candidates[0][0] == native else ""
+    if len(candidates) != 1 or candidates[0][0] != native:
+        return None
+    return _DirectRoute(native, partition, owner, peer)
 
 
 def session_read_pin(history, session, *, through=None):
@@ -346,7 +358,8 @@ def session_read_pin(history, session, *, through=None):
     if Path(history).is_file():
         archive = Path(history).resolve().as_uri() + "?mode=ro&immutable=1"
         with closing(sqlite3.connect(archive, uri=True)) as db:
-            native = native_direct_session(db, session)
+            route = _native_direct_route(db, session)
+            native = route.session if route else ""
     sql = "SELECT COALESCE(MAX(sequence),0),COUNT(*) FROM events WHERE "
     sql += "conversation_id IN (?,?)" if native else "conversation_id=?"
     args = (session, native) if native else (session,)
@@ -371,10 +384,10 @@ def mark_direct_senders(connection, conversation, rows):
     if conversation.get("kind") != "direct" or conversation.get("identity_status") != "Corroborated export ID":
         return
     session = conversation["id"]
-    if not native_direct_session(connection, session):
+    route = _native_direct_route(connection, session)
+    if not route or (conversation["account_id"], conversation["peer_id"]) != (route.owner, route.peer):
         return
-    owner, peer = conversation["account_id"], conversation["peer_id"]
-    native = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    owner, peer = route.owner, route.peer
     projected = has_direct_projection(connection)
     for row in rows:
         if (
@@ -396,7 +409,7 @@ def mark_direct_senders(connection, conversation, rows):
             (row["id"], row["sender_id"], row["direction"], row["provenance"], row["text"]),
         ).fetchone():
             continue
-        row["_direct_sender_partition"] = native
+        row["_direct_sender_partition"] = route.partition
 
 
 def has_direct_projection(connection):
@@ -430,11 +443,10 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
     if not revision:
         return upstream
     native = read_pin.native_session
-    if native and (native_direct_session(connection, session) != native or not connection.execute(
-        "SELECT 1 FROM main.conversations WHERE id=? AND account_key=? AND peer_id=?",
-        (session, "account:" + owner, peer),
-    ).fetchone()):
-        raise LiveReadSourceChanged("The native private chat changed during the read.")
+    if native:
+        route = _native_direct_route(connection, session)
+        if not route or (route.session, route.owner, route.peer) != (native, owner, peer):
+            raise LiveReadSourceChanged("The native private chat changed during the read.")
     if not any(row[1] == "live_capture" for row in connection.execute("PRAGMA database_list")):
         uri = _reader_uri(path)
         if uri is None:

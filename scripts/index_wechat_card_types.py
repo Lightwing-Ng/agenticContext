@@ -1,6 +1,6 @@
 """Index native WeChat group card metadata from verified, resident Finder workstations.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 
 Only the auxiliary index is replaced. No message bodies or participant names are read.
 """
@@ -25,7 +25,7 @@ from app.core.wechat_browser_snapshot import _cache_storage
 from app.core.wechat_mac_resources import _md5_identifier
 from app.core.wechat_mac_refresh_projection import is_native_server_id
 from app.core.wechat_resource_index import _identity, _readonly
-from app.web.wechat_card_types import event_key, FILENAME, LABELS, signature
+from app.core.wechat_card_types import event_key, FILENAME, LABELS, signature
 
 
 def _inputs(iphone, ipad):

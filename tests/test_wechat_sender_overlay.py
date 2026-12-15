@@ -1,6 +1,6 @@
 """Verify that speaker, source metadata, and recall state never trade places.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -14,13 +14,13 @@ from bs4 import BeautifulSoup
 from jinja2 import Environment, FileSystemLoader
 import pytest
 
+from app.core import wechat_card_types as cards
 from app.core import wechat_sender_overlay as overlay
 from app.core.owner_only_files import ensure_owner_only
 from app.core.wechat_archive import _identifier
 from app.core.wechat_browser_read import WechatBrowserReadService
 from app.core.wechat_browser_snapshot import _cache_storage
 from app.core.wechat_mac_resources import _md5_identifier
-from app.web import wechat_card_types as cards
 from app.web.presentation import format_wechat_source_clock
 from scripts import index_wechat_card_types as index
 from scripts import index_wechat_group_senders as senders

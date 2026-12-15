@@ -1,6 +1,6 @@
 """Check the same verified private chat through its independently archived export.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from contextlib import closing
@@ -143,5 +143,13 @@ def test_a_verified_mac_row_in_the_export_can_use_the_native_contact_without_tru
         ]
         db.executemany("INSERT INTO macos_recovery_messages VALUES(:id,:provenance,:text)", rows[:3])
         mark_mac_recovery_rows(db, rows)
+        # The caller's conversation metadata must match the independently verified route.
+        for changed in ({"account_id": "other"}, {"peer_id": "other"}):
+            mismatch = dict(rows[0], sender_id=changed.get("peer_id", PEER))
+            mismatch["provenance"] = json.dumps({"macos_recovery": {**receipt, **changed}})
+            db.execute("UPDATE macos_recovery_messages SET provenance=:provenance WHERE id=:id", mismatch)
+            mark_mac_recovery_rows(db, [mismatch])
+            mark_direct_senders(db, {**current, **changed}, [mismatch])
+            assert "_direct_sender_partition" not in mismatch
         mark_direct_senders(db, current, rows)
         assert [row.get("_direct_sender_partition") for row in rows] == [fixture.NATIVE, None, None, None]

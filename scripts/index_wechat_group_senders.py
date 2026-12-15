@@ -1,6 +1,6 @@
 """Refresh the private browser fallback for older group messages from registered Mac sources.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 import argparse
@@ -107,36 +107,6 @@ def _project(history, snapshots, conversation, original, event):
     return {key: edited[key] for key in ("sender_id", "sender_label", "text", "provenance", "quality_flags")}
 
 
-def _binding(root, history, scope, source, ctx):
-    """Recheck saved anchor pairs against this shard, even for sparse old sources."""
-    db = ctx.database
-    owner = scope.account_id
-    owner_row = projection._owner_row(ctx.names, owner)
-    with _readonly(bank.mac_recovery_bank_path(root)) as stored:
-        records = stored.execute(
-            "SELECT proof FROM sources WHERE account_id=? AND length(CAST(proof AS BLOB))<=? "
-            "AND json_extract(proof,'$.account_binding.account_directory')=? "
-            "AND json_extract(proof,'$.source.database_relative_path')=? ORDER BY id LIMIT 32",
-            (owner, projection._MAX_STORED_WITNESS_PROOF_BYTES, db.account_directory, source["database_relative_path"]),
-        )
-        for record, in records:
-            prior = json.loads(record)
-            bank._account_binding_shape(prior)
-            anchors = [
-                projection._verified_witness_anchor(
-                    db.connection, history, owner, ctx.names, ctx.peer_rows, ctx.tables, coordinate, owner_row,
-                )
-                for coordinate in prior["account_binding"]["anchors"]
-            ]
-            if all(anchors):
-                return dict(
-                    schema_version=2, account_id=owner, account_directory=db.account_directory,
-                    owner_proof=projection._name_proof(owner_row), anchors=anchors,
-                    source={k: source[k] for k in projection._SOURCE_BINDING_FIELDS},
-                )
-    raise ValueError("No saved anchor pair could be independently reproduced.")
-
-
 def _scan(root, sources, owner, db, output, secret, counts):
     history, snapshots = sources
     ctx = projection.prepare_source_context(owner, db)
@@ -155,14 +125,16 @@ def _scan(root, sources, owner, db, output, secret, counts):
         scope = projection.ConversationScope(session, owner, peer, "group")
         source = dict(db.source, table=table, account_directory=db.account_directory)
         if binding is None:
-            binding = _binding(root, history, scope, source, ctx)
+            binding = projection._global_binding(
+                root, db.connection, history, scope, source, db.account_directory,
+                ctx.names, ctx.peer_rows, ctx.tables, lambda: None,
+            )
         header = dict(
             schema_version=2, receipt_id="refresh-" + source["snapshot_id"], account_id=owner,
             session_id=session, peer_id=peer, conversation_kind="group", source=source,
             peer_proof=projection._name_proof(ctx.peer_rows[peer]), anchors=[], account_binding=binding,
         )
         bank._binding(history, header)
-        bank._validate_account_binding(history, header)
         for raw in projection._native_rows(db.connection, table):
             target = targets.get(str(raw["server_id"]))
             if not target:
