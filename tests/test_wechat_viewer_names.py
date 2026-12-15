@@ -1,6 +1,6 @@
 """Viewer names project across native identities without rewriting source evidence.
 
-Code version: v1.6.7-codex.0
+Code version: v1.6.8-codex.0
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from app.web.app import create_app
 from app.web.config_store import SavedConfigStore
 from tests import test_sidebar_e2e
 from tests.test_wechat_archive import make_archive
+from tests.test_wechat_browser_e2e import _dismiss_first_use_guide
 from tests.test_wechat_contacts import observe
 from tests.test_wechat_group_rosters import EARLY, LATE, OTHER_ROOM, ROOM, snapshot
 from tests.wechat_browser_markup import get_verified_browser_page, parse_browser_markup
@@ -1554,6 +1555,7 @@ def test_browser_corroborated_only_account_select_keeps_completion_sources(
             .locator("strong")
         )
         expect(source_total).to_have_text("6")
+        _dismiss_first_use_guide(page)
         if (
             width < 600
             and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true"
@@ -1569,6 +1571,7 @@ def test_browser_corroborated_only_account_select_keeps_completion_sources(
         page.wait_for_load_state("networkidle")
         expect(page.locator("#browser_wechat_account")).to_have_value(account)
         expect(source_total).to_have_text("2")
+        _dismiss_first_use_guide(page)
         if (
             width < 600
             and page.locator("#sidebar_toggle").get_attribute("aria-expanded") == "true"
@@ -1661,6 +1664,7 @@ def test_browser_viewer_names_keep_native_filters_and_compact_source_details(
             .locator("strong")
         )
         expect(source_total).to_have_text("6")
+        _dismiss_first_use_guide(page)
         if (
             width < 600
             and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true"
@@ -1676,6 +1680,7 @@ def test_browser_viewer_names_keep_native_filters_and_compact_source_details(
         page.wait_for_load_state("networkidle")
         assert parse_qs(urlsplit(page.url).query)["account"] == [f"account:{OWNER_A}"]
         assert "Local" not in page.url
+        _dismiss_first_use_guide(page)
         expect(page.locator("#browser_wechat_account")).to_have_value(
             f"account:{OWNER_A}"
         )
@@ -1689,6 +1694,7 @@ def test_browser_viewer_names_keep_native_filters_and_compact_source_details(
         assert parse_qs(urlsplit(page.url).query)["account"] == [f"account:{OWNER_A}"]
         expect(page.locator(".wechat-conversation-labels")).to_have_text("Private chat")
         expect(page.locator(".wechat-conversation-labels > *")).to_have_count(1)
+        _dismiss_first_use_guide(page)
         target = page.locator(".wechat-message--sent")
         expect(target).to_have_count(1)
         expect(target.locator(".wechat-speaker")).to_have_text(ALIAS)
