@@ -1,6 +1,6 @@
 """Background service for Gemini session history sync."""
 
-# Code version: v1.2.0-claude.0
+# Code version: v1.3.0-codex.0
 
 from __future__ import annotations
 
@@ -53,13 +53,23 @@ class GeminiHistoryService(CooperativeCacheWorker):
         self._local_store_root = Path(local_store_root)
         self._config = CrawlConfig()
         self._content_mode = "text"
+        self._recheck_checkpoint_sha256: str | None = None
         self._shadow_backup_service = shadow_backup_service
 
-    def start(self, config: CrawlConfig, content_mode: str = "text") -> None:
+    def start(
+        self, config: CrawlConfig, content_mode: str = "text", *,
+        recheck_checkpoint_sha256: str | None = None,
+    ) -> None:
         """Start one mode-specific Gemini cache worker."""
+        if recheck_checkpoint_sha256 is not None and (
+            content_mode != "text" or config.gemini_browser != "safari"
+        ):
+            raise RuntimeError("Gemini manifest rechecks require Safari Text.")
+
         def prepare() -> None:
             self._config = config
             self._content_mode = "media" if content_mode == "media" else "text"
+            self._recheck_checkpoint_sha256 = recheck_checkpoint_sha256
 
         self._start_worker(
             lock_owner="gemini-history-sync",
@@ -100,6 +110,7 @@ class GeminiHistoryService(CooperativeCacheWorker):
                 self._config,
                 self._is_stop_requested,
                 self._local_store_root,
+                recheck_checkpoint_sha256=self._recheck_checkpoint_sha256,
             )
             if result.stopped:
                 self._state.finish_stopped(
@@ -120,6 +131,10 @@ class GeminiHistoryService(CooperativeCacheWorker):
                 f"{result.unchanged_conversations:,}, failed {result.failed_conversations:,}; "
                 f"cached total {result.cached_conversations:,} sessions and {result.cached_messages:,} messages."
             )
+            if result.retained_prefixes:
+                completion_message += (
+                    f" Read-only sessions with earlier history available only locally: {result.retained_prefixes:,}."
+                )
             completion_message = append_shadow_backup_completion(
                 completion_message,
                 shadow_backup_service=self._shadow_backup_service,
