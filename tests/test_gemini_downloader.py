@@ -1,6 +1,6 @@
 """Focused tests for Gemini session history SQLite persistence."""
 
-# Code version: v1.13.1-codex.0
+# Code version: v1.14.0-codex.0
 
 from __future__ import annotations
 
@@ -227,7 +227,7 @@ def test_safari_conversation_rpc_decodes_its_chunked_response() -> None:
             self.chunk_reads = 0
 
         def evaluate(self, expression: str, argument=None):
-            if "({ conversationId, stateKey })" in expression:
+            if isinstance(argument, dict) and "conversationId" in argument:
                 return {"started": True}
             if "text.slice(start, start + length)" in expression:
                 self.chunk_reads += 1
@@ -253,7 +253,7 @@ def test_safari_conversation_rpc_uses_current_google_token_and_target_source_pat
 
         def evaluate(self, expression: str, argument=None):
             self.scripts.append(expression)
-            if "({ conversationId, stateKey })" in expression:
+            if isinstance(argument, dict) and "conversationId" in argument:
                 return {"started": True}
             return {"state": "done", "ok": True, "status": 200, "length": 0, "error": ""}
 
@@ -634,6 +634,11 @@ def test_rendered_gemini_links_are_deduplicated_and_normalized() -> None:
                     "conversationId": "foreign",
                     "url": "https://example.com/app/foreign",
                     "title": "Foreign",
+                },
+                {
+                    "conversationId": "download",
+                    "url": "https://gemini.google.com/app/download/?source=nav",
+                    "title": "Get app",
                 },
             ]
 

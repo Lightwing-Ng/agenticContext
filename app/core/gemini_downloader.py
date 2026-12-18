@@ -1,6 +1,6 @@
 """Browser-backed Gemini session history caching."""
 
-# Code version: v1.13.1-codex.0
+# Code version: v1.15.0-codex.0
 
 from __future__ import annotations
 
@@ -24,6 +24,13 @@ from .browser_sessions import (
     sync_playwright_or_error,
 )
 from .config import LOCAL_STORE_ROOT, CrawlConfig
+from .gemini_source_turns import (
+    GeminiIncompleteSnapshotError,
+    GeminiMissingRootError,
+    covers_visible_suffix,
+    read_source_messages,
+    source_additions,
+)
 from .history_rows import partition_conversation_rows, sort_history_rows
 from .resource_persistence import (
     GEMINI_HISTORY_FILENAME,
@@ -46,6 +53,7 @@ GEMINI_BOT_CHECK_POLL_MILLISECONDS = 1_000
 GEMINI_CONVERSATION_RETRY_LIMIT = 3
 GEMINI_HISTORY_RPC_ID = "MaZiqc"
 GEMINI_CONVERSATION_RPC_ID = "hNvQHb"
+GEMINI_CONVERSATION_RPC_PAGE_SIZE = 50
 GEMINI_HISTORY_RPC_PAGE_SIZE = 1_000
 GEMINI_HISTORY_RPC_PAUSE_MILLISECONDS = 100
 GEMINI_HISTORY_RPC_RETRY_LIMIT = 3
@@ -93,14 +101,11 @@ class GeminiSyncResult:
     cached_conversations: int
     cached_messages: int
     stopped: bool = False
+    retained_prefixes: int = 0
 
 
 class GeminiNoCacheableMessagesError(RuntimeError):
     """Indicate that a rendered session contains no text rows for the text cache."""
-
-
-class GeminiIncompleteSnapshotError(RuntimeError):
-    """Indicate that a browser snapshot cannot safely extend the cached session."""
 
 
 def _gemini_source_instant(value: Any) -> datetime | None:
@@ -159,22 +164,37 @@ def save_gemini_discovery_checkpoint(
 
 def load_gemini_discovery_checkpoint(
     local_store_root: Path | str = LOCAL_STORE_ROOT,
+    *,
+    expected_sha256: str | None = None,
 ) -> list[GeminiConversationLink]:
-    """Load a recent, valid discovery checkpoint or return an empty list."""
+    """Load recent discovery. An explicit recheck requires the exact reviewed list."""
     checkpoint_path = gemini_discovery_checkpoint_path(local_store_root)
     try:
         if time.time() - checkpoint_path.stat().st_mtime > GEMINI_DISCOVERY_CHECKPOINT_MAX_AGE_SECONDS:
             return []
-        payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = checkpoint_path.read_bytes()
+        if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+            return []
+        payload = json.loads(data)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return []
+    entries = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
         return []
     links: list[GeminiConversationLink] = []
     seen: set[str] = set()
-    for item in payload.get("sessions", []) if isinstance(payload, dict) else []:
+    for item in entries:
         if not isinstance(item, dict):
+            if expected_sha256 is not None:
+                return []
             continue
         url = normalize_gemini_conversation_url(str(item.get("url") or ""))
         conversation_id = gemini_conversation_id(url)
+        if expected_sha256 is not None:
+            if item.get("url") == f"{GEMINI_HOME_URL}/download":
+                continue
+            if not conversation_id or conversation_id != item.get("conversation_id") or conversation_id in seen:
+                return []
         if not conversation_id or conversation_id in seen:
             continue
         seen.add(conversation_id)
@@ -198,7 +218,7 @@ def normalize_gemini_conversation_url(value: str) -> str:
     if parsed.scheme != "https" or parsed.netloc.lower() != "gemini.google.com":
         return ""
     match = GEMINI_CONVERSATION_PATH_PATTERN.fullmatch(parsed.path.rstrip("/"))
-    if match is None:
+    if match is None or match.group(1).casefold() == "download":
         return ""
     return urlunsplit(("https", "gemini.google.com", f"/app/{match.group(1)}", "", ""))
 
@@ -459,6 +479,35 @@ class GeminiHistoryStore:
     def save(self) -> None:
         """Persist all cached messages with schema verification and atomic replacement."""
         write_resource_rows_atomic(self.path, self.rows, GEMINI_HISTORY_SCHEMA)
+
+    def commit_snapshot(
+        self,
+        conversation: GeminiConversationLink,
+        messages: list[dict[str, Any]],
+        captured_at: str,
+        *,
+        source_verified: bool,
+    ) -> tuple[int, bool]:
+        """Only advance in-memory progress once the transaction has succeeded."""
+        before = self._rows_by_key
+        try:
+            if source_verified:
+                previous, _ = partition_conversation_rows(before, conversation.conversation_id)
+                additions = source_additions(
+                    sort_history_rows(previous.values()), messages, captured_at,
+                )
+                if previous and not additions:
+                    return 0, True
+                added, unchanged = self.replace_conversation(conversation, additions, captured_at)
+                self._rows_by_key.update(previous)
+            else:
+                added, unchanged = self.cache_browser_snapshot(conversation, messages, captured_at)
+            if not unchanged:
+                self.save()
+            return added, unchanged
+        except Exception:
+            self._rows_by_key = before
+            raise
 
 
 def inspect_gemini_session(page) -> dict[str, Any]:
@@ -864,7 +913,8 @@ def _decode_gemini_history_rpc_payloads(
             for child in value.values():
                 visit(child)
 
-    for line in str(body_text or "").splitlines():
+    # Unicode line separators inside JSON strings are part of the message body.
+    for line in str(body_text or "").split("\n"):
         if not line.startswith("["):
             continue
         try:
@@ -963,14 +1013,19 @@ def _gemini_message_timestamps_from_captured_responses(
 def _fetch_gemini_conversation_rpc_payloads(
     page,
     conversation: GeminiConversationLink,
-    timeout_ms: int = 15_000,
+    timeout_ms: int = 35_000,
+    *,
+    cursor: str | None = None,
+    page_size: int = GEMINI_CONVERSATION_RPC_PAGE_SIZE,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[list[Any]]:
     """Fetch the conversation RPC inside Safari without exporting browser credentials."""
     if not isinstance(page, SafariPage):
         return []
     state_key = "__cachelikesGeminiConversationRpc"
     started = page.evaluate(
-        r"""({ conversationId, stateKey }) => {
+        r"""({ conversationId, stateKey, pageSize, cursor }) => {
+            if (location.origin !== 'https://gemini.google.com') return { started: false };
             const tokenMatch = (document.documentElement?.innerHTML || '')
                 .match(/(ADR[A-Za-z0-9:_-]{10,})/);
             const at = String(window.WIZ_global_data?.SNlM0e || (tokenMatch ? tokenMatch[1] : ''));
@@ -983,7 +1038,7 @@ def _fetch_gemini_conversation_rpc_payloads(
             }
             const batch = [[[
                 'hNvQHb',
-                JSON.stringify(['c_' + conversationId, 10, null, 1, [0], [4], null, 1]),
+                JSON.stringify(['c_' + conversationId, pageSize, cursor, 1, [0], [4], null, 1]),
                 null,
                 'generic',
             ]]];
@@ -995,7 +1050,8 @@ def _fetch_gemini_conversation_rpc_payloads(
             endpoint.searchParams.set('rt', 'c');
             fetch(endpoint.toString(), {
                 method: 'POST',
-                credentials: 'include',
+                credentials: 'same-origin',
+                redirect: 'error',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
                     'X-Same-Domain': '1',
@@ -1012,13 +1068,20 @@ def _fetch_gemini_conversation_rpc_payloads(
             });
             return { started: true };
         }""",
-        {"conversationId": conversation.conversation_id, "stateKey": state_key},
+        {
+            "conversationId": conversation.conversation_id,
+            "stateKey": state_key,
+            "pageSize": page_size,
+            "cursor": cursor,
+        },
     )
     if not isinstance(started, dict) or not started.get("started"):
         return []
     deadline = time.monotonic() + max(1, int(timeout_ms)) / 1_000
     state: dict[str, Any] = {}
     while time.monotonic() < deadline:
+        if should_stop and should_stop():
+            return []
         state = page.evaluate(
             """(stateKey) => {
                 const state = window[stateKey];
@@ -1032,7 +1095,7 @@ def _fetch_gemini_conversation_rpc_payloads(
             }""",
             state_key,
         )
-        if isinstance(state, dict) and state.get("state") in {"done", "failed"}:
+        if isinstance(state, dict) and state.get("state") in {"done", "failed", "missing"}:
             break
         page.wait_for_timeout(200)
     if not isinstance(state, dict) or state.get("state") != "done" or not state.get("ok"):
@@ -1040,6 +1103,8 @@ def _fetch_gemini_conversation_rpc_payloads(
     response_length = max(0, int(state.get("length") or 0))
     chunks: list[str] = []
     for start in range(0, response_length, GEMINI_RPC_RESPONSE_SLICE_CHARS):
+        if should_stop and should_stop():
+            return []
         chunk = page.evaluate(
             """({ stateKey, start, length }) => {
                 const text = String(window[stateKey]?.text || '');
@@ -1051,9 +1116,42 @@ def _fetch_gemini_conversation_rpc_payloads(
                 "length": GEMINI_RPC_RESPONSE_SLICE_CHARS,
             },
         )
-        chunks.append(str(chunk or ""))
-    return _decode_gemini_history_rpc_payloads(
-        "".join(chunks), GEMINI_CONVERSATION_RPC_ID
+        if not isinstance(chunk, str) or not chunk:
+            return []
+        chunks.append(chunk)
+    # Safari slices strings by UTF-16 code unit and may split a surrogate pair.
+    body = "".join(chunks).encode("utf-16-le", errors="surrogatepass")
+    if len(body) != 2 * response_length:
+        return []
+    return _decode_gemini_history_rpc_payloads(body.decode("utf-16-le"), GEMINI_CONVERSATION_RPC_ID)
+
+
+def _read_safari_gemini_messages(
+    page: SafariPage,
+    conversation: GeminiConversationLink,
+    config: CrawlConfig,
+    state: TaskState,
+    should_stop: Callable[[], bool],
+    *,
+    page_size: int = GEMINI_CONVERSATION_RPC_PAGE_SIZE,
+) -> list[dict[str, Any]] | None:
+    """Read each selected branch through one authenticated, task-owned page."""
+    def fetch(cursor: str | None) -> list[list[Any]]:
+        remaining = max(250, int(config.gemini_scroll_pause_seconds * 1_000))
+        while remaining and not should_stop():
+            delay = min(remaining, 500)
+            page.wait_for_timeout(delay)
+            remaining -= delay
+        if should_stop() or not wait_for_gemini_bot_check_clear(
+            page, state, should_stop, "downloading",
+        ):
+            return []
+        return _fetch_gemini_conversation_rpc_payloads(
+            page, conversation, cursor=cursor, page_size=page_size, should_stop=should_stop,
+        )
+
+    return read_source_messages(
+        conversation.conversation_id, fetch, _normalize_gemini_rpc_timestamp, should_stop,
     )
 
 
@@ -1544,8 +1642,9 @@ def sync_gemini_history(
     local_store_root: Path | str = LOCAL_STORE_ROOT,
     *,
     skip_cached_conversations: bool = False,
+    recheck_checkpoint_sha256: str | None = None,
 ) -> GeminiSyncResult:
-    """Cache rendered Gemini sessions into a local SQLite store."""
+    """Cache verified Safari turns or rendered Chromium sessions into the text store."""
     history_path = gemini_history_path(local_store_root)
     store = GeminiHistoryStore(history_path)
     state.update(
@@ -1561,19 +1660,32 @@ def sync_gemini_history(
     discovered_messages = 0
     new_messages = 0
     unchanged_conversations = 0
+    retained_prefixes = 0
     failed_conversations = 0
     processed_conversations = 0
-    conversation_links = (
-        load_gemini_discovery_checkpoint(local_store_root)
-        if skip_cached_conversations
-        else []
-    )
+    conversation_links = []
+    if recheck_checkpoint_sha256 is not None:
+        if skip_cached_conversations or config.gemini_browser != "safari":
+            raise RuntimeError("A Gemini manifest recheck must read every session in Safari.")
+        conversation_links = load_gemini_discovery_checkpoint(
+            local_store_root, expected_sha256=recheck_checkpoint_sha256,
+        )
+        if not conversation_links:
+            raise RuntimeError("The Gemini discovery checkpoint is missing, stale, changed, or invalid.")
+    elif skip_cached_conversations:
+        conversation_links = load_gemini_discovery_checkpoint(local_store_root)
     with launch_gemini_browser_context(config) as (context, descriptor):
         page = _gemini_context_page(context)
+        safari = isinstance(page, SafariPage)
         conversation_rpc_responses = _attach_gemini_conversation_rpc_capture(page)
         if conversation_links:
+            if safari:
+                _prepare_gemini_page_for_rendering(page)
+                if wait_for_gemini_bot_check_clear(page, state, should_stop, "collecting"):
+                    _wait_for_gemini_ready(page)
+            mode = "Recheck" if recheck_checkpoint_sha256 is not None else "Resume"
             state.append_event(
-                f"Resume mode loaded {len(conversation_links):,} Gemini sessions from the "
+                f"{mode} mode loaded {len(conversation_links):,} Gemini sessions from the "
                 "recent discovery checkpoint."
             )
         else:
@@ -1583,16 +1695,17 @@ def sync_gemini_history(
                 should_stop,
                 state,
             )
-            if not conversation_links:
+            if not conversation_links and not should_stop():
                 raise RuntimeError(
                     "Gemini history discovery returned no sessions; the previous checkpoint was preserved."
                 )
-            save_gemini_discovery_checkpoint(conversation_links, local_store_root)
+            if not should_stop():
+                save_gemini_discovery_checkpoint(conversation_links, local_store_root)
         state.update(
             phase="downloading",
             discovered_tweets=len(conversation_links),
             queued_tweets=len(conversation_links),
-            discovery_complete=True,
+            discovery_complete=not should_stop(),
         )
         state.append_event(
             f"Discovered {len(conversation_links):,} Gemini sessions in {descriptor.label}."
@@ -1610,40 +1723,43 @@ def sync_gemini_history(
                 f"already cached Gemini sessions; {len(processing_links):,} remain."
             )
             state.update(queued_tweets=len(processing_links))
+        consecutive_read_failures = 0
         for index, conversation in enumerate(processing_links, start=1):
             if should_stop():
                 break
             last_error: Exception | None = None
+            incomplete_read = False
+            suffix: GeminiMissingRootError | None = None
             for attempt_index in range(GEMINI_CONVERSATION_RETRY_LIMIT):
+                if should_stop():
+                    break
+                messages = []
                 try:
-                    goto_with_retry(page, conversation.url, attempts=2, timeout_ms=60_000)
-                    _prepare_gemini_page_for_rendering(page)
-                    if not wait_for_gemini_bot_check_clear(page, state, should_stop, "downloading"):
-                        break
-                    _wait_for_gemini_ready(page)
-                    page.wait_for_timeout(max(250, int(config.gemini_scroll_pause_seconds * 1_000)))
-                    turn_timestamps = _gemini_message_timestamps_from_captured_responses(
-                        conversation_rpc_responses,
-                        conversation.conversation_id,
-                    )
-                    if not turn_timestamps:
-                        safari_payloads = _fetch_gemini_conversation_rpc_payloads(page, conversation)
-                        turn_timestamps = _gemini_message_timestamps_from_rpc_payloads(
-                            safari_payloads,
+                    if safari:
+                        source_messages = _read_safari_gemini_messages(
+                            page, conversation, config, state, should_stop,
+                            page_size=30 if suffix else GEMINI_CONVERSATION_RPC_PAGE_SIZE,
+                        )
+                        if source_messages is None:
+                            break
+                        messages = source_messages
+                    else:
+                        goto_with_retry(page, conversation.url, attempts=2, timeout_ms=60_000)
+                        _prepare_gemini_page_for_rendering(page)
+                        if not wait_for_gemini_bot_check_clear(page, state, should_stop, "downloading"):
+                            break
+                        _wait_for_gemini_ready(page)
+                        page.wait_for_timeout(max(250, int(config.gemini_scroll_pause_seconds * 1_000)))
+                        turn_timestamps = _gemini_message_timestamps_from_captured_responses(
+                            conversation_rpc_responses,
                             conversation.conversation_id,
                         )
-                    messages = extract_gemini_conversation_messages(
-                        page,
-                        conversation,
-                        turn_timestamps,
+                        messages = extract_gemini_conversation_messages(page, conversation, turn_timestamps)
+                    if should_stop():
+                        break
+                    added_count, unchanged = store.commit_snapshot(
+                        conversation, messages, utc_now(), source_verified=safari,
                     )
-                    captured_at = utc_now()
-                    added_count, unchanged = store.cache_browser_snapshot(
-                        conversation,
-                        messages,
-                        captured_at,
-                    )
-                    store.save()
                     discovered_messages += len(messages)
                     new_messages += added_count
                     unchanged_conversations += int(unchanged)
@@ -1654,10 +1770,38 @@ def sync_gemini_history(
                     last_error = None
                     break
                 except GeminiIncompleteSnapshotError as exc:
+                    if isinstance(exc, GeminiMissingRootError) and not should_stop():
+                        if suffix is None and attempt_index + 1 < GEMINI_CONVERSATION_RETRY_LIMIT:
+                            suffix = exc
+                            state.append_event(
+                                f"Gemini session {index:,} ended before its root. Checking another page size."
+                            )
+                            continue
+                        previous = [
+                            row for row in store.rows if row["conversation_id"] == conversation.conversation_id
+                        ]
+                        if suffix and suffix.turns == exc.turns and covers_visible_suffix(previous, exc, utc_now()):
+                            retained_prefixes += 1
+                            discovered_messages += len(exc.messages)
+                            state.update(performance_metrics={
+                                "content_mode": "text", "retained_prefixes": retained_prefixes,
+                            })
+                            state.append_event(
+                                f"Read-only Gemini session {index:,}/{len(processing_links):,}. "
+                                f"Matched {len(exc.messages):,} visible messages twice. "
+                                "Earlier history is available only in the local archive."
+                            )
+                            last_error = None
+                            break
                     failed_conversations += 1
                     discovered_messages += len(messages)
+                    incomplete_read = not messages
+                    outcome = (
+                        "Preserved cached" if conversation.conversation_id in store.cached_conversation_ids
+                        else "Did not save"
+                    )
                     state.append_event(
-                        f"Preserved cached Gemini session {index:,}/{len(processing_links):,}: "
+                        f"{outcome} Gemini session {index:,}/{len(processing_links):,}: "
                         f"browser snapshot is incomplete or conflicts with cached history. {exc}"
                     )
                     last_error = None
@@ -1671,7 +1815,7 @@ def sync_gemini_history(
                     break
                 except Exception as exc:
                     last_error = exc
-                    if attempt_index + 1 < GEMINI_CONVERSATION_RETRY_LIMIT:
+                    if not should_stop() and attempt_index + 1 < GEMINI_CONVERSATION_RETRY_LIMIT:
                         error_text = str(exc)
                         transient_navigation = any(
                             marker in error_text for marker in GEMINI_TRANSIENT_NAVIGATION_MARKERS
@@ -1688,6 +1832,11 @@ def sync_gemini_history(
                             f"{str(exc).splitlines()[0][:300]}"
                         )
                         page.wait_for_timeout(retry_delay_ms)
+            if should_stop():
+                break
+            consecutive_read_failures = (
+                consecutive_read_failures + 1 if last_error or incomplete_read else 0
+            )
             if last_error is not None:
                 failed_conversations += 1
                 state.append_event(
@@ -1707,6 +1856,8 @@ def sync_gemini_history(
                 skipped_tweets=unchanged_conversations,
                 failed_tweets=failed_conversations,
             )
+            if safari and consecutive_read_failures >= 3:
+                raise RuntimeError("Three consecutive Gemini reads failed. Cached history was preserved.")
 
     stopped = should_stop()
     return GeminiSyncResult(
@@ -1719,4 +1870,5 @@ def sync_gemini_history(
         cached_conversations=store.cached_conversations,
         cached_messages=store.cached_messages,
         stopped=stopped,
+        retained_prefixes=retained_prefixes,
     )

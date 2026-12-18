@@ -1,6 +1,6 @@
 """Read cached text sessions for the local browser."""
 
-# Code version: v1.32.1-codex.0
+# Code version: v1.32.3-codex.0
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .agent_source_cache import agent_source_cache_path
 from .codex_history import CODEX_HISTORY_FILENAME
 from .date_display import DEFAULT_COMPACT_STYLE, DEFAULT_FULL_STYLE, format_datetime
+from .gemini_source_turns import rendered_time_order
 from .openclaw_history import OPENCLAW_HISTORY_FILENAME, OPENCLAW_SOURCE_LABELS
 
 from .local_media_browser import (
@@ -447,6 +448,30 @@ def find_chat_history_message(
         ),
         None,
     )
+
+
+def _ordered_session_messages(messages: Iterable[ChatHistoryMessage]) -> tuple[ChatHistoryMessage, ...]:
+    """Insert verified Gemini gap fills without rewriting historical keys or dates."""
+    items = tuple(sorted(messages, key=lambda item: (
+        item.message_index, _timestamp_value(item.last_seen_at), item.stable_id,
+    )))
+    if not items or items[0].source != "gemini":
+        return items
+    if any(not item.last_seen_at and item.author_label in {"You", "Gemini"} for item in items):
+        return items
+    order = rendered_time_order(
+        (item.first_seen_at, item.last_seen_at) for item in items
+        if item.author_label == "You" and item.content_html
+    )
+
+    def source_second(item: ChatHistoryMessage) -> float:
+        raw = item.last_seen_at
+        if item.author_label in {"You", "Gemini"} and item.content_html:
+            raw = order.get((item.first_seen_at, raw), raw)
+        # Takeout and browser copies can differ by a fraction of a second.
+        return int(_timestamp_value(raw)) if raw else float("inf")
+
+    return tuple(sorted(items, key=source_second))
 
 
 def _sort_messages(messages: Iterable[ChatHistoryMessage], sort: str) -> tuple[ChatHistoryMessage, ...]:
@@ -1012,15 +1037,9 @@ def _query_indexed_history(
             return None
         hydrated = {item.stable_id: item for item in hydrated_neighbors}
         selected = hydrated[selected.stable_id]
-        messages = tuple(sorted(
-            (
-                item for item in loaded_messages
-                if _message_belongs_to_session(item, selected)
-            ),
-            key=lambda item: (
-                item.message_index, _timestamp_value(item.last_seen_at), item.stable_id,
-            ),
-        ))
+        messages = _ordered_session_messages(
+            item for item in loaded_messages if _message_belongs_to_session(item, selected)
+        )
         total_pages = max(1, (len(messages) + safe_page_size - 1) // safe_page_size)
         current_page = min(total_pages, requested_page)
         start = (current_page - 1) * safe_page_size
@@ -1228,16 +1247,7 @@ def query_chat_history(
         if selected_session.source == "zhihu":
             session_messages = _sort_messages(session_messages, sort)
         else:
-            session_messages = tuple(
-                sorted(
-                    session_messages,
-                    key=lambda item: (
-                        item.message_index,
-                        _timestamp_value(item.last_seen_at),
-                        item.stable_id,
-                    ),
-                )
-            )
+            session_messages = _ordered_session_messages(session_messages)
         if query_terms:
             session_messages = tuple(
                 message for message in session_messages if _message_matches_query(message, query_terms)

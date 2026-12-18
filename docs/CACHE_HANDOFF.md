@@ -1,6 +1,6 @@
 # Cache handoff and operating runbook
 
-Documentation version: `v1.35.1-codex.0`
+Documentation version: `v1.35.3-codex.0`
 
 This is the authoritative handoff document for the second Dock item, `Cache`.
 Read it before changing Cache routes, source switching, Text/Media behavior, local
@@ -768,9 +768,36 @@ sessions produce an incomplete status; policy skips do not. Text keeps its SQLit
 and reports failed sessions as incomplete. Switching modes never displays text-message
 counts as downloaded images. Gemini Media is selectable in Local resources.
 
-Conversation timestamps decode the `hNvQHb` RPC envelope separately from the `MaZiqc`
-history list. Reverse the complete newest-first RPC turn sequence before matching it to
-oldest-first rendered messages, preserving entries with missing timestamps. Bot-check detection
+Safari Text excludes the Get app route from discovery. It reads the `hNvQHb` conversation
+pages inside one authenticated Gemini tab. Each request honors the saved pause. Each
+conversation must reach its root with distinct turn IDs, the selected response on every
+turn, matching parent links, and increasing source timestamps. A missing page, broken
+chain, or unverifiable empty transcript is a failure. Media-only references do not
+create synthetic text. Existing rows retain their original keys, HTML, and source dates.
+The worker matches historical prompts and times, including repeated rendered prompt
+bubbles and whole-second Takeout timestamps. A verified extension or an interior
+gap bounded by cached turns receives fresh message keys. Local resources uses
+Gemini source seconds, then stable positions within a second, in both session and
+search results. Sessions with undated rendered turns keep their original order.
+Historical batches with strictly descending rendered times use the reverse pairing
+for comparison and ordering. The original fields remain intact.
+Cancellation discards the unfinished conversation. An unchanged conversation needs no write.
+
+Ordinary starts discover the current sidebar. For an explicit list recheck, supply the
+SHA-256 digest of `discovery_checkpoint.json` as the `gemini_recheck_sha256` form field
+on the Safari Text start request. The worker verifies the recent local file before
+opening Safari, rechecks every ID, and leaves the file unchanged. An expired, invalid,
+or changed checkpoint stops this mode. No path or session URL comes from the request.
+
+If a linked multi-page conversation ends without a cursor but still has a parent,
+the worker retries with a different page size. Only identical selected turns with
+full local coverage and earlier dated messages qualify for `retained_prefixes`.
+These read-only sessions are reported separately. The worker cannot use the suffix
+to publish data or to certify the unseen prefix. A disagreement remains a failure.
+
+Chromium decodes conversation timestamps separately from the `MaZiqc` history list.
+It reverses newest-first turns before matching them to rendered messages, preserving
+entries with missing timestamps. Bot-check detection
 excludes chat content, same-origin conversation navigation links, and hidden challenge elements;
 the known `/unavailable` route cannot satisfy readiness. Media discovery uses block comments
 because Safari's JavaScript adapter collapses whitespace before execution.
@@ -832,8 +859,8 @@ Gemini, Grok, or ChatGPT task windows behind after the task exits.
 
 Gemini Text uses the saved `gemini_scroll_pause_seconds` value. Do not lower the live
 setting merely to accelerate a manual run. Rapid navigation can put Safari into a
-`Failed to open page` state after many sessions; keep the saved 5-second interval on
-this Mac. The Gemini bot-check selector is one JavaScript expression: adjacent string
+`Failed to open page` state after many sessions. Text requests now stay in the same
+tab. The Gemini bot-check selector is one JavaScript expression: adjacent string
 literals must be joined explicitly with `+`, because JavaScript does not concatenate
 them like Python.
 
