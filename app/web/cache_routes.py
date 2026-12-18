@@ -11,7 +11,7 @@ The Safari mutual-exclusion check belongs to the Agent surface, so it arrives as
 capability instead of being reimplemented here.
 """
 
-# Code version: v1.10.1-codex.0
+# Code version: v1.10.2-codex.0
 
 from __future__ import annotations
 
@@ -632,6 +632,12 @@ def register_cache_routes(app: Flask, context: CacheRouteContext) -> None:
             if source_key == "grok":
                 # Grok text and media are separate services; neither takes a mode.
                 runtime.service.start(runtime_config)
+            elif source_key == "gemini" and "gemini_recheck_sha256" in request.form:
+                runtime.service.start(
+                    runtime_config,
+                    content_mode=content_mode,
+                    recheck_checkpoint_sha256=request.form["gemini_recheck_sha256"].strip(),
+                )
             elif source_key == "zhihu":
                 runtime.service.start(
                     runtime_config,

@@ -1,6 +1,6 @@
 """Prepare exact WeChat conversation summaries outside document requests."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.1.0-codex.0
 
 from contextlib import closing
 import logging
@@ -128,6 +128,8 @@ class WechatSummaryWorker:
         )
 
     def _run(self):
+        from ..wechat_archive_remount import recover_after_remount
+
         prepared, observed, failed, recheck_for = None, None, None, None
         stable_after, retry_after, repair_after = 0.0, 0.0, 0.0
         failures = 0
@@ -168,6 +170,12 @@ class WechatSummaryWorker:
 
             try:
                 self._set_state("running")
+                if recover_after_remount(self.repository.path):
+                    # The receipt is a snapshot input. Observe its new identity
+                    # before doing any work against the freshly verified mount.
+                    _LOGGER.info("Verified the remounted WeChat archive. Preparing summaries.")
+                    delay = 0.0
+                    continue
                 if self._prepare(identity, pin):
                     prepared, failed, failures = pin, None, 0
                     repair_after = time.monotonic() + max(_SETTLE_SECONDS, self.interval_seconds)

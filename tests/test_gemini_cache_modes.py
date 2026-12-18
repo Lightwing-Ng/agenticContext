@@ -1,6 +1,6 @@
 """Gemini mode isolation and truthful worker completion.
 
-Code version: v1.1.1-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from dataclasses import asdict
@@ -26,6 +26,25 @@ class ImmediateThread:
 
     def start(self):
         self.target()
+
+
+def test_gemini_recheck_is_explicit_and_does_not_change_the_next_run(tmp_path, macos_host):
+    application = create_app(tmp_path)
+    client = application.test_client()
+    digest = "1" * 64
+    form = {"cache_content_mode": "text", "gemini_browser": "safari"}
+    result = GeminiSyncResult(1, 1, 2, 0, 1, 0, 1, 2, False)
+    with patch("app.core.gemini_service.Thread", ImmediateThread), patch(
+        "app.core.gemini_service.sync_gemini_history", return_value=result,
+    ) as sync, patch("app.web.config_store.save_config"), patch(
+        "app.core.gemini_service.append_shadow_backup_completion",
+        side_effect=lambda message, **_kwargs: message,
+    ):
+        response = client.post("/cache/gemini/start", data={**form, "gemini_recheck_sha256": digest})
+        assert response.status_code == 302
+        assert sync.call_args.kwargs["recheck_checkpoint_sha256"] == digest
+        assert client.post("/cache/gemini/start", data=form).status_code == 302
+        assert sync.call_count == 2 and sync.call_args.kwargs["recheck_checkpoint_sha256"] is None
 
 
 @pytest.mark.parametrize("mode", ("text", "media"))

@@ -1,6 +1,6 @@
 # Gemini Takeout import and browser refresh protection
 
-Documentation version: `v2.0.0-codex.0`
+Documentation version: `v2.0.2-codex.0`
 
 The Gemini browser collector can expose only a rendered portion of a long conversation.
 An official Google Takeout export provides a separate source for recovering older text. The
@@ -88,20 +88,32 @@ in Local resources. Generated-media counts do not prove that generated output by
 
 ## Browser refresh protection
 
-Browser refreshes use a conservative write path separate from authoritative session replacement.
+Rendered browser refreshes use a conservative write path separate from authoritative session replacement.
 An equal snapshot preserves every existing row. An extension can append only after the old
 message positions, roles, text, and source timestamps establish a complete matching prefix.
 A shorter, conflicting, or unprovable snapshot preserves the cached conversation and reports
 the session as incomplete. Existing message keys and media bindings remain stable.
 
-This protects recovered history; it does not make the rendered browser collector a complete
-long-conversation exporter. The existing authoritative replacement API remains available to
-callers that possess a complete, deliberate replacement.
+Safari Text reads selected responses directly from all pages of the conversation RPC.
+It checks conversation ownership, the path to the root, and source chronology before any
+write. A duplicated prompt or a matching collapsed preview followed by the full prompt
+can establish a match. Takeout variants stay intact. A missing interior turn requires
+an earlier match and confirmation of the latest cached turn. New records receive unused
+positions, and Local resources displays verified turns in source order. Neither path
+deletes historical messages absent from the current branch.
+
+Undated rendered prompts must match distinct positions in source order. Unknown dates
+stay unknown, and their presence prevents speculative historical gap fills. For a batch
+with strictly descending rendered dates, the reader tests the reverse time pairing
+against the original prompts. A truncated branch never updates the archive. An identical
+multi-page suffix confirmed at two page sizes may be reported separately as read-only
+when every visible turn is covered and earlier dated history exists locally.
 
 ## Verification
 
-The focused synthetic tests are `tests/test_gemini_export_import.py` and
-`tests/test_gemini_downloader.py`. They use temporary stores and fabricated activity HTML;
-real exports, caches, attachment bytes, and account identifiers must never enter Git fixtures.
+The focused synthetic tests are `tests/test_gemini_export_import.py`,
+`tests/test_gemini_source_turns.py`, and `tests/test_gemini_downloader.py`.
+They use temporary stores and fabricated conversation payloads and activity HTML.
+Real exports, caches, attachment bytes, and account identifiers must never enter Git fixtures.
 Run these tests and the repository quality gate before publishing importer changes. See the
 [testing guide](TESTING.md) and [cache runbook](CACHE_HANDOFF.md).

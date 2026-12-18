@@ -1498,7 +1498,8 @@ media, catalog, or Parquet state.
 selected authenticated Safari session
   -> one standard task-owned background window
   -> Gemini virtualized conversation navigation
-  -> rendered user-query and model-response extraction
+  -> same-origin conversation pages in the same tab
+  -> selected response, ancestry, and timestamp validation through the root turn
   -> transactional local_store/llm/gemini/history.sqlite3 commit
   -> native window close with Safari window-ID verification
 ```
@@ -1508,9 +1509,17 @@ current window, never creates a replacement after the user closes the owned wind
 and never leaves a hidden or blank reusable shell. Window creation, session probes, and
 X likes collection share this context so failure paths still run exact-window cleanup.
 The context restores the user's previous frontmost application after Safari window work,
-and JavaScript execution is bounded by a macOS-only AppleScript timeout. Conversation rows are
-replaced atomically per session, so a stopped run preserves every previously verified
-session without duplicating messages.
+and JavaScript execution is bounded by a macOS-only AppleScript timeout. Safari Text reads the
+conversation RPC without navigating to individual chats. It verifies the complete selected
+branch before writing new text. Existing rendered rows, Takeout variants, and their keys remain
+intact. A verified interior gap uses new message keys and source-time ordering for
+session detail. A stopped or incomplete page cannot publish a partial conversation.
+Three consecutive unreadable conversations stop the run and preserve its discovery checkpoint.
+An explicit Safari Text recheck binds the worker to the SHA-256 digest of that recent
+checkpoint and refreshes every listed session. A terminal multi-page suffix with a
+missing root can only receive a read-only result. Two page sizes must produce the
+same selected chain, every visible turn must already be represented, and earlier
+dated history must be present locally. The completion summary reports this limitation.
 The Windows path uses the Edge/Chromium controller and does not use a Safari window or
 AppleScript. Its approved `.ps1` verification paths run through PowerShell, and
 `taskkill /T /F` is used for process-tree cleanup where applicable.

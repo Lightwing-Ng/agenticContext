@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.70.0-codex.0`
+Documentation version: `v1.70.1-codex.0`
 
 ## Bounded native resource details
 
@@ -440,6 +440,10 @@ archive counts and apply current viewing names to verified owners. Refresh and
 export require their own source verification. Primary conversation detail offers
 the last primary archive page and shows the disabled refresh action with its
 verification requirement.
+
+Use the [WeChat archive recovery runbook](WECHAT_ARCHIVE_RECOVERY.md) to distinguish
+primary preview counts, historical signed summaries, and the current verified view, and
+to recover safely after an archive remount or identity change.
 
 Mac SQLCipher database keys are scoped to the native account directory and database. Keep raw
 keys outside the repository and disposable workstations, in a private local directory with
