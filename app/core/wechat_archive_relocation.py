@@ -1,6 +1,6 @@
 """Read an owner-attested relocation of exact WeChat archive artifacts.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 
 This optional receipt maps retired file identities to separately verified local
 files. Ordinary reads cannot mint it, and changes to any attested file invalidate
@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
 
 from .wechat_browser_snapshot import _read_private, _read_signing_key, _unique
 
@@ -20,6 +21,8 @@ DOMAIN = b"agenticContext:wechat-archive-relocation-v1\0"
 NAVIGATION_FILENAME = "navigation-relocation-v1.proof"
 NAVIGATION_DOMAIN = b"agenticContext:wechat-navigation-relocation-v1\0"
 VERSION = 2
+HASHED_VERSION = 3
+MAX_ALIASES = 8
 MAX_BYTES = 32 * 1024
 HISTORY = "history.sqlite3"
 CATALOG = "resource_references.sqlite3"
@@ -46,6 +49,11 @@ def receipt_identity(history):
 
 
 def _read(history):
+    receipt = _read_with_digests(history)
+    return receipt[:2] if receipt is not None else None
+
+
+def _read_with_digests(history):
     before = receipt_identity(history)
     if before is None or before.get("unavailable"):
         return None
@@ -56,20 +64,37 @@ def _read(history):
     if not hmac.compare_digest(signature, hmac.digest(key, DOMAIN + payload, "sha256")):
         return None
     value = json.loads(payload, object_pairs_hook=_unique)
+    if not isinstance(value, dict):
+        return None
+    version = value.get("version")
+    if type(version) is not int or version not in {1, VERSION, HASHED_VERSION}:
+        return None
+    keys = {"version", "files"}
+    if version == HASHED_VERSION:
+        keys.add("verified_sha256")
     if (
-        not isinstance(value, dict) or set(value) != {"version", "files"}
-        or type(value["version"]) is not int or value["version"] not in {1, VERSION}
+        set(value) != keys
         or not isinstance(value["files"], dict)
         or set(value["files"]) - (set(_DEPENDENCIES) | set.union(*_DEPENDENCIES.values()))
         or not all(
-            _valid_record(record, allow_aliases=value["version"] == VERSION)
+            _valid_record(record, allow_aliases=version >= VERSION)
             for record in value["files"].values()
         )
         or receipt_identity(history) != before
         or _read_signing_key(directory / "browser_cache" / "signing.key")[1] != key_identity
     ):
         return None
-    return before, value["files"]
+    hashes = value.get("verified_sha256")
+    if version == HASHED_VERSION and not valid_digests(hashes, value["files"]):
+        return None
+    return before, value["files"], hashes
+
+
+def valid_digests(hashes, files):
+    return (
+        isinstance(hashes, dict) and hashes.keys() == files.keys() and HISTORY in hashes
+        and all(isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item) for item in hashes.values())
+    )
 
 
 def _is_pin(pin):
@@ -92,7 +117,7 @@ def _valid_record(record, *, allow_aliases=False):
         return False
     aliases = record["previous_aliases"]
     if (
-        not isinstance(aliases, list) or not 1 <= len(aliases) <= 8
+        not isinstance(aliases, list) or not 1 <= len(aliases) <= MAX_ALIASES
         or not all(_is_pin(alias) for alias in aliases)
     ):
         return False

@@ -1,6 +1,6 @@
 """Contact navigation keeps return destinations local and source links precise.
 
-Code version: v1.3.3-codex.0
+Code version: v1.3.4-codex.0
 """
 
 from __future__ import annotations
@@ -307,6 +307,22 @@ def test_malformed_or_missing_message_source_is_not_redirected(contact_app):
             app.test_client().get("/browser/wechat/messages/" + identifier).status_code
             == 404
         )
+
+
+@pytest.mark.parametrize("stage", ["_timeline_conversation_id", "_timeline_tables"])
+def test_message_source_waits_for_the_complete_timeline(contact_app, monkeypatch, stage):
+    app, fixture = contact_app
+    item = query_contact_analysis(fixture.store, CID)["items"][0]
+    identifier = item["id"] if stage == "_timeline_tables" else "0" * 64
+
+    def incomplete(*args, **kwargs):
+        raise analysis.WechatTimelineProjectionError("stale")
+
+    monkeypatch.setattr(analysis.WechatArchiveRepository, stage, incomplete)
+    response = app.test_client().get("/browser/wechat/messages/" + identifier)
+    assert response.status_code == 503
+    assert "Location" not in response.headers
+    assert b"Traceback" not in response.data
 
 
 @pytest.fixture

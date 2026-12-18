@@ -1,6 +1,6 @@
 """Aggregate one verified contact's text occurrences without merging namesakes.
 
-Code version: v1.25.3-codex.0
+Code version: v1.25.5-codex.0
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from urllib.parse import unquote
 
 from .wechat_archive import (
     WechatArchiveRepository,
+    WechatTimelineProjectionError,
     _file_identity,
     _identifier,
     _time_fields,
@@ -3770,6 +3771,14 @@ def export_contact_analysis_items(
 
 def message_source_location(local_store_root, message_id, *, page_size=100):
     """Locate an occurrence through the browser's preferred chronological event."""
+    try:
+        return _message_source_location(local_store_root, message_id, page_size=page_size)
+    except WechatTimelineProjectionError as error:
+        # A partial timeline cannot supply a trustworthy page or anchor.
+        raise ContactAnalysisSourceChanged("The message timeline is not ready.") from error
+
+
+def _message_source_location(local_store_root, message_id, *, page_size):
     from .wechat_conversation_events import (
         canonical_message_table,
         conversation_events,
