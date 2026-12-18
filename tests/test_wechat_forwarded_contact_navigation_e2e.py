@@ -1,6 +1,6 @@
 """Forwarded contact sources reveal only the required transcript ancestors.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from werkzeug.serving import make_server
 from tests import test_sidebar_e2e as sidebar_fixtures
 from tests import test_wechat_contact_analysis_routes as route_fixtures
 from tests.test_wechat_forwarded_contact_analysis import CID, NESTED
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = sidebar_fixtures.disposable_browser
@@ -88,6 +89,11 @@ def test_nested_contact_source_and_return_preserve_disclosure_scope(
         )
 
         # Returning from a child contact must not open every sibling's provenance.
+        guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if guide.is_visible():
+            # Fragment navigation can move focus off the hover-revealed close button.
+            guide.hover()
+        _dismiss_key_guide(page)
         target.locator(":scope > details.wechat-provenance > summary").press("Enter")
         expect(target.locator(":scope > details.wechat-provenance")).to_have_attribute(
             "open", ""

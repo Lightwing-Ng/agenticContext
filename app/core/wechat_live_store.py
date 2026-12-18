@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.5.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from contextlib import closing
@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS live_session_sequence ON events(conversation_id,sequence);
 CREATE INDEX IF NOT EXISTS live_session_time ON events(conversation_id,time_sort,ordinal,id);
 CREATE INDEX IF NOT EXISTS live_server ON events(account,peer,server);
+CREATE INDEX IF NOT EXISTS live_sender ON events(sender_id,sequence);
+CREATE INDEX IF NOT EXISTS live_embedded ON events(sequence)
+ WHERE instr(provenance,'"text_components"')>0;
 CREATE INDEX IF NOT EXISTS live_recall_notices ON events(conversation_id,sequence)
  WHERE ordinal % 2 = 1;
 """
@@ -93,29 +96,48 @@ def _native_group_session(owner, peer):
     return "wechat:" + _identifier(partition, peer)
 
 
+def direct_session(owner, peer):
+    """Address a newly captured private chat without rewriting its saved route."""
+    from .wechat_contacts import classify_wechat_identifier
+
+    if not owner or classify_wechat_identifier(peer)["kind"] not in {"wechat_account", "wechat_identity"}:
+        return ""
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    return "wechat:" + _identifier(partition, peer)
+
+
 def _event_id(owner, peer, server, message_type, recall, text):
     key = [owner, peer, server, message_type, "recall" if recall else "message", text]
     return hashlib.sha256(("wechat-live-v1\0" + _json(key)).encode()).hexdigest()
 
 
-def live_image_reference(row, proof, owner, peer):
-    """Bind historical and incoming Live image metadata to the original scoped event."""
+def matches_live_message(identifier, text, proof, owner, peer, message_type):
+    """Check a non-recall Live event against the same identity used by the writer."""
     from .wechat_mac_refresh_projection import is_native_server_id
 
-    resource = proof.get("resource_reference")
     capture = proof.get("live_capture")
     server = proof.get("server_id")
     epoch = proof.get("unix_timestamp")
+    return (
+        isinstance(owner, str) and bool(owner) and isinstance(peer, str) and bool(peer)
+        and is_native_server_id(server) and proof.get("message_type") == message_type
+        and type(epoch) is int and epoch > 0
+        and isinstance(capture, dict) and type(capture.get("local_id")) is int
+        and capture["local_id"] > 0 and bool(capture.get("shard")) and bool(capture.get("commit_id"))
+        and identifier == _event_id(owner, peer, server, message_type, False, text)
+    )
+
+
+def live_image_reference(row, proof, owner, peer):
+    """Bind historical and incoming Live image metadata to the original scoped event."""
+    resource = proof.get("resource_reference")
     if (
-        not owner or not peer or not is_native_server_id(server)
-        or proof.get("message_type") != 3 or proof.get("text_extraction_kind") != "resource_placeholder"
+        proof.get("text_extraction_kind") != "resource_placeholder"
         or not isinstance(resource, dict) or resource.get("kind") != "image"
         or resource.get("availability") != "metadata_only"
         or resource.get("account_id", owner) != owner or resource.get("peer_id", peer) != peer
-        or type(epoch) is not int or epoch <= 0 or resource.get("native_time") != epoch
-        or not isinstance(capture, dict) or type(capture.get("local_id")) is not int
-        or capture["local_id"] <= 0 or not capture.get("shard") or not capture.get("commit_id")
-        or row["id"] != _event_id(owner, peer, server, 3, False, row["text"])
+        or resource.get("native_time") != proof.get("unix_timestamp")
+        or not matches_live_message(row["id"], row["text"], proof, owner, peer, 3)
     ):
         return None
     return {**resource, "account_id": owner, "peer_id": peer}
@@ -286,6 +308,7 @@ class LiveSessionPin:
     sequence: int = 0
     rows: int = 0
     native_session: str = ""
+    unfiled: tuple = ()
 
 
 class LiveReadSourceChanged(ValueError):
@@ -366,15 +389,69 @@ def session_read_pin(history, session, *, through=None):
     if through is not None:
         sql += " AND sequence<=?"
         args += (through,)
+    unfiled = ()
     with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("BEGIN")
+        if not native and session:
+            for owner, peer in connection.execute(
+                "SELECT DISTINCT account,peer FROM events WHERE conversation_id=''"
+            ):
+                if direct_session(owner, peer) == session:
+                    unfiled = (owner, peer)
+                    sql = sql.replace("conversation_id=?", "(conversation_id=? OR "
+                                      "(conversation_id='' AND account=? AND peer=?))")
+                    args = (session, owner, peer, *args[1:])
+                    break
         sequence, rows = connection.execute(sql, args).fetchone()
     if _database_generation(path) != database:
         raise LiveReadSourceChanged("The live database changed while checking the conversation.")
-    return LiveSessionPin(database, sequence, rows, native)
+    return LiveSessionPin(database, sequence, rows, native, unfiled)
 
 
 def live_message_conversation(history, identifier):
-    return _lookup(history, "SELECT conversation_id FROM events WHERE id=?", identifier) or None
+    uri = _reader_uri(_path(history))
+    if not uri:
+        return None
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        row = connection.execute(
+            "SELECT conversation_id,account,peer FROM events WHERE id=?", (identifier,)
+        ).fetchone()
+        return (row[0] or direct_session(row[1], row[2]) or None) if row else None
+
+
+def live_conversation(connection, history, conversations, session):
+    """Expose one verified new chat only for an explicit source lookup."""
+    if not session or not _SESSION.fullmatch(session) or not _TABLE.fullmatch(conversations):
+        return conversations
+    if connection.execute(f"SELECT 1 FROM {conversations} WHERE id=?", (session,)).fetchone():
+        return conversations
+    uri = _reader_uri(_path(history))
+    if not uri:
+        return conversations
+    from .wechat_global_refresh import _has_verified_native_partition
+
+    with closing(sqlite3.connect(uri, uri=True)) as live:
+        for owner, peer, route in live.execute(
+            "SELECT DISTINCT account,peer,conversation_id FROM events WHERE conversation_id IN (?,'')",
+            (session,),
+        ):
+            group = bool(route and session == _native_group_session(owner, peer))
+            if not group and direct_session(owner, peer) != session:
+                continue
+            key = "account:" + owner
+            if not _has_verified_native_partition(connection, key, owner):
+                continue
+            partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+            connection.execute(f"CREATE TEMP TABLE live_chat AS SELECT * FROM {conversations} LIMIT 0")
+            connection.execute(
+                "INSERT INTO live_chat VALUES(?,?,?,?,?,?,0,0,0,'','','')",
+                (session, partition, key, peer, peer, "group" if group else "direct"),
+            )
+            connection.execute(
+                f"CREATE TEMP VIEW live_chats AS SELECT * FROM {conversations} UNION ALL SELECT * FROM live_chat"
+            )
+            return "temp.live_chats"
+    return conversations
 
 
 def mark_direct_senders(connection, conversation, rows):
@@ -443,6 +520,10 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
     if not revision:
         return upstream
     native = read_pin.native_session
+    if read_pin.unfiled and (
+        read_pin.unfiled != (owner, peer) or direct_session(owner, peer) != session
+    ):
+        raise LiveReadSourceChanged("The new private chat changed during the read.")
     if native:
         route = _native_direct_route(connection, session)
         if not route or (route.session, route.owner, route.peer) != (native, owner, peer):
@@ -458,7 +539,7 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
         connection.execute("CREATE TEMP TABLE live_visible(sequence INTEGER PRIMARY KEY)")
         connection.execute("INSERT INTO temp.live_scope VALUES(?,?,?,?,?)", (session, owner, peer, revision, native))
         connection.create_function("live_casefold", 1, str.casefold, deterministic=True)
-        if native:
+        if native or read_pin.unfiled:
             # The selected export keeps its own archive. Only authenticated Live
             # rows share this read-time route. Their IDs and payloads stay intact.
             connection.execute(
@@ -480,7 +561,7 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
     # even when the original and its recall share a server ID and timestamp.
     connection.execute("DELETE FROM temp.live_visible")
     source = live_event_source(connection)
-    indexed = "" if native else " INDEXED BY live_session_time"
+    indexed = "" if native or read_pin.unfiled else " INDEXED BY live_session_time"
     connection.execute(
         f"INSERT INTO temp.live_visible SELECT m.sequence FROM {source} m "
         "WHERE m.conversation_id=?1 AND m.account=?2 AND m.peer=?3 AND m.sequence<=?4 "

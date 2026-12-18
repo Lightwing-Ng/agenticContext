@@ -1,6 +1,6 @@
 """Read-only WeChat archive queries for the Tunnel MCP tools.
 
-Code version: v1.2.5-codex.0
+Code version: v1.2.8-codex.0
 
 The tools address only the configured ``local_store/messaging/wechat`` archive.
 Callers cannot pass a filesystem path. Connections use SQLite ``mode=ro`` and
@@ -34,6 +34,9 @@ from app.core.wechat_contact_analysis import (
     _cache_ready,
     _check_reference_sources,
     _project_reference_rows,
+    _reference_source_queries,
+    _retained_native_fingerprint,
+    _STATEMENT_COLUMNS,
     _sources,
     contact_analysis_cache_path,
 )
@@ -440,21 +443,27 @@ def _search_contact(
     history = wechat_archive_path(root)
     names = WechatDisplayNames(root)
     try:
-        with _readonly(cache) as connection:
-            verified_accounts = _attach_reference_archive(connection, history)
-            where, parameters = _reference_filters(
-                query, conversation_id, start, end
+        with _readonly(cache, allow_temp=True) as connection:
+            # The remote archive interface remains scoped to published sources.
+            verified_accounts, sources = _attach_reference_archive(
+                connection, history, contact=scope["contact_profile"]
             )
-            total = connection.execute(
-                "SELECT COUNT(*) FROM refs r "
-                + (
+            where, parameters = _reference_filters("", conversation_id, start, end)
+            if query:
+                match_where, match_parameters = _reference_filters(query, conversation_id, start, end)
+                connection.execute("CREATE TEMP TABLE matching_refs(id TEXT PRIMARY KEY) WITHOUT ROWID")
+                search = (
+                    "INSERT OR IGNORE INTO matching_refs SELECT r.id FROM refs r "
                     "CROSS JOIN archive.messages m ON m.id=r.parent_message_id "
                     "JOIN archive.conversations c ON c.id=r.conversation_id "
-                    "JOIN archive.partitions p ON p.id=r.source_id "
-                    if query
-                    else ""
+                    "JOIN archive.partitions p ON p.id=r.source_id " + match_where
                 )
-                + where,
+                for statement in _reference_source_queries(search, sources):
+                    connection.execute(statement, match_parameters)
+                where, parameters = " WHERE r.id IN (SELECT id FROM matching_refs)", []
+            connection.execute("PRAGMA query_only=ON")
+            total = connection.execute(
+                "SELECT COUNT(*) FROM refs r " + where,
                 parameters,
             ).fetchone()[0]
             unknown_time_excluded = 0
@@ -467,27 +476,27 @@ def _search_contact(
                 ).fetchone()[0]
             pages = max(1, math.ceil(total / page_size)) if total else 1
             direction = "ASC" if sort == "oldest" else "DESC"
-            rows = connection.execute(
-                "SELECT m.*,c.title AS conversation_title,c.kind,c.peer_id,r.source_id,"
-                "r.account_key,p.account_id,p.account_label,p.identity_status,p.source_label,"
-                "p.source_file,r.id AS reference_id,r.parent_message_id,r.component_path,"
-                "r.anchor_id,r.time_sort AS reference_time_sort,"
-                "r.timestamp_value AS reference_timestamp_value,"
-                "r.timestamp_label AS reference_timestamp_label,"
-                "r.time_basis AS reference_time_basis,r.source_clock "
-                "FROM refs r CROSS JOIN archive.messages m ON m.id=r.parent_message_id "
-                "JOIN archive.conversations c ON c.id=r.conversation_id "
-                "JOIN archive.partitions p ON p.id=r.source_id"
-                + where
-                + " ORDER BY r.has_time DESC,r.time_sort "
-                + direction
-                + ",r.ordinal "
-                + direction
-                + ",r.id "
-                + direction
-                + " LIMIT ? OFFSET ?",
+            identifiers = [row[0] for row in connection.execute(
+                "SELECT r.id FROM refs r " + where
+                + f" ORDER BY r.has_time DESC,r.time_sort {direction},r.ordinal {direction},r.id {direction}"
+                " LIMIT ? OFFSET ?",
                 [*parameters, page_size, (page - 1) * page_size],
-            ).fetchall()
+            )]
+            sql = (
+                "SELECT " + _STATEMENT_COLUMNS
+                + "FROM refs r CROSS JOIN archive.messages m ON m.id=r.parent_message_id "
+                "JOIN archive.conversations c ON c.id=r.conversation_id "
+                "JOIN archive.partitions p ON p.id=r.source_id "
+                "WHERE r.id IN (SELECT value FROM json_each(?))"
+            )
+            by_id = {
+                row["reference_id"]: row
+                for statement in _reference_source_queries(sql, sources)
+                for row in connection.execute(statement, (json.dumps(identifiers),))
+            }
+            if len(by_id) != len(identifiers):
+                raise ContactAnalysisSourceChanged("A contact reference lost its published source.")
+            rows = [by_id[identifier] for identifier in identifiers]
             parents = {row["id"]: dict(row) for row in rows}
             projection_rows = _snapshot_source_rows(connection, rows, schema="archive")
             for row in projection_rows:
@@ -512,6 +521,8 @@ def _search_contact(
             embedded_contacts = _forwarded_sender_contacts(root, projected, parents)
         validate_contact_analysis_scope(root, scope)
     except (ContactAnalysisSourceChanged, ValueError, OSError) as exc:
+        if getattr(exc.__cause__, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            raise _unreadable(exc.__cause__) from exc
         raise WechatArchiveQueryError("source_changed", str(exc), contact=contact) from exc
     except sqlite3.DatabaseError as exc:
         raise _unreadable(exc) from exc
@@ -1033,6 +1044,7 @@ def _conversation_count(root: Path, contact_id: str, fingerprint: str | None) ->
     if _CONTACT_ID.fullmatch(contact_id) is None:
         return {"conversation_count": None, "conversation_count_status": "not_indexed"}
     cache = contact_analysis_cache_path(root, contact_id)
+    fingerprint = _retained_native_fingerprint(root, cache, contact_id, fingerprint)
     problem = _index_problem(cache, fingerprint)
     if problem is not None:
         return {"conversation_count": None, "conversation_count_status": problem[0]}

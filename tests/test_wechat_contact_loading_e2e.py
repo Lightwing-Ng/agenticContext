@@ -1,6 +1,6 @@
 """Contact loading keeps one stable shared dialog and never refreshes the document.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from playwright.sync_api import expect
 
 from app.core.wechat_contact_analysis import query_contact_analysis
 from tests import test_wechat_contact_analysis_e2e as fixtures
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = fixtures.disposable_browser
@@ -304,6 +305,7 @@ def test_browser_back_cancels_contact_polling_and_does_not_mutate_the_source_pag
     )
     try:
         page.goto(source_url, wait_until="networkidle")
+        _dismiss_key_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()

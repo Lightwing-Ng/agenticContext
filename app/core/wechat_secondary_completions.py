@@ -1,6 +1,6 @@
 """Stage and read evidence-checked message completions in one derived SQL catalog.
 
-Code version: v1.5.2-codex.0
+Code version: v1.5.3-codex.0
 
 Original history, resource catalogs, account boundaries, and recovery-bank pins
 remain unchanged. Strategies produce either exact resource-row replacements or
@@ -1419,6 +1419,7 @@ def _validate_entries(
     validate_append_uniqueness=True,
     rowid_range=None,
     snapshots=None,
+    message_ids=None,
 ):
     register_json_codec(derived)
     if snapshots is None:
@@ -1427,6 +1428,9 @@ def _validate_entries(
     if conversation_id is not None:
         filters.append("conversation_id=?")
         parameters.append(conversation_id)
+    if message_ids is not None:
+        filters.append("id IN (SELECT value FROM json_each(?))")
+        parameters.append(_json(sorted(message_ids)))
     if operation is not None:
         if operation not in {"append", "replace"}:
             raise ValueError("Unsupported completion validation operation.")
@@ -2723,9 +2727,43 @@ def _remember_selection(connection, key, retained_count, projected_count):
             _ACTIVE_SELECTIONS.popitem(last=False)
 
 
+def _contact_replacements(derived, history, catalog, inputs, session, identifiers):
+    """Validate only the requested rows. Never grant a whole-session validation."""
+    inputs.require_current()
+    key = (
+        "contact_replacements", _validation_cache_key(inputs.target, inputs.target_identity, inputs.pins),
+        _json(inputs.relocation), session, _sha(sorted(identifiers)),
+    )
+    with _LOCK:
+        if key in _CACHE:
+            return _CACHE[key]
+    selected = []
+    for identifier, entry_session, operation, projected_session in derived.execute(
+        "SELECT a.value,e.conversation_id,e.operation,m.conversation_id FROM json_each(?) a "
+        "LEFT JOIN entries e ON e.id=a.value LEFT JOIN messages m ON m.id=a.value",
+        (_json(sorted(identifiers)),),
+    ):
+        if entry_session is None and projected_session is None:
+            continue
+        if entry_session != session or projected_session != session or operation != "replace":
+            raise ValueError("A contact replacement lost its matching source or conversation.")
+        selected.append(identifier)
+    selected = tuple(selected)
+    if selected:
+        _validate_entries(
+            derived, history, catalog, conversation_id=session, message_ids=selected,
+            validate_append_uniqueness=False,
+        )
+    inputs.require_current()
+    if len(selected) <= _MAX_SELECTION_IDS:
+        with _LOCK:
+            _cache_validation(key, selected)
+    return selected
+
+
 def attach_secondary_message_completions(
     connection, history_path, conversation_table, message_table, *, conversation_id=None,
-    conversation_ids=None, selection_pin=None,
+    conversation_ids=None, selection_pin=None, contact_message_ids=None,
 ):
     """Apply validated rows in SQL before paging, search, export, or event grouping."""
     history_path = Path(history_path)
@@ -2748,13 +2786,23 @@ def attach_secondary_message_completions(
         ):
             if not _matches_read_pins(derived, history_path, pins):
                 return conversation_table, message_table, "stale"
-            if conversation_id is not None and conversation_ids is None:
-                conversation_ids = (conversation_id,)
-            scopes = _validate_completion_catalog(
-                derived, history, catalog, target=target, history_path=history_path,
-                target_identity=target_identity, pins=pins, relocation=relocation,
-                conversation_ids=conversation_ids,
-            )
+            if contact_message_ids is not None:
+                if not conversation_id or conversation_ids is not None or selection_pin:
+                    raise ValueError("A contact lookup requires one conversation.")
+                inputs = _CompletionValidationInputs(target, history_path, target_identity, pins, relocation)
+                replacements = _contact_replacements(
+                    derived, history, catalog, inputs, conversation_id, contact_message_ids
+                )
+                if not replacements:
+                    return conversation_table, message_table, "absent"
+            else:
+                if conversation_id is not None and conversation_ids is None:
+                    conversation_ids = (conversation_id,)
+                scopes = _validate_completion_catalog(
+                    derived, history, catalog, target=target, history_path=history_path,
+                    target_identity=target_identity, pins=pins, relocation=relocation,
+                    conversation_ids=conversation_ids,
+                )
         attached = {
             row[1]: row[2] for row in connection.execute("PRAGMA database_list")
         }
@@ -2789,7 +2837,10 @@ def attach_secondary_message_completions(
         )
         from .wechat_completion_selection import BoundedActiveSelection
 
-        if saved is None:
+        if contact_message_ids is not None:
+            with BoundedActiveSelection(connection, message_table) as active_selection:
+                active_selection.insert_contact_replacements(replacements)
+        elif saved is None:
             with BoundedActiveSelection(connection, message_table) as active_selection:
                 for scope in scopes:
                     active_selection.insert_browser_active_ids(conversation_id=scope)
@@ -2819,6 +2870,9 @@ def attach_secondary_message_completions(
             + projected
             + " FROM secondary_completion_active a JOIN secondary_completions.messages m ON m.id=a.id"
         )
+        if contact_message_ids is not None:
+            inputs.require_current()
+            return conversation_table, MESSAGE_TABLE, "ready"
         connection.execute("DROP VIEW IF EXISTS temp." + CONVERSATION_TABLE)
         connection.execute(
             "DROP TABLE IF EXISTS temp.secondary_completion_conversations"

@@ -1,6 +1,6 @@
 """Apply bounded, authenticated resource details without rewriting source catalogs.
 
-Code version: v1.10.0-codex.0
+Code version: v1.10.1-codex.0
 """
 
 from contextlib import contextmanager
@@ -838,7 +838,7 @@ def _indexed_detail_superseded(current, entry):
 
 def attach_resource_details(
     connection, history_path, conversation_table, message_table, *, conversation_id=None,
-    conversation_ids=None,
+    conversation_ids=None, message_ids=None,
 ):
     """Apply verified replacements before SQL paging, search and session exports."""
     if (
@@ -893,11 +893,14 @@ def attach_resource_details(
 
         selected = set(conversation_ids) if conversation_ids is not None else None
         for entry in entries:
+            if message_ids is not None and entry["message_id"] not in message_ids:
+                continue
             scope = entry["conversation"]["id"]
             if (conversation_id is None or scope == conversation_id) and (selected is None or scope in selected):
                 replay(entry)
         for entry, projected_sha, source_key in indexed_entries(
             indexed, index_pin, conversation_id=conversation_id, conversation_ids=conversation_ids,
+            message_ids=message_ids,
         ):
             replay(entry, projected_sha, source_key)
         if registry_identity(history_path) != identity or index_identity(indexed) != index_pin:

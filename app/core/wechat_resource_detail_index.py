@@ -1,6 +1,6 @@
 """Store larger resource detail batches with indexed, replayable native proof.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from contextlib import closing
@@ -63,7 +63,7 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def _read(connection, conversation_id, conversation_ids=None):
+def _read(connection, conversation_id, conversation_ids=None, message_ids=None):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     if version not in {1, VERSION}:
         raise ValueError("Unsupported resource detail index version.")
@@ -75,6 +75,9 @@ def _read(connection, conversation_id, conversation_ids=None):
     if conversation_ids is not None:
         filters = " WHERE e.conversation_id IN (SELECT value FROM json_each(?))"
         parameters = (_json(conversation_ids),)
+    if message_ids is not None:
+        filters += (" AND " if filters else " WHERE ") + "e.message_id IN (SELECT value FROM json_each(?))"
+        parameters += (_json(sorted(message_ids)),)
     query = (
         "SELECT e.*,c.body AS scope,s.body AS source,w.body AS witness "
         "FROM entries e LEFT JOIN scopes c ON c.id=e.scope_key "
@@ -114,7 +117,7 @@ def _read(connection, conversation_id, conversation_ids=None):
         yield entry, row["projected_sha256"], row["source_key"]
 
 
-def indexed_entries(path, identity, *, conversation_id=None, conversation_ids=None):
+def indexed_entries(path, identity, *, conversation_id=None, conversation_ids=None, message_ids=None):
     """Read only the selected scope while checking the immutable file pin."""
     if identity is None:
         return
@@ -122,7 +125,7 @@ def indexed_entries(path, identity, *, conversation_id=None, conversation_ids=No
         raise ValueError("Resource detail index changed before reading.")
     with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
-        yield from _read(connection, conversation_id, conversation_ids)
+        yield from _read(connection, conversation_id, conversation_ids, message_ids)
     if index_identity(path) != identity:
         raise ValueError("Resource detail index changed during validation.")
 

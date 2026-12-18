@@ -1,6 +1,6 @@
 """Bound private compaction probes to candidate IDs and scalar notice membership.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 The validated upstream view remains authoritative. Candidate rows and duplicate
 upstream observations retain their existing SQLite comparison semantics.
 """
@@ -8,6 +8,7 @@ upstream observations retain their existing SQLite comparison semantics.
 from __future__ import annotations
 
 from heapq import merge
+from itertools import batched
 
 
 ENTRY_BATCH_SIZE = 256
@@ -162,6 +163,18 @@ class BoundedActiveSelection:
         for operation in ("replace", "append"):
             for _ in self._prepared_batches(_SECONDARY_ENTRIES, operation, conversation_id):
                 self.connection.execute(query)
+
+    def insert_contact_replacements(self, identifiers):
+        """Apply the same original-row equality to verified replacement IDs only."""
+        query = (
+            "INSERT INTO temp.secondary_completion_active SELECT e.id FROM "
+            + _BATCH + " a CROSS JOIN " + _SECONDARY_ENTRIES
+            + " e ON e.id=a.id WHERE e.operation='replace' AND "
+            + self.common._active_predicate(_ROWS, membership_table=_MEMBERS)
+        )
+        for batch in batched(identifiers, ENTRY_BATCH_SIZE):
+            self._scope(batch)
+            self.connection.execute(query)
 
     def _prepared_batches(self, entry_table, operation, conversation_id):
         previous = None
