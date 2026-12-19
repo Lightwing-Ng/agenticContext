@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.21.2-codex.0
+# Code version: v1.21.5-codex.0
 
 from __future__ import annotations
 
@@ -1986,6 +1986,10 @@ class WechatArchiveRepository:
             if kind != "all":
                 where.append("c.kind=?")
                 params.append(kind)
+            if session:
+                from .wechat_live_store import live_conversation
+
+                conversation_table = live_conversation(connection, self.path, conversation_table, session)
             join = f" FROM {conversation_table} c JOIN partitions p ON p.id=c.partition_id "
             filters = " WHERE " + " AND ".join(where) if where else " WHERE 1=1"
             current = None

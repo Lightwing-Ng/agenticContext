@@ -1,6 +1,6 @@
 """Contact analysis uses verified identity and preserves same-tab chat navigation.
 
-Code version: v1.4.3-codex.0
+Code version: v1.4.4-codex.0
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from app.web.config_store import SavedConfigStore
 from tests import test_sidebar_e2e
 from tests.test_wechat_archive import make_archive
 from tests.test_wechat_contacts import bind, insert_contact
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = test_sidebar_e2e.disposable_browser
@@ -402,6 +403,7 @@ def test_contact_link_aggregates_verified_accounts_and_back_restores_chat(
     )
     try:
         page.goto(source_url, wait_until="networkidle")
+        _dismiss_key_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()

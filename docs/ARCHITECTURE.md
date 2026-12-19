@@ -1,6 +1,6 @@
 # Architecture guide
 
-Documentation version: `v1.78.7-codex.0`
+Documentation version: `v1.78.8-codex.0`
 
 ## Runtime flow
 
@@ -1166,6 +1166,28 @@ pagination fetches only the selected primary-key messages, and search stays with
 verified IDs. History/contact file identities pin the cache, input journal sidecars fail closed,
 and atomic publication rejects changed inputs. A source link resolves the message's actual
 timeline page before returning to its original account and conversation.
+
+Large archives share sender positions in `archive_senders.sqlite3` and `mac_senders.sqlite3`
+under `contact_activity/`. Each lookup belongs to one immutable source publication and
+contains no message bodies. It locates candidate rows for the normal identity and
+embedded-author checks. Small archives can use direct lookups. The local contact page
+and CSV also resolve verified supplemental text and the current Live snapshot at read
+time. The read-only MCP tools stay within published archive sources and retain individual
+source occurrences.
+
+For supplemental replies, the reader checks only the selected replacements against
+their exact upstream rows. iPad additions also require checking potential matches at
+the same time. A local read can sign the selected IDs and row digests in the private
+browser cache. Reuse requires matching candidate sets, archive inputs, reader code,
+conversation identity, and original row digests. A miss falls back to the ordinary
+timeline checks. MCP can read these receipts but never publishes them.
+
+Each completed contact index records the conversations where its primary HTML and
+native observations overlap. Changes to other conversation proofs leave the contact
+and any confirmed person view usable. Replacing or withdrawing a relevant proof
+restores the original group memberships before applying the current evidence. Source
+changes, rule changes, and changes to confirmed associations still invalidate their
+dependent views.
 
 Pending contact pages render the shared waiting modal open in the initial HTML. They do not
 send an HTTP Refresh header. `wechat-contact-analysis.js` keeps one modal token and polls the

@@ -1,6 +1,6 @@
 """Aggregate one verified contact's text occurrences without merging namesakes.
 
-Code version: v1.25.5-codex.0
+Code version: v1.27.1-codex.0
 """
 
 from __future__ import annotations
@@ -106,9 +106,9 @@ from .wechat_contact_forwarded_copies import (
 )
 
 
-VERSION = "v1.24.3-codex.0"
+VERSION = "v1.27.1-codex.0"
 INDEX_VERSION = "v1.16.0-codex.0"
-MACOS_CONTACT_VERSION = "v1.0.0-codex.0"
+MACOS_CONTACT_VERSION = "v1.1.0-codex.0"
 CONTACT_QUOTED_PRECEDENCE_VERSION = "v1.0.1-codex.0"
 CONTACT_GROUP_PRECEDENCE_VERSION = "v1.1.0-codex.0"
 _LEGACY_REFERENCE_VERSION = "v1.1.1-codex.0"
@@ -341,18 +341,23 @@ def _source_state(root):
     identities = {str(path.resolve()): _identity(path) for path in (history, contacts)}
     from .wechat_secondary_completions import completion_input_identities
 
-    identities.update(completion_input_identities(history))
-    identities.update(_detail_source_identities(history))
+    additional = completion_input_identities(history) | _detail_source_identities(history)
+    identities.update(additional)
     from .wechat_conversation_events import (
         VERSION as event_version,
         cache_only_summaries,
+        search_count_fingerprint,
     )
 
-    known = cache_only_summaries(WechatArchiveRepository(root))
+    repository = WechatArchiveRepository(root)
+    known = cache_only_summaries(repository)
     event_revision = [
         event_version,
         sorted((key, value) for key, value in known.items() if value),
     ]
+    if event_revision[1]:
+        # Replacing a proof can change which pairs match without changing its count.
+        event_revision.append(search_count_fingerprint(repository, [s for s, _ in event_revision[1]]))
     parts = [
         INDEX_VERSION,
         identities,
@@ -429,6 +434,8 @@ def _source_state(root):
                 "forwarded_author_links_digest": forwarded_author_links_digest(root),
             }
         )
+    if additional:
+        parts.append({"contact_completion_candidates": "v1.0.0-codex.0"})
     bank_path = history.with_name("macos_recovery.sqlite3")
     if bank_path.exists() or bank_path.is_symlink():
         from . import wechat_macos_recovery_bank as bank
@@ -485,6 +492,76 @@ def contact_analysis_cache_path(root, contact_id):
     )
 
 
+def _event_sessions(connection):
+    """Only mixed HTML/native conversations can affect this contact's event unions."""
+    return [row[0] for row in connection.execute(
+        "SELECT conversation_id FROM refs WHERE component_path='[]' GROUP BY conversation_id "
+        "HAVING SUM(source_id GLOB 'html-*')>0 AND SUM(source_id GLOB 'ios-*')>0 "
+        "ORDER BY conversation_id"
+    ) if re.fullmatch(r"wechat:[0-9a-f]{64}", row[0])]
+
+
+def _event_scope_digest(root, checkpoint, contact_id, fingerprint, sessions):
+    from .wechat_conversation_events import cache_only_summaries, search_count_fingerprint
+
+    stamp = ""
+    if sessions:
+        repository = WechatArchiveRepository(root)
+        stamp = search_count_fingerprint(repository, sessions)
+        # A proof can become inapplicable when a dependency changes even
+        # though the file itself has not moved.
+        active = cache_only_summaries(repository, sessions=sessions)
+        if active:
+            stamp = _json([stamp, active])
+    return hashlib.sha256(_json([checkpoint, contact_id, fingerprint, sessions, stamp]).encode()).hexdigest()
+
+
+def _save_event_scope(root, output, contact_id, fingerprint, native_fingerprint):
+    sessions = _event_sessions(output)
+    state = _source_state(root)
+    if state is None or state[2] != native_fingerprint:
+        # A change during construction leaves only the normal upgrade checkpoint.
+        return
+    digest = _event_scope_digest(root, state[3], contact_id, fingerprint, sessions)
+    output.executemany(
+        "INSERT INTO info VALUES(?,?)",
+        [("event_sessions", _json(sessions)), ("event_scope_digest", digest)],
+    )
+
+
+def _retained_native_fingerprint(root, path, contact_id, current, *, association=None):
+    """Keep a complete contact index across proof changes in unrelated conversations."""
+    if path.parent.is_symlink() or not path.is_file() or path.is_symlink():
+        return current
+    try:
+        if path.stat().st_nlink != 1 or any(
+            Path(str(path) + suffix).exists() for suffix in ("-journal", "-wal", "-shm")
+        ):
+            return current
+        with closing(_readonly(path, derived_cache=True)) as db:
+            info = dict(db.execute("SELECT key,value FROM info"))
+        if association is not None and (
+            info.get("person_registry_digest") != association["registry_digest"]
+            or info.get("person_member_contact_ids") != _json(association["member_contact_ids"])
+            or info.get("person_union_version") != CONTACT_MERGE_VERSION
+        ):
+            return current
+        fingerprint = info["fingerprint"]
+        native = info.get("native_source_fingerprint", fingerprint)
+        if native == current or "event_scope_digest" not in info:
+            return current
+        sessions = json.loads(info["event_sessions"])
+        if not isinstance(sessions, list):
+            return current
+        state = _source_state(root)
+        if state is None or state[2] != current:
+            return current
+        digest = _event_scope_digest(root, state[3], contact_id, fingerprint, sessions)
+        return native if info["event_scope_digest"] == digest else current
+    except (ContactAnalysisSourceChanged, KeyError, TypeError, ValueError, OSError, sqlite3.DatabaseError):
+        return current
+
+
 def _analysis_scope(root, contact_id, paths):
     if paths is None:
         return None
@@ -526,7 +603,6 @@ def _analysis_scope(root, contact_id, paths):
         raise ContactAnalysisSourceChanged("A person association's native identity pins changed.")
     native_cache = contact_analysis_cache_path(root, scope["canonical_contact_id"])
     scope.update(
-        native_source_fingerprint=paths[2],
         member_native_identities=identities,
         cache_path=(
             native_cache.with_name("person-" + native_cache.name)
@@ -534,15 +610,19 @@ def _analysis_scope(root, contact_id, paths):
             else native_cache
         ),
     )
+    scope["native_source_fingerprint"] = _retained_native_fingerprint(
+        root, scope["cache_path"], scope["canonical_contact_id"], paths[2],
+        association=scope if scope["is_associated"] else None,
+    )
     scope["source_fingerprint"] = (
         hashlib.sha256(
             _json(
-                [CONTACT_MERGE_VERSION, paths[2], scope["registry_digest"],
+                [CONTACT_MERGE_VERSION, scope["native_source_fingerprint"], scope["registry_digest"],
                  scope["canonical_contact_id"], scope["member_contact_ids"]]
             ).encode()
         ).hexdigest()
         if scope["is_associated"]
-        else paths[2]
+        else scope["native_source_fingerprint"]
     )
     return scope
 
@@ -607,9 +687,16 @@ def _build_person_index(root, contact_id, fingerprint):
     scope = contact_analysis_scope(root, contact_id)
     if scope is None or not scope["is_associated"] or scope["source_fingerprint"] != fingerprint:
         raise ContactAnalysisSourceChanged("The person association changed before indexing.")
+    member_fingerprints = {}
     for member in scope["member_contact_ids"]:
         _check_build_cancelled()
-        _build_index(root, member, scope["native_source_fingerprint"])
+        path = contact_analysis_cache_path(root, member)
+        current = scope["native_source_fingerprint"]
+        retained = _retained_native_fingerprint(root, path, member, current)
+        if not _cache_ready(path, retained):
+            _build_index(root, member, current)
+            retained = current
+        member_fingerprints[member] = retained
     with _build_lock():
         validate_contact_analysis_scope(root, scope)
         target = scope["cache_path"]
@@ -627,7 +714,7 @@ def _build_person_index(root, contact_id, fingerprint):
                 members, inputs = [], {}
                 for member in scope["member_contact_ids"]:
                     path = contact_analysis_cache_path(root, member)
-                    if not _cache_ready(path, scope["native_source_fingerprint"]):
+                    if not _cache_ready(path, member_fingerprints[member]):
                         raise ContactAnalysisSourceChanged("A native member cache is not ready.")
                     inputs[path] = _identity(path)
                     connection = stack.enter_context(closing(_readonly(path, derived_cache=True)))
@@ -638,7 +725,10 @@ def _build_person_index(root, contact_id, fingerprint):
                     summary = copy_contact_reference_union(
                         output, members, checkpoint=_check_build_cancelled
                     )
+                    from .wechat_contact_supplements import copy_candidates
+
                     for _, member_source in members:
+                        copy_candidates(member_source, output)
                         copy_clock_evidence(member_source, output)
                         _copy_forwarded_clock_evidence(member_source, output)
                         _copy_forwarded_author_evidence(member_source, output)
@@ -661,6 +751,10 @@ def _build_person_index(root, contact_id, fingerprint):
                         ("person_member_contact_ids", _json(scope["member_contact_ids"])),
                         ("person_union_counts", _json(summary)),
                     ],
+                )
+                _save_event_scope(
+                    root, output, scope["canonical_contact_id"], fingerprint,
+                    scope["native_source_fingerprint"],
                 )
                 validate_contact_analysis_scope(root, scope)
                 if any(_identity(path) != value for path, value in inputs.items()):
@@ -762,7 +856,16 @@ def _candidate_bindings(connection, contact_id):
     return bindings, proofs
 
 
-def _candidate_batches(connection, bindings, proofs):
+def _sender_positions(connection, history, *, mac=False):
+    from .wechat_contact_candidates import attach_candidates
+
+    return attach_candidates(
+        connection, history, mac=mac, connect=_build_connection,
+        checkpoint=_check_build_cancelled, publish=_publish_build,
+    )
+
+
+def _candidate_batches(connection, bindings, proofs, table=None):
     """Filter before loading message text; scan sender metadata at most once."""
     connection.execute("PRAGMA temp_store=MEMORY")
     connection.execute("CREATE TEMP TABLE candidate_senders(value TEXT PRIMARY KEY)")
@@ -777,10 +880,15 @@ def _candidate_batches(connection, bindings, proofs):
     )
     statements = []
     if bindings:
-        statements.append(
-            _ROW_SELECT
-            + "WHERE m.sender_id IN (SELECT value FROM temp.candidate_senders)"
-        )
+        predicate = "WHERE m.sender_id IN (SELECT value FROM temp.candidate_senders)"
+        if table:
+            predicate += (
+                " AND m.id IN (SELECT b.id FROM temp.candidate_senders a "
+                "CROSS JOIN archive_senders.senders s ON s.name=a.value "
+                "CROSS JOIN archive_senders.positions i ON i.code=s.code "
+                f"CROSS JOIN main.{table} b ON b.rowid=i.pos)"
+            )
+        statements.append(_ROW_SELECT + predicate)
     if proofs:
         statements.append(
             _ROW_SELECT + "WHERE m.id IN (SELECT value FROM temp.candidate_proofs)"
@@ -792,8 +900,21 @@ def _candidate_batches(connection, bindings, proofs):
             yield [dict(row) for row in batch]
 
 
-def _candidate_forwarded_batches(connection, username):
+def _candidate_forwarded_batches(connection, username, table=None):
     """Inspect retained HTML text partitions, never native/media source trees."""
+    if table:
+        cursor = connection.execute(
+            _ROW_SELECT + "WHERE m.id IN (SELECT b.id FROM archive_senders.positions i "
+            f"CROSS JOIN main.{table} b ON b.rowid=i.pos WHERE i.code=0) "
+            "AND p.id GLOB 'html-*' AND p.source_label='HTML export' AND instr(m.provenance,?)>0 "
+            "AND CASE WHEN json_valid(m.provenance) THEN "
+            "json_array_length(m.provenance,'$.forwarded_components')>0 ELSE 0 END",
+            (username,),
+        )
+        while batch := cursor.fetchmany(100):
+            _check_build_cancelled()
+            yield [dict(row) for row in batch]
+        return
     conversations = connection.execute(
         "SELECT c.id FROM conversations c JOIN partitions p ON p.id=c.partition_id "
         "WHERE p.id GLOB 'html-*' AND p.source_label='HTML export'"
@@ -1274,6 +1395,46 @@ def _native_text_statement_key(contact_id, conversation_key, server_id, original
     )
 
 
+def _embedded_statement(output, contact_id, thread, peer, detail):
+    """Require a unique native original before treating a quote as an observation."""
+    server = detail["source_ids"].get("svrid")
+    kind = detail["original_message_type"]
+    chat = detail["original_chat_id"]
+    quote = detail["path"][0] == "quote" and kind == 1
+    if (
+        not isinstance(server, str) or not re.fullmatch(r"-?[1-9][0-9]*", server)
+        or type(kind) is not int
+        or not detail["timestamp_value"]
+        or chat != peer and not (quote and chat in ("", detail["sender_id"]))
+    ):
+        return None
+    bodies = {detail["text"]}
+    if quote:
+        # Some native clients wrap the quoted body and localize WeChat emoji.
+        # Never normalize the original, or use the body alone as an event key.
+        bodies.add(detail["text"].removeprefix("\n"))
+        for english, chinese in (("[Smirk]", "[奸笑]"), ("[Facepalm]", "[捂脸]")):
+            bodies.update(
+                body.replace(old, new)
+                for body in tuple(bodies)
+                for old, new in ((english, chinese), (chinese, english))
+            )
+    clock = _time_fields({"sent_at_raw": detail["timestamp_value"]})[0]
+    matches = set()
+    for body in bodies:
+        key = _native_text_statement_key(contact_id, thread, server, kind, body)
+        row = output.execute(
+            "SELECT g.id FROM statement_groups g JOIN statement_members sm ON sm.statement_id=g.id "
+            "JOIN refs r ON r.id=sm.reference_id "
+            "WHERE g.id=? AND g.conversation_key=? AND r.component_path='[]' "
+            "AND (r.timestamp_value=? OR (? AND ABS(r.time_sort-?)<=1)) LIMIT 1",
+            (key, thread, detail["timestamp_value"], quote and bool(clock), clock),
+        ).fetchone()
+        if row:
+            matches.add(row[0])
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def _remove_macos_contact_references(output):
     # Bank changes invalidate only Mac references. The historical source input
     # fingerprint remains eligible for a compact, source-preserving rebuild.
@@ -1296,14 +1457,21 @@ def _append_macos_contact_references(source, output, history, contact_id, userna
     try:
         if bank._attach(source, history) is None:
             return
+        indexed = _sender_positions(source, history, mac=True)
+        positions = (
+            "m.rowid IN (SELECT i.pos FROM mac_senders.senders s "
+            "CROSS JOIN mac_senders.positions i ON i.code=s.code WHERE s.name=?) AND "
+            if indexed else ""
+        )
         candidates = source.execute(
             _ROW_SELECT.replace("main.messages", "macos_recovery_bank.messages")
+            .replace("main.conversations", "macos_recovery_bank.conversations")
             + "JOIN macos_recovery_bank.event_keys k ON k.message_id=m.id "
             "AND k.account_id=p.account_id AND k.peer_id=c.peer_id "
-            "WHERE m.sender_id=? OR (instr(m.provenance,?)>0 AND "
+            "WHERE " + positions + "(m.sender_id=? OR (instr(m.provenance,?)>0 AND "
             "json_extract(m.provenance,'$.text_extraction_kind') IN "
-            "('forwarded_text','quoted_reply'))",
-            (username, _json(username)),
+            "('forwarded_text','quoted_reply')))",
+            ((username,) if indexed else ()) + (username, _json(username)),
         )
         scopes = set()
         embedded = []
@@ -1312,15 +1480,16 @@ def _append_macos_contact_references(source, output, history, contact_id, userna
             row = dict(raw)
             scope = row["conversation_id"]
             if scope not in scopes:
-                proofs = source.execute(
-                    "SELECT proof FROM macos_recovery_bank.conversation_proofs "
-                    "WHERE conversation_id=?",
-                    (scope,),
-                ).fetchall()
-                if not proofs:
+                conversation = source.execute(
+                    "SELECT * FROM macos_recovery_bank.conversations WHERE id=?", (scope,)
+                ).fetchone()
+                new_group = bank._proved_bank_group(source, conversation)
+                if not new_group and not source.execute(
+                    "SELECT 1 FROM main.conversations c JOIN macos_recovery_bank.conversation_proofs b "
+                    "ON b.conversation_id=c.id WHERE c.id=? AND c.account_key=? AND c.peer_id=? AND c.kind=?",
+                    (scope, row["account_key"], row["peer_id"], row["kind"]),
+                ).fetchone():
                     raise ValueError("A Mac contact conversation has no bound receipt.")
-                for proof in proofs:
-                    bank._binding(source, json.loads(proof[0]))
                 scopes.add(scope)
             provenance = json.loads(row["provenance"])
             native = provenance["macos_recovery"]
@@ -1347,23 +1516,9 @@ def _append_macos_contact_references(source, output, history, contact_id, userna
                     embedded.append((_reference_values(row, detail=detail), thread, row["peer_id"], detail))
         for reference, thread, peer, detail in embedded:
             _check_build_cancelled()
-            statement = _identifier("source-statement", contact_id, reference[0])
-            server = detail["source_ids"].get("svrid")
-            if (
-                isinstance(server, str) and re.fullmatch(r"-?[1-9][0-9]*", server)
-                and detail["original_chat_id"] == peer
-                and type(detail["original_message_type"]) is int
-                and detail["timestamp_value"]
-            ):
-                original = _native_text_statement_key(
-                    contact_id, thread, server, detail["original_message_type"], detail["text"]
-                )
-                if output.execute(
-                    "SELECT 1 FROM statement_members sm JOIN refs r ON r.id=sm.reference_id "
-                    "WHERE sm.statement_id=? AND r.component_path='[]' AND r.timestamp_value=?",
-                    (original, detail["timestamp_value"]),
-                ).fetchone():
-                    statement = original
+            statement = _embedded_statement(output, contact_id, thread, peer, detail)
+            if not statement:
+                statement = _identifier("source-statement", contact_id, reference[0])
             _insert_macos_contact_reference(output, reference, statement, thread)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.DatabaseError) as error:
         raise ContactAnalysisSourceChanged("The Mac contact source could not be verified.") from error
@@ -1499,6 +1654,17 @@ def _copy_complete_event_index(target, output, history, contacts):
                 ]
                 if old_fields != new_fields:
                     return False
+            has_origins = retained.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_origins'"
+            ).fetchone()
+            if not has_origins and "event_scope_digest" not in info and retained.execute(
+                "SELECT 1 FROM refs r JOIN statement_members m ON m.reference_id=r.id "
+                "WHERE r.component_path='[]' AND (r.source_id GLOB 'html-*' OR r.source_id GLOB 'ios-*') "
+                "GROUP BY m.statement_id,r.conversation_id "
+                "HAVING SUM(r.source_id GLOB 'html-*')>0 AND SUM(r.source_id GLOB 'ios-*')>0 LIMIT 1"
+            ).fetchone():
+                # A legacy union cannot be undone safely without its original memberships.
+                return False
         except (ValueError, sqlite3.DatabaseError):
             return False
         for table in tables:
@@ -1513,6 +1679,19 @@ def _copy_complete_event_index(target, output, history, contacts):
             _remove_macos_contact_references(output)
         restore_forwarded_copy_groups(retained, output)
         restore_reviewed_groups(retained, output)
+        if has_origins:
+            # Undo only the prior conversation proof. A replacement or
+            # withdrawal must be replayed against independent observations.
+            output.executemany(
+                "INSERT OR IGNORE INTO statement_groups VALUES(?,?,?)",
+                retained.execute(
+                    "SELECT DISTINCT statement_id,primary_id,conversation_key FROM event_origins"
+                ),
+            )
+            output.executemany(
+                "UPDATE statement_members SET statement_id=? WHERE reference_id=?",
+                retained.execute("SELECT statement_id,reference_id FROM event_origins"),
+            )
         copy_clock_evidence(retained, output)
         _copy_forwarded_clock_evidence(retained, output)
         if retained.execute(
@@ -1820,15 +1999,12 @@ def _apply_conversation_events(root, source, output, contact_id):
     """Union only accepted primary references already proved to be one source event."""
     from .wechat_conversation_events import cached_conversation_events
 
-    sessions = output.execute(
-        "SELECT conversation_id FROM refs WHERE component_path='[]' GROUP BY conversation_id "
-        "HAVING SUM(source_id GLOB 'html-*')>0 AND SUM(source_id GLOB 'ios-*')>0"
-    ).fetchall()
+    sessions = _event_sessions(output)
     if not sessions:
         return
     repository = WechatArchiveRepository(root)
     history_identity = _file_identity(repository.path)
-    for (session,) in sessions:
+    for session in sessions:
         events = cached_conversation_events(repository, session, history_identity)
         if events is None:
             continue
@@ -1855,6 +2031,15 @@ def _apply_conversation_events(root, source, output, contact_id):
             ):
                 continue
             # Preserve every existing original/forwarded link by moving the whole proven group.
+            output.execute(
+                "CREATE TABLE IF NOT EXISTS event_origins(reference_id TEXT PRIMARY KEY,"
+                "statement_id TEXT,primary_id TEXT,conversation_key TEXT) WITHOUT ROWID"
+            )
+            output.execute(
+                "INSERT OR IGNORE INTO event_origins SELECT sm.reference_id,g.id,g.reference_id,"
+                "g.conversation_key FROM statement_members sm JOIN statement_groups g "
+                "ON g.id=sm.statement_id WHERE g.id=?", (groups[member],),
+            )
             output.execute(
                 "UPDATE statement_members SET statement_id=? WHERE statement_id=?",
                 (groups[preferred], groups[member]),
@@ -2600,6 +2785,7 @@ def _build_index(root, contact_id, fingerprint):
                 if not complete:
                     resolver = WechatContactRepository(root)
                     reused = _copy_legacy_references(target, output, history, contacts)
+                    positions = _sender_positions(source, history)
                     if reused:
                         output.execute("DELETE FROM refs WHERE component_path!='[]'")
                         output.execute(
@@ -2608,7 +2794,7 @@ def _build_index(root, contact_id, fingerprint):
                             "time_sort=0,has_time=0 WHERE timestamp_value LIKE '1970-01-01%'"
                         )
                     for rows in (
-                        () if reused else _candidate_batches(source, bindings, proofs)
+                        () if reused else _candidate_batches(source, bindings, proofs, positions)
                     ):
                         requests = _requests(source, rows)
                         resolved = resolver.resolve_messages(requests)
@@ -2635,7 +2821,7 @@ def _build_index(root, contact_id, fingerprint):
                             values,
                         )
                     if username:
-                        for rows in _candidate_forwarded_batches(source, username):
+                        for rows in _candidate_forwarded_batches(source, username, positions):
                             records = _forwarded_records(source, rows, resolver)
                             values = []
                             for row in rows:
@@ -2741,8 +2927,10 @@ def _build_index(root, contact_id, fingerprint):
                         check_cancelled=_check_build_cancelled,
                     )
                 _append_macos_contact_references(source, output, history, contact_id, username)
+                from .wechat_contact_supplements import index_candidates
                 from .wechat_conversation_events import VERSION as event_version
 
+                index_candidates(history, output, username, _check_build_cancelled)
                 output.executemany(
                     "INSERT INTO info VALUES(?,?)",
                     [
@@ -2779,6 +2967,7 @@ def _build_index(root, contact_id, fingerprint):
                         ("statement_reviews", _json(review_summary)),
                     ],
                 )
+                _save_event_scope(root, output, contact_id, fingerprint, fingerprint)
                 output.commit()
             current = _source_state(root)
             if current is None or current[3] != checkpoint:
@@ -2840,7 +3029,132 @@ def _reference_text(
         return ""
 
 
-def _attach_reference_archive(connection, history):
+def _temporary_references(connection):
+    """Shadow only this reader's compact index. Never publish transient bodies."""
+    from .wechat_resource_details import COLUMNS
+
+    schema = _REFERENCE_SCHEMA.partition("CREATE TABLE info")[0]
+    connection.executescript(
+        schema.replace("CREATE TABLE ", "CREATE TEMP TABLE ").replace("CREATE INDEX ", "CREATE INDEX temp.")
+    )
+    for table in ("refs", "statement_groups", "statement_members"):
+        connection.execute(f"INSERT INTO temp.{table} SELECT * FROM main.{table}")
+    connection.execute(
+        "CREATE TEMP TABLE extra_messages AS SELECT " + ",".join(COLUMNS) + " FROM archive.messages LIMIT 0"
+    )
+    connection.execute("CREATE UNIQUE INDEX temp.extra_message_id ON extra_messages(id)")
+    connection.execute(
+        "CREATE TEMP TABLE extra_conversations(id TEXT PRIMARY KEY,title TEXT,kind TEXT,peer_id TEXT)"
+    )
+    connection.execute(
+        "CREATE TEMP TABLE extra_partitions(id TEXT PRIMARY KEY,account_key TEXT,account_id TEXT,"
+        "account_label TEXT,identity_status TEXT,source_label TEXT,source_file TEXT)"
+    )
+    connection.execute("CREATE TEMP TABLE extra_contacts(reference_id TEXT PRIMARY KEY,contact_id TEXT)")
+
+
+def _link_earlier_quotes(connection, identities, sources):
+    """Link a previously standalone quote when its primary arrives in another publication."""
+    sql = (
+        "SELECT g.id,g.conversation_key,r.id,r.parent_message_id,r.component_path,"
+        "p.account_id,c.peer_id,m.provenance FROM main.statement_groups g "
+        "JOIN main.refs r ON r.id=g.reference_id "
+        "CROSS JOIN archive.messages m ON m.id=r.parent_message_id "
+        "JOIN archive.partitions p ON p.id=r.source_id "
+        "JOIN archive.conversations c ON c.id=r.conversation_id "
+        "WHERE json_extract(r.component_path,'$[0]')='quote' "
+        "AND NOT EXISTS(SELECT 1 FROM main.statement_members sm "
+        "WHERE sm.statement_id=g.id AND sm.reference_id<>r.id)"
+    )
+    for query in _reference_source_queries(sql, sources):
+        for old, thread, reference, parent, path, owner, peer, proof in connection.execute(query):
+            detail = native_detail(
+                json.loads(proof), json.loads(path), parent_id=parent, account_id=owner, peer_id=peer
+            )
+            author = detail and identities.get(detail["sender_id"])
+            if not author or old != _identifier("source-statement", author, reference):
+                continue
+            statement = _embedded_statement(connection, author, thread, peer, detail)
+            if statement:
+                connection.execute(
+                    "UPDATE statement_members SET statement_id=? WHERE reference_id=?",
+                    (statement, reference),
+                )
+                connection.execute("DELETE FROM statement_groups WHERE id=?", (old,))
+
+
+def _append_supplements(connection, history, contact, accounts, sources, *, include_live):
+    from .wechat_contact_supplements import contact_rows
+    from .wechat_resource_details import COLUMNS
+
+    active = False
+    embedded = []
+    for row, identities in contact_rows(
+        connection, history, contact, accounts, bool(sources), include_live=include_live
+    ):
+        proof = json.loads(row["provenance"])
+        thread = _native_conversation_key(row, verified_macos=True)
+        if not thread:
+            continue
+        if sources and "live_capture" in proof and connection.execute(
+            "SELECT 1 FROM macos_recovery_bank.event_keys k "
+            "JOIN macos_recovery_bank.messages m ON m.id=k.message_id "
+            "WHERE k.account_id=? AND k.peer_id=? AND k.server_id=? AND m.sender_id=? "
+            "AND m.time_sort=? AND m.text=? AND json_extract(m.provenance,'$.message_type')=?",
+            (row["account_id"], row["peer_id"], proof["server_id"], row["sender_id"],
+             row["time_sort"], row["text"], proof["message_type"]),
+        ).fetchone():
+            continue
+        author = identities.get(row["sender_id"])
+        primary = _native_statement_key(row, author, thread, verified_macos=True) if author else None
+        details = [
+            detail for detail in native_details(
+                proof, parent_id=row["id"], account_id=row["account_id"], peer_id=row["peer_id"]
+            ) if detail["sender_id"] in identities
+        ]
+        if not primary and not details:
+            continue
+        if not active:
+            _temporary_references(connection)
+            active = True
+        row["search_text"] = row["text"].casefold()
+        connection.execute(
+            "INSERT OR IGNORE INTO extra_messages VALUES(" + ",".join("?" for _ in COLUMNS) + ")",
+            tuple(row[key] for key in COLUMNS),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO extra_conversations VALUES(?,?,?,?)",
+            (row["conversation_id"], row["conversation_title"], row["kind"], row["peer_id"]),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO extra_partitions VALUES(?,?,?,?,?,?,?)",
+            (row["source_id"], row["account_key"], row["account_id"], row["account_label"],
+             row["identity_status"], row["source_label"], row["source_file"]),
+        )
+        if primary and not connection.execute("SELECT 1 FROM refs WHERE id=?", (row["id"],)).fetchone():
+            _insert_macos_contact_reference(connection, _reference_values(row), primary, thread)
+            connection.execute("INSERT INTO extra_contacts VALUES(?,?)", (row["id"], author))
+        for detail in details:
+            embedded.append((
+                _reference_values(row, detail=detail), identities[detail["sender_id"]], thread,
+                row["peer_id"], detail,
+            ))
+    if active:
+        _link_earlier_quotes(connection, identities, sources)
+    for reference, author, thread, peer, detail in embedded:
+        if connection.execute("SELECT 1 FROM refs WHERE id=?", (reference[0],)).fetchone():
+            continue
+        statement = _embedded_statement(connection, author, thread, peer, detail)
+        if not statement:
+            if detail.get("author_role_ambiguous"):
+                continue
+            statement = _identifier("source-statement", author, reference[0])
+        _insert_macos_contact_reference(connection, reference, statement, thread)
+        connection.execute("INSERT INTO extra_contacts VALUES(?,?)", (reference[0], author))
+    return active
+
+
+def _attach_reference_archive(connection, history, *, contact=None, include_live=False):
     connection.execute(
         "ATTACH DATABASE ? AS archive",
         (history.resolve().as_uri() + "?mode=ro&immutable=1",),
@@ -2894,26 +3208,40 @@ def _attach_reference_archive(connection, history):
         except (ValueError, OSError, sqlite3.DatabaseError) as error:
             raise ContactAnalysisSourceChanged("The Mac contact source could not be verified.") from error
         accounts.extend(dict(row) for row in connection.execute("SELECT * FROM temp.macos_contact_partitions"))
-    return accounts, macos
-
-
-def _reference_source_queries(sql, macos):
-    yield sql
+    sources = []
     if macos:
-        yield sql.replace(
-            "archive.messages", "macos_recovery_bank.messages"
-        ).replace("archive.partitions", "temp.macos_contact_partitions")
+        sources.append(("macos_recovery_bank.messages", "macos_recovery_bank.conversations",
+                        "temp.macos_contact_partitions"))
+    if contact:
+        try:
+            extra = _append_supplements(
+                connection, history, contact, accounts, sources, include_live=include_live
+            )
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.DatabaseError, WechatTimelineProjectionError) as error:
+            raise ContactAnalysisUnavailable("Additional contact messages could not be verified.") from error
+        if extra:
+            sources.append(("temp.extra_messages", "temp.extra_conversations", "temp.extra_partitions"))
+            accounts.extend(dict(row) for row in connection.execute("SELECT * FROM temp.extra_partitions"))
+    return accounts, sources
+
+
+def _reference_source_queries(sql, sources):
+    yield sql
+    for messages, conversations, partitions in sources or ():
+        yield sql.replace("archive.messages", messages).replace(
+            "archive.partitions", partitions
+        ).replace("archive.conversations", conversations)
 
 
 @contextmanager
-def _chronological_reference_rows(connection, sql, parameters, sort, macos):
+def _chronological_reference_rows(connection, sql, parameters, sort, sources):
     """Keep each source lookup indexed and merge only the ordered reference streams."""
     with ExitStack() as stack:
         cursors = [
             stack.enter_context(closing(connection.execute(query, parameters)))
-            for query in _reference_source_queries(sql, macos)
+            for query in _reference_source_queries(sql, sources)
         ]
-        if not macos:
+        if not sources:
             yield iter(cursors[0])
             return
         descending = sort == "newest"
@@ -2973,6 +3301,12 @@ def _reference_rows_query(query, sort, *, has_time=None):
 def _project_reference_rows(connection, rows, contact, names, verified_accounts):
     """Project one bounded batch identically for the table and CSV transport."""
     source_contacts = {}
+    if rows and connection.execute("SELECT 1 FROM temp.sqlite_master WHERE name='extra_contacts'").fetchone():
+        for reference, author in connection.execute(
+            "SELECT reference_id,contact_id FROM extra_contacts WHERE reference_id IN "
+            "(SELECT value FROM json_each(?))", (_json([row["reference_id"] for row in rows]),)
+        ):
+            source_contacts[reference] = [author]
     quoted_clocks = {}
     forwarded_clocks = {}
     forwarded_authors = _forwarded_author_evidence(
@@ -3202,7 +3536,7 @@ def _check_reference_sources(root, fingerprint, *, contact_id=None):
     return paths
 
 
-def _statement_matches(connection, query, *, macos=False):
+def _statement_matches(connection, query, *, sources=()):
     """Search unique statements once, retaining only compact matching IDs."""
     if not query:
         return "", ""
@@ -3218,7 +3552,7 @@ def _statement_matches(connection, query, *, macos=False):
         "WHERE instr(reference_text(m.text,m.provenance,r.component_path,"
         "p.account_id,r.parent_message_id,c.peer_id),?)>0"
     )
-    for statement in _reference_source_queries(sql, macos):
+    for statement in _reference_source_queries(sql, sources):
         connection.execute(statement, (query.casefold(),))
     return (
         " WHERE g.id IN (SELECT id FROM contact_statement_matches)",
@@ -3295,7 +3629,7 @@ def _statement_page_rows_query(where, sort):
     )
 
 
-def _statement_observations(connection, items, contact, names, verified_accounts, *, macos=False):
+def _statement_observations(connection, items, contact, names, verified_accounts, *, sources=()):
     """Keep source clocks distinct without promoting a representative to event time."""
     if not items:
         return
@@ -3352,10 +3686,10 @@ def _statement_observations(connection, items, contact, names, verified_accounts
         "ORDER BY r.account_key,r.source_id,r.id"
     )
     rows = [
-        row for query in _reference_source_queries(sql, macos)
+        row for query in _reference_source_queries(sql, sources)
         for row in connection.execute(query, list(groups))
     ]
-    if macos:
+    if sources:
         rows.sort(key=lambda row: (row["account_key"], row["source_id"], row["reference_id"]))
     fields = (
         "id",
@@ -3456,8 +3790,10 @@ def _query_index(
 ):
     names = WechatDisplayNames(root)
     with closing(_readonly(path, derived_cache=True)) as connection:
-        verified_accounts, macos = _attach_reference_archive(connection, history)
-        group_where, member_where = _statement_matches(connection, query, macos=macos)
+        verified_accounts, sources = _attach_reference_archive(
+            connection, history, contact=contact, include_live=True
+        )
+        group_where, member_where = _statement_matches(connection, query, sources=sources)
         statements = connection.execute(
             "SELECT COUNT(*),COUNT(DISTINCT g.conversation_key) "
             "FROM statement_groups g" + group_where,
@@ -3477,7 +3813,7 @@ def _query_index(
         current = min(page, pages)
         with _chronological_reference_rows(
             connection, _statement_page_rows_query(group_where, sort),
-            [page_size, (current - 1) * page_size], sort, macos,
+            [page_size, (current - 1) * page_size], sort, sources,
         ) as stream:
             rows = list(stream)
         items = _project_reference_rows(
@@ -3503,7 +3839,7 @@ def _query_index(
                 item["sequence_number"] = known_count - position
             else:
                 item["sequence_number"] = total + known_count - position
-        _statement_observations(connection, items, contact, names, verified_accounts, macos=macos)
+        _statement_observations(connection, items, contact, names, verified_accounts, sources=sources)
         has_forwarded_projection = bool(
             connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -3529,7 +3865,7 @@ def _query_index(
             "JOIN archive.partitions p ON p.id=r.source_id ORDER BY p.account_key,p.id"
         )
         source_accounts = (
-            row for statement in _reference_source_queries(account_query, macos)
+            row for statement in _reference_source_queries(account_query, sources)
             for row in connection.execute(statement)
         )
         for raw in source_accounts:
@@ -3707,13 +4043,15 @@ def export_contact_analysis_items(
     text = str(query or "").strip()[:1024]
     names = WechatDisplayNames(root)
     with closing(_readonly(cache, derived_cache=True)) as connection:
-        verified_accounts, macos = _attach_reference_archive(connection, history)
+        verified_accounts, sources = _attach_reference_archive(
+            connection, history, contact=contact, include_live=True
+        )
         projected_sources = source_occurrences and connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='forwarded_copy_projection_evidence'"
         ).fetchone() is not None
         group_where = (
-            "" if source_occurrences else _statement_matches(connection, text, macos=macos)[0]
+            "" if source_occurrences else _statement_matches(connection, text, sources=sources)[0]
         )
         # Pin the leading index key so oldest exports reverse-scan time and ordinal.
         groups = (
@@ -3733,7 +4071,7 @@ def export_contact_analysis_items(
             else:
                 sql = _statement_export_rows_query(group_where, sort, has_time=has_time)
                 parameters = [] if has_time is None else [has_time]
-            with _chronological_reference_rows(connection, sql, parameters, sort, macos) as stream:
+            with _chronological_reference_rows(connection, sql, parameters, sort, sources) as stream:
                 while True:
                     validate_contact_analysis_scope(root, scope)
                     rows = list(islice(stream, 200))
@@ -3771,9 +4109,11 @@ def export_contact_analysis_items(
 
 def message_source_location(local_store_root, message_id, *, page_size=100):
     """Locate an occurrence through the browser's preferred chronological event."""
+    from .wechat_live_store import LiveReadSourceChanged
+
     try:
         return _message_source_location(local_store_root, message_id, page_size=page_size)
-    except WechatTimelineProjectionError as error:
+    except (WechatTimelineProjectionError, LiveReadSourceChanged) as error:
         # A partial timeline cannot supply a trustworthy page or anchor.
         raise ContactAnalysisSourceChanged("The message timeline is not ready.") from error
 
@@ -3784,7 +4124,9 @@ def _message_source_location(local_store_root, message_id, *, page_size):
         conversation_events,
     )
     from .wechat_macos_recovery import mark_mac_recovery_rows, validated_recovery_receipt
-    from .wechat_live_store import archived_live_id, live_timeline
+    from .wechat_live_store import (
+        archived_live_id, live_conversation, live_timeline, matches_live_message, session_read_pin,
+    )
     from .wechat_message_recall_status import recalled_message_timeline
 
     match = _MESSAGE_KEY.fullmatch(message_id) if isinstance(message_id, str) else None
@@ -3832,6 +4174,10 @@ def _message_source_location(local_store_root, message_id, *, page_size):
         timeline = repository._timeline_tables(
             connection, history_identity, conversation_id=conversation_id, strict=True,
         )
+        timeline = (live_conversation(connection, path, timeline[0], conversation_id), *timeline[1:])
+        # Resolving the parent and ranking its canonical event must see the
+        # same prefix even if a busy room receives messages between queries.
+        live_pin = session_read_pin(path, conversation_id)
         from .wechat_ipad_supplement import displayed_message_id
 
         selected_id = displayed_message_id(connection, parent_id)
@@ -3848,11 +4194,12 @@ def _message_source_location(local_store_root, message_id, *, page_size):
             ).fetchone()
             if scope:
                 upstream = messages
-                messages = live_timeline(connection, path, upstream, scope)
-                if messages != upstream and not embedded:
+                messages = live_timeline(connection, path, upstream, scope, read_pin=live_pin)
+                if messages != upstream:
                     alias = archived_live_id(connection, upstream, scope, parent_id)
                     if alias:
-                        message_id = parent_id = alias
+                        message_id = alias + message_id[len(parent_id):]
+                        parent_id = alias
             row = connection.execute(
                 _ROW_SELECT.replace("main.messages", messages).replace("main.conversations", conversations)
                 + "WHERE m.id=? AND c.id=?",
@@ -3880,7 +4227,10 @@ def _message_source_location(local_store_root, message_id, *, page_size):
                 None,
             )
             macos_receipt = validated_recovery_receipt(row)
-            native_reference = detail if detail and macos_receipt else (
+            live_parent = matches_live_message(
+                parent_id, row["text"], provenance, row["account_id"], row["peer_id"], 49
+            )
+            native_reference = detail if detail and (macos_receipt or live_parent) else (
                 next(
                     (
                         value
@@ -3945,7 +4295,9 @@ def _message_source_location(local_store_root, message_id, *, page_size):
             parent_id = preferred_id
             anchor_id = "wechat_message_" + preferred_id
         archived_table = canonical_message_table(connection, table, events)
-        table = live_timeline(connection, path, archived_table, current, verified_events=events)
+        table = live_timeline(
+            connection, path, archived_table, current, verified_events=events, read_pin=live_pin
+        )
         table, recall_pairs = recalled_message_timeline(connection, archived_table, table, dict(current), events)
         if not embedded and parent_id in recall_pairs:
             original = connection.execute(

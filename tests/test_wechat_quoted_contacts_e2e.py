@@ -1,6 +1,6 @@
 """Native quoted authors reuse exact contacts while retaining source labels.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from tests.test_wechat_quoted_contacts import (
     _item,
 )
 from tests.test_wechat_reconcile import merge, record, source
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = test_sidebar_e2e.disposable_browser
@@ -208,6 +209,7 @@ def test_native_quoted_contacts_use_viewer_names_without_merging_namesakes(
             ),
             wait_until="domcontentloaded",
         )
+        _dismiss_key_guide(page)
         toggle = page.locator("#sidebar_toggle")
         if toggle.get_attribute("aria-expanded") == "true":
             toggle.click()
