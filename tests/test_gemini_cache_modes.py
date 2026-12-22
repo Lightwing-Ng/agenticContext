@@ -1,14 +1,16 @@
 """Gemini mode isolation and truthful worker completion.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
+import json
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
 
 from app.core.config import CrawlConfig
 from app.core.gemini_downloader import GeminiSyncResult
@@ -133,13 +135,77 @@ def test_a_mode_that_ran_or_failed_keeps_its_task_status_over_the_store(tmp_path
     assert diagnostic in caplog.text
 
     state.reset_for_run()
-    state.update(downloaded_images=1)
+    state.update(phase="queued", message="Waiting for Safari.")
+    queued = build_reconciled_cache_snapshot(context, "gemini", "media")
+    assert queued["message"] == "Waiting for Safari."
+    assert queued["downloaded_images"] == 3 and queued["discovered_images"] == 0
+
+    state.update(phase="downloading", downloaded_images=1, discovered_images=2)
+    active = build_reconciled_cache_snapshot(context, "gemini", "media")
+    assert active["downloaded_images"] == 1 and active["discovered_images"] == 2
     state.finish_success("Finished Gemini media cache.")
     finished = build_reconciled_cache_snapshot(context, "gemini", "media")
     assert finished["phase"] == "finished"
     assert finished["message"] == "Finished Gemini media cache."
     # Counters still follow the store once the run is over.
     assert finished["downloaded_images"] == 3
+    assert finished["discovered_images"] == 2
+
+
+def test_idle_gemini_media_separates_local_files_from_safari_discovery(tmp_path, macos_host):
+    root = tmp_path / "media" / "gemini"
+    root.mkdir(parents=True)
+    assets = []
+    for index in range(3):
+        asset_id = f"{index:024x}"
+        path = root / f"img_{asset_id}.png"
+        Image.new("RGB", (2, 2)).save(path)
+        record = {
+            "asset_id": asset_id,
+            "relative_path": path.name,
+            "content_bytes": path.stat().st_size,
+        }
+        if index:
+            record["import_provenance"] = {"source_kind": "google_takeout"}
+        assets.append(record)
+    # A stale import record must not inflate either local count.
+    assets[-1]["content_bytes"] += 1
+    catalog = root / "catalog.json"
+    catalog.write_text(json.dumps({"schema_version": 1, "assets": assets}), encoding="utf-8")
+    before = catalog.read_bytes()
+
+    client = create_app(tmp_path).test_client()
+    snapshot = client.get("/api/cache/gemini/status?content_mode=media").get_json()
+    assert snapshot["phase"] == "idle" and not snapshot["discovery_complete"]
+    assert snapshot["discovered_tweets"] == snapshot["discovered_images"] == 0
+    assert snapshot["downloaded_images"] == 2
+    assert "1 from Google Takeout" in snapshot["message"]
+    assert "No Safari scan results" in snapshot["message"]
+    page = client.get("/cache/gemini/media/safari").get_data(as_text=True)
+    assert snapshot["message"] in page
+    assert catalog.read_bytes() == before
+
+
+def test_media_failure_status_explains_unavailable_images_without_exposing_diagnostics(tmp_path):
+    state = TaskState("test", snapshot_factory=TaskSnapshot)
+    state.update(
+        failed_tweets=1, discovered_images=2, downloaded_images=105,
+        performance_metrics={"content_mode": "media", "gemini_failed_images": 1},
+    )
+    state.finish_error("Private transfer diagnostics https://example.test/private")
+    runtime = CacheRuntimeAdapter(state, None, lambda: TaskSnapshot(version="test"))
+    context = SimpleNamespace(cache_runtimes={"gemini": {"media": runtime}})
+    snapshot = build_reconciled_cache_snapshot(context, "gemini", "media")
+    assert snapshot["phase"] == "failed" and snapshot["failed_tweets"] == 1
+    assert snapshot["discovered_images"] == 2 and snapshot["downloaded_images"] == 105
+    assert "Gemini Media is incomplete" in snapshot["message"]
+    assert "Progress includes failed attempts" in snapshot["message"]
+    assert snapshot["last_error"] == snapshot["message"]
+    assert "example.test" not in json.dumps(snapshot)
+    state.update(performance_metrics={"content_mode": "media", "gemini_failed_sessions": 1})
+    failed_session = build_reconciled_cache_snapshot(context, "gemini", "media")
+    assert "could not inspect all conversations" in failed_session["message"]
+    assert "example.test" not in json.dumps(failed_session)
 
 
 def test_media_page_and_status_do_not_report_history_as_images(tmp_path: Path, macos_host) -> None:

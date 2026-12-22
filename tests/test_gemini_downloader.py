@@ -1,11 +1,12 @@
 """Focused tests for Gemini session history SQLite persistence."""
 
-# Code version: v1.14.0-codex.0
+# Code version: v1.14.1-codex.0
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from contextlib import nullcontext
 from pathlib import Path
 import time
@@ -745,6 +746,12 @@ def test_gemini_bot_check_inspection_uses_page_markers_and_challenge_selectors()
         False,
     ),
     ('<main>Gemini is ready.</main><div hidden class="captcha">Verify you are human</div>', False),
+    ('<section data-test-id="user-query"><div><div><p>Explain reCAPTCHA</p></div></div></section>', False),
+    ('<section data-test-id="user-query"><p>CAPTCHA</p><div data-sitekey="test">Check</div></section>', True),
+    ('<section data-test-id="user-query"><dialog open><p>Verify you are human</p></dialog></section>', True),
+    ('<section data-test-id="user-query"><form><p>Security check</p></form></section>', True),
+    ('<section data-test-id="user-query"><p><a href="/challenge">Verify it’s you</a></p></section>', True),
+    ('<section data-test-id="user-query"><p>CAPTCHA</p></section><main>Verify you are human</main>', True),
     ('<main><h1>Verify you are human</h1></main>', True),
     ('<main><div class="captcha">Continue</div></main>', True),
     (
@@ -765,17 +772,25 @@ def test_gemini_bot_check_inspection_uses_page_markers_and_challenge_selectors()
         True,
     ),
 ])
+@pytest.mark.parametrize("compact_for_safari", (False, True))
 def test_gemini_bot_check_distinguishes_chat_text_from_visible_challenges(
     disposable_browser: Browser,
     document: str,
     detected: bool,
+    compact_for_safari: bool,
 ) -> None:
     context = disposable_browser.new_context()
     context.route("**/*", lambda route: route.abort())
     page = context.new_page()
     try:
         page.set_content(document)
-        assert inspect_gemini_bot_check(page)["detected"] is detected
+        class RenderedPage:
+            def evaluate(self, script, markers):
+                if compact_for_safari:
+                    script = re.sub(r"\s+", " ", script.strip())
+                return page.evaluate(script, markers)
+
+        assert inspect_gemini_bot_check(RenderedPage())["detected"] is detected
     finally:
         context.close()
 

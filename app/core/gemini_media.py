@@ -1,6 +1,6 @@
 """Cache rendered first-party Gemini images through an owned Safari session.
 
-Code version: v1.0.1-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from __future__ import annotations
@@ -11,8 +11,10 @@ import json
 import os
 import re
 import tempfile
+import time
 import warnings
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -22,18 +24,29 @@ from PIL import Image, UnidentifiedImageError
 
 from .browser_sessions import browser_descriptors, goto_with_retry
 from .cache_timing import wait_for_cache_scan
+from .config import LOCAL_STORE_ROOT, CrawlConfig
 from .gemini_downloader import (
     GEMINI_HOME_URL,
     GEMINI_RENDER_SETTLE_MILLISECONDS,
     GeminiConversationLink,
+    _fetch_gemini_conversation_rpc_payloads,
+    _normalize_gemini_rpc_timestamp,
     _prepare_gemini_page_for_rendering,
     _wait_for_gemini_ready,
     collect_gemini_conversation_links,
+    inspect_gemini_bot_check,
+    inspect_gemini_session,
+    normalize_gemini_conversation_url,
     wait_for_gemini_bot_check_clear,
 )
-from .config import LOCAL_STORE_ROOT, CrawlConfig
+from .gemini_source_turns import _field, read_source_messages
 from .local_media_browser import BrowserDeletionCatalog
-from .safari_automation import SafariAuthenticationRequiredError, SafariContext
+from .safari_automation import (
+    SafariAuthenticationRequiredError,
+    SafariContext,
+    SafariPage,
+    escape_applescript_text,
+)
 from .state import TaskSnapshot, TaskState
 
 
@@ -44,6 +57,7 @@ GEMINI_MEDIA_RETRY_LIMIT = 2
 GEMINI_MAX_IMAGE_PIXELS = 40_000_000
 GEMINI_SUPPORTED_IMAGE_FORMATS = {
     "JPEG": ".jpg",
+    "MPO": ".jpg",
     "PNG": ".png",
     "GIF": ".gif",
     "WEBP": ".webp",
@@ -54,14 +68,17 @@ GEMINI_VOLATILE_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 GEMINI_MEDIA_HOSTS = frozenset({"lh3.googleusercontent.com"})
+GEMINI_PREVIEW = re.compile(r"https://lh3\.google\.com/gg/([A-Za-z0-9_-]+)(=s[0-9]{1,5}-rw)?")
+GEMINI_DIRECT_IMAGE = re.compile(r"https://lh3\.googleusercontent\.com/gg/([A-Za-z0-9_-]+)")
+GEMINI_IMAGE_DOCUMENT = re.compile(r"https://lh3\.googleusercontent\.com/rd-gg/[A-Za-z0-9_-]+(=s[0-9]{1,5}-rw)?")
 
 
 @dataclass(frozen=True, slots=True)
 class GeminiImageCandidate:
-    """One image actually rendered inside a Gemini message body."""
+    """One rendered message image. An unresolved preview has no download URL."""
 
     asset_id: str
-    source_url: str
+    source_url: str = field(repr=False)
     source_fingerprint: str
     conversation_id: str
     conversation_url: str
@@ -69,6 +86,18 @@ class GeminiImageCandidate:
     message_index: int
     role: str
     alt_text: str
+    preview_url: str = field(default="", repr=False)
+    source_size: tuple[int, int] | None = None
+    legacy_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _ImageSource:
+    """Keep a rotating URL separate from the selected turn's stable image slot."""
+
+    url: str = field(repr=False)
+    fingerprint: str
+    size: tuple[int, int] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +123,10 @@ class GeminiMediaSyncResult:
 
 class GeminiMediaSizeLimitError(RuntimeError):
     """Identify a configured size skip separately from a failed image transfer."""
+
+
+class GeminiMediaAccessError(RuntimeError):
+    """Stop opening images if the signed-in conversation or Google handoff changes."""
 
 
 def gemini_media_dir(local_store_root: Path | str = LOCAL_STORE_ROOT) -> Path:
@@ -141,8 +174,8 @@ def _safe_gemini_image_url(value: str) -> str:
         or not parsed.hostname
         or parsed.hostname.lower() not in GEMINI_MEDIA_HOSTS
         or port not in {None, 443}
-        or parsed.username
-        or parsed.password
+        or parsed.username is not None
+        or parsed.password is not None
         or not parsed.path.startswith("/")
     ):
         return ""
@@ -165,12 +198,87 @@ def _image_fingerprint(source_url: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _gemini_image_sources(
+    payloads: list[list[Any]], conversation_id: str,
+) -> dict[tuple[str, str], _ImageSource]:
+    """Index only attachment fields and the selected reply in the requested conversation."""
+    sources: dict[tuple[str, str], _ImageSource] = {}
+    rows = _field(payloads, 0, 0)
+    if len(payloads) != 1 or not isinstance(rows, list):
+        return sources
+
+    def items(value: Any, *indices: int) -> list[Any]:
+        values = _field(value, *indices)
+        return values if isinstance(values, list) else []
+
+    def add(role: str, record: Any, position: tuple[Any, ...]) -> None:
+        url = _field(record, 3)
+        match = GEMINI_DIRECT_IMAGE.fullmatch(url) if isinstance(url, str) else None
+        if not match:
+            return
+        dimensions = items(record, 15)[:2]
+        size = None
+        if len(dimensions) == 2 and all(type(n) is int and n > 0 for n in dimensions):
+            size = (dimensions[0], dimensions[1])
+        fingerprint = ""
+        if position and isinstance(turn, str) and turn:
+            identity = json.dumps([owner, turn, role, *position], separators=(",", ":"))
+            fingerprint = hashlib.sha256(identity.encode()).hexdigest()
+        key = role, match[1]
+        if fingerprint or key not in sources:
+            sources[key] = _ImageSource(url, fingerprint, size)
+
+    owner = f"c_{conversation_id}"
+    gallery = {
+        _field(image, 0, 3, 3)
+        for group in items(payloads, 0, 3, 0)
+        for image in items(group, 0)
+        if isinstance(_field(image, 0, 3, 3), str)
+    }
+    for row in rows:
+        if _field(row, 0, 0) != owner or _field(row, 1, 0) not in (None, "", owner):
+            return {}
+        turn = _field(row, 0, 1)
+        # Context copies in field 4 do not establish a new owner or change the original slot.
+        for group, attachment in enumerate(items(row, 2, 0, 4)):
+            for index, upload in enumerate(items(attachment, 3)):
+                add("user", upload, (group, index))
+            for upload in items(attachment, 4):
+                add("user", upload, ())
+        choice = _field(row, 3, 3)
+        if not isinstance(choice, str) or not choice:
+            continue
+        replies = items(row, 3, 0)
+        selected = [reply for reply in replies if _field(reply, 0) == choice]
+        if len(selected) != 1:
+            continue
+        for slot in (7, 45):
+            for group, images in enumerate(items(selected[0], 12, slot)):
+                if not isinstance(images, list):
+                    continue
+                for index, image in enumerate(images):
+                    record = _field(image, 0, 3) if slot == 7 else _field(image, 0)
+                    add("assistant", record, (choice, slot, group, index))
+        # Older single-reply turns keep generated images in both the response and gallery.
+        if len(replies) == 1 and not any(items(selected[0], 12, s) for s in (7, 45)):
+            for group, part in enumerate(items(row, 3, 12, 0, 0)):
+                for index, image in enumerate(items(part, 9, 0)):
+                    record = _field(image, 0, 3)
+                    url = _field(record, 3)
+                    if isinstance(url, str) and url in gallery:
+                        add("assistant", record, (choice, "gallery", group, index))
+    return sources
+
+
 def _candidate_from_rendered_image(
     raw: dict[str, Any],
     conversation: GeminiConversationLink,
+    sources: dict[tuple[str, str], _ImageSource] | None = None,
 ) -> GeminiImageCandidate | None:
-    source_url = _safe_gemini_image_url(str(raw.get("source_url") or ""))
-    if not source_url:
+    rendered_url = str(raw.get("source_url") or "")
+    preview = GEMINI_PREVIEW.fullmatch(rendered_url)
+    source_url = _safe_gemini_image_url(rendered_url)
+    if not source_url and not preview:
         return None
     try:
         message_index = int(raw.get("message_index"))
@@ -182,9 +290,19 @@ def _candidate_from_rendered_image(
     role = str(raw.get("role") or "").strip().lower()
     if role not in {"user", "assistant"}:
         return None
-    source_fingerprint = _image_fingerprint(source_url)
+    source = None
+    if preview:
+        # A rendered preview needs an independent match in the selected conversation.
+        source = (sources or {}).get((role, preview[1]))
+        source_url = source.url if source else ""
+    source_fingerprint = _image_fingerprint(source_url or rendered_url)
     identity = f"{conversation.conversation_id}:{message_index}:{image_index}:{source_fingerprint}"
     asset_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    legacy_id = ""
+    if source and source.fingerprint:
+        legacy_id = asset_id
+        source_fingerprint = source.fingerprint
+        asset_id = source_fingerprint[:24]
     return GeminiImageCandidate(
         asset_id=asset_id,
         source_url=source_url,
@@ -195,21 +313,56 @@ def _candidate_from_rendered_image(
         message_index=message_index,
         role=role,
         alt_text=str(raw.get("alt_text") or "").strip()[:500],
+        preview_url=rendered_url if preview else "",
+        source_size=source.size if source else None,
+        legacy_id=legacy_id,
     )
+
+
+def _conversation_image_sources(
+    page: SafariPage, conversation: GeminiConversationLink, should_stop: Callable[[], bool] | None,
+) -> dict[tuple[str, str], _ImageSource]:
+    """Use the existing Gemini cursor and ancestry checks for multi-page conversations."""
+    stopped = should_stop or (lambda: False)
+    first = _fetch_gemini_conversation_rpc_payloads(page, conversation, should_stop=should_stop)
+    if not _field(first, 0, 1):
+        return _gemini_image_sources(first, conversation.conversation_id)
+    sources: dict[tuple[str, str], _ImageSource] = {}
+
+    def fetch(cursor: str | None) -> list[list[Any]]:
+        if cursor is None:
+            payloads = first
+        else:
+            if stopped() or inspect_gemini_bot_check(page).get("detected") is not False:
+                raise GeminiMediaAccessError("Could not verify Gemini access before reading earlier turns.")
+            payloads = _fetch_gemini_conversation_rpc_payloads(
+                page, conversation, cursor=cursor, should_stop=should_stop,
+            )
+        sources.update(_gemini_image_sources(payloads, conversation.conversation_id))
+        return payloads
+
+    read_source_messages(conversation.conversation_id, fetch, _normalize_gemini_rpc_timestamp, stopped)
+    return sources
 
 
 def discover_gemini_rendered_images(
     page: Any,
     conversation: GeminiConversationLink,
+    *,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[list[GeminiImageCandidate], int]:
     """Inspect loaded message bodies only; skip avatars, external URLs, blobs, and links."""
 
     payload = page.evaluate(
         r"""() => {
             const images = [];
-            const containers = [...document.querySelectorAll('user-query, model-response')];
+            const user = 'user-query, section[data-test-id="user-query"]';
+            const messages = user + ', model-response, section[data-test-id="model-response"]';
+            /* A section may wrap a legacy element. Count each message once to keep asset IDs stable. */
+            const containers = [...document.querySelectorAll(messages)]
+                .filter(element => !element.parentElement?.closest(messages));
             containers.forEach((container, messageIndex) => {
-                const role = container.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant';
+                const role = container.matches(user) ? 'user' : 'assistant';
                 [...container.querySelectorAll('img')].forEach((image, imageIndex) => {
                     /* Generated images can sit inside zoom buttons; exclude only avatar roots. */
                     if (image.closest('.avatar, .profile-picture, .bot-logo, .user-avatar')) return;
@@ -222,7 +375,7 @@ def discover_gemini_rendered_images(
                     });
                 });
             });
-            return { message_count: containers.length, images };
+            return { href: location.href, message_count: containers.length, images };
         }"""
     )
     if (
@@ -233,12 +386,21 @@ def discover_gemini_rendered_images(
     ):
         raise RuntimeError("Gemini did not expose rendered message containers for media inspection.")
     candidates: dict[str, GeminiImageCandidate] = {}
+    sources: dict[tuple[str, str], _ImageSource] | None = None
     unsupported = 0
     for raw in payload["images"]:
         if not isinstance(raw, dict):
             unsupported += 1
             continue
-        candidate = _candidate_from_rendered_image(raw, conversation)
+        if sources is None and GEMINI_PREVIEW.fullmatch(str(raw.get("source_url") or "")):
+            if should_stop and should_stop():
+                break
+            if normalize_gemini_conversation_url(str(payload.get("href") or "")) != conversation.url:
+                raise RuntimeError("Gemini media inspection reached a different conversation.")
+            sources = _conversation_image_sources(page, conversation, should_stop)
+            if should_stop and should_stop():
+                break
+        candidate = _candidate_from_rendered_image(raw, conversation, sources)
         if candidate is None:
             unsupported += 1
             continue
@@ -246,13 +408,17 @@ def discover_gemini_rendered_images(
     return list(candidates.values()), unsupported
 
 
-def _validated_image_extension(content: bytes) -> str:
+def _validated_image_extension(
+    content: bytes, expected_size: tuple[int, int] | None = None,
+) -> str:
     """Decode the complete image before assigning a local raster extension."""
 
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(content)) as image:
+                if expected_size is not None and image.size != expected_size:
+                    return ""
                 if image.width * image.height > GEMINI_MAX_IMAGE_PIXELS:
                     return ""
                 image_format = str(image.format or "").upper()
@@ -262,8 +428,23 @@ def _validated_image_extension(content: bytes) -> str:
                 return ""
             with Image.open(io.BytesIO(content)) as image:
                 image.load()
+                if image_format == "MPO":
+                    # Some HDR JPEGs carry a second, lower-resolution gain map.
+                    # Validate both frames and retain the original container bytes.
+                    if image.n_frames != 2 or not content.endswith(b"\xff\xd9"):
+                        return ""
+                    width, height = image.size
+                    image.seek(1)
+                    if (
+                        image.mode != "L" or image.width > width or image.height > height
+                        or width * height + image.width * image.height > GEMINI_MAX_IMAGE_PIXELS
+                    ):
+                        return ""
+                    image.load()
             return extension
     except (
+        EOFError,
+        IndexError,
         OSError,
         SyntaxError,
         UnidentifiedImageError,
@@ -327,8 +508,23 @@ class GeminiMediaCatalog:
     def cached_count(self) -> int:
         return len(self._present_ids)
 
+    @property
+    def takeout_count(self) -> int:
+        """Count only present files explicitly attributed to Google Takeout."""
+        count = 0
+        for asset_id in self._present_ids:
+            provenance = self._records[asset_id].get("import_provenance")
+            if isinstance(provenance, dict) and provenance.get("source_kind") == "google_takeout":
+                count += 1
+        return count
+
     def contains(self, candidate: GeminiImageCandidate) -> bool:
         record = self._records.get(candidate.asset_id)
+        if record is None and candidate.legacy_id and candidate.legacy_id in self._records:
+            return self.contains(replace(
+                candidate, asset_id=candidate.legacy_id, legacy_id="",
+                source_fingerprint=_image_fingerprint(candidate.source_url),
+            ))
         if (
             not record
             or record.get("source_fingerprint") != candidate.source_fingerprint
@@ -427,10 +623,14 @@ def build_gemini_media_initial_snapshot(
     version: str,
     local_store_root: Path | str = LOCAL_STORE_ROOT,
 ) -> TaskSnapshot:
-    """Hydrate Gemini Media from present, size-matched image files."""
+    """Report local inventory without attributing it to a Safari scan."""
 
     catalog = GeminiMediaCatalog(gemini_media_dir(local_store_root))
     count = catalog.cached_count
+    takeout = catalog.takeout_count
+    inventory = f"Local cache contains {count:,} image{'s' if count != 1 else ''}"
+    if takeout:
+        inventory += f", including {takeout:,} from Google Takeout"
     return TaskSnapshot(
         version=version,
         account_name="Gemini",
@@ -440,9 +640,123 @@ def build_gemini_media_initial_snapshot(
         downloaded_posts=count,
         downloaded_tweets=count,
         downloaded_images=count,
-        discovered_images=count,
-        message=f"Ready. Found {count:,} cached Gemini rendered-image files.",
+        message=f"{inventory}. No Safari scan results are available.",
     )
+
+
+def _rendered_preview_size(
+    page: SafariPage, candidate: GeminiImageCandidate, should_stop: Callable[[], bool],
+) -> tuple[int, int]:
+    """Authorize only a loaded preview that still belongs to the signed-in conversation."""
+    preview = GEMINI_PREVIEW.fullmatch(candidate.preview_url)
+    source = GEMINI_DIRECT_IMAGE.fullmatch(candidate.source_url)
+    if not preview or not source or preview[1] != source[1]:
+        raise RuntimeError("Gemini could not verify the image reference.")
+    if inspect_gemini_bot_check(page).get("detected") is not False:
+        raise GeminiMediaAccessError("Could not confirm that Gemini is clear of verification prompts.")
+    session = inspect_gemini_session(page)
+    if (
+        session.get("signedOut") or session.get("unsupportedRegion") or session.get("serviceUnavailable")
+        or not session.get("accountLabel")
+        or normalize_gemini_conversation_url(session.get("href", "")) != candidate.conversation_url
+    ):
+        raise GeminiMediaAccessError("The authenticated Gemini conversation is no longer available.")
+    script = r"""({url, role, conversation}) => {
+            if (location.origin + location.pathname.replace(/\/$/, '') !== conversation) return null;
+            const selector = role === 'user' ? 'user-query, section[data-test-id="user-query"]'
+                : 'model-response, section[data-test-id="model-response"]';
+            const img = [...document.images].find(node => node.closest(selector)
+                && (node.currentSrc || node.src) === url);
+            if (img && !img.complete) return 'loading';
+            return img ? [img.naturalWidth, img.naturalHeight] : null;
+        }"""
+    params = {"url": candidate.preview_url, "role": candidate.role, "conversation": candidate.conversation_url}
+    deadline = time.monotonic() + 10
+    size = page.evaluate(script, params)
+    while size == "loading" and time.monotonic() < deadline and not should_stop():
+        page.wait_for_timeout(350)
+        size = page.evaluate(script, params)
+    if (
+        not isinstance(size, list) or len(size) != 2
+        or not all(type(n) is int and n > 0 for n in size)
+        or size[0] * size[1] > GEMINI_MAX_IMAGE_PIXELS
+    ):
+        raise RuntimeError("Gemini did not expose a loaded preview of a supported size.")
+    return size[0], size[1]
+
+
+def _source_rendition(
+    candidate: GeminiImageCandidate, preview_size: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Predict the full image document from the matched Google record, independently of the tab."""
+    preview = GEMINI_PREVIEW.fullmatch(candidate.preview_url)
+    if not preview or not candidate.source_size:
+        return None
+    if preview[2]:
+        bound = int(preview[2][2:-3])
+    elif candidate.role == "user":
+        # The unsuffixed upload preview is served with a 512-pixel long edge.
+        bound = 512
+    else:
+        return None
+    width, height = candidate.source_size
+    longest = max(width, height)
+    w, h = preview_size
+    # Responsive previews can differ by one pixel after rounding the shorter edge.
+    if abs(w * height - h * width) > longest:
+        return None
+    target = min(bound, longest)
+    size = ((width * target + longest // 2) // longest, (height * target + longest // 2) // longest)
+    if size[0] < w or size[1] < h or size[0] * size[1] > GEMINI_MAX_IMAGE_PIXELS:
+        return None
+    return size
+
+
+def _safari_image_document(
+    viewer: SafariPage, candidate: GeminiImageCandidate, size: tuple[int, int], should_stop: Callable[[], bool],
+) -> tuple[str, tuple[int, int]]:
+    """Wait for Safari's native image viewer to commit the signed Google image document."""
+    preview_url = candidate.preview_url
+    preview = GEMINI_PREVIEW.fullmatch(preview_url)
+    if not preview or should_stop():
+        raise RuntimeError("Gemini image navigation was canceled or invalid.")
+    # Let Safari handle the Google account handoff. The byte transfer still rejects redirects.
+    viewer._run_in_window(
+        'if (URL of targetTab) is not "about:blank" then error "Expected a new image tab."\n'
+        f'set URL of targetTab to "{escape_applescript_text(preview_url)}"',
+        reveal_tab=True, retry_transient=False,
+    )
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline and not should_stop():
+        viewer.wait_for_timeout(250)
+        if should_stop():
+            break
+        url = viewer.url
+        if url in ("", "about:blank", preview_url):
+            continue
+        target = GEMINI_IMAGE_DOCUMENT.fullmatch(url)
+        if not target or target[1] != preview[2]:
+            raise GeminiMediaAccessError("Gemini opened an unexpected image destination.")
+        # Safari may publish the new tab URL before switching away from the previous document.
+        document = viewer.evaluate("""() => {
+            const img = document.images[0];
+            return {
+                url: location.href, ready: document.readyState, mime: document.contentType,
+                image: document.images.length === 1 && img.src === location.href && img.complete,
+                width: img?.naturalWidth, height: img?.naturalHeight
+            };
+        }""")
+        if not isinstance(document, dict) or document.get("url") != url or document.get("ready") != "complete":
+            continue
+        if document.get("mime") not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+            raise GeminiMediaAccessError("Safari did not open a supported Gemini image document.")
+        actual = document.get("width"), document.get("height")
+        if document.get("image") is not True or actual not in (size, _source_rendition(candidate, size)):
+            raise RuntimeError("Safari did not confirm the expected Gemini image.")
+        if viewer.url != url:
+            raise GeminiMediaAccessError("The Gemini image destination changed.")
+        return url, actual
+    raise RuntimeError("Gemini image navigation stopped or timed out.")
 
 
 def _download_gemini_image(
@@ -456,6 +770,8 @@ def _download_gemini_image(
 
     if catalog.contains(candidate):
         return False
+    if not _safe_gemini_image_url(candidate.source_url):
+        raise RuntimeError("Gemini did not supply a direct image URL.")
     if max_bytes <= 0:
         raise ValueError("Gemini media downloads require a positive byte limit.")
     partial_dir = catalog.root / ".partial"
@@ -464,14 +780,28 @@ def _download_gemini_image(
     partial_dir.mkdir(parents=True, exist_ok=True)
     _require_safe_store_path(partial_path, catalog.local_store_root)
     try:
+        expected_size = None
         try:
-            content_type, _resumed = page.download_to_path(
-                candidate.source_url,
-                partial_path,
-                should_stop,
-                max_bytes=max_bytes,
-                reject_redirects=True,
-            )
+            if candidate.preview_url:
+                expected_size = _rendered_preview_size(page, candidate, should_stop)
+                if should_stop():
+                    raise RuntimeError("Gemini image download stopped.")
+                viewer = page.context.new_page()
+                if (
+                    viewer.context is not page.context
+                    or viewer.window_id != page.window_id
+                    or viewer.tab_index == page.tab_index
+                ):
+                    raise RuntimeError("Gemini requires a separate task-owned image tab.")
+                with closing(viewer):
+                    url, expected_size = _safari_image_document(viewer, candidate, expected_size, should_stop)
+                    content_type, _resumed = viewer.download_to_path(
+                        url, partial_path, should_stop, max_bytes=max_bytes, reject_redirects=True,
+                    )
+            else:
+                content_type, _resumed = page.download_to_path(
+                    candidate.source_url, partial_path, should_stop, max_bytes=max_bytes, reject_redirects=True,
+                )
         except RuntimeError as exc:
             if max_bytes > 0 and re.fullmatch(
                 r"(?:Safari media request failed: )?Safari media exceeds the "
@@ -491,7 +821,7 @@ def _download_gemini_image(
         if str(content_type or "").lower().startswith(("text/", "application/json")):
             raise RuntimeError("Gemini returned a non-image response.")
         content = partial_path.read_bytes()
-        extension = _validated_image_extension(content)
+        extension = _validated_image_extension(content, expected_size)
         if not extension:
             raise RuntimeError("Gemini returned an unsupported or incomplete raster image.")
         relative_path = f"img_{candidate.asset_id}{extension}"
@@ -588,12 +918,17 @@ def sync_gemini_media(
                     stopped = True
                     break
                 _wait_for_gemini_ready(page)
-                candidates, unsupported = discover_gemini_rendered_images(page, conversation)
+                candidates, unsupported = discover_gemini_rendered_images(
+                    page, conversation, should_stop=should_stop,
+                )
+            except GeminiMediaAccessError:
+                raise
             except Exception as exc:
                 if should_stop():
                     stopped = True
                     break
                 failed_sessions += 1
+                state.update(failed_tweets=failed_images + failed_sessions)
                 state.append_event(
                     f"Failed to inspect Gemini session {index:,}/{len(conversations):,}: "
                     f"{type(exc).__name__}."
@@ -613,7 +948,9 @@ def sync_gemini_media(
                 if should_stop():
                     stopped = True
                     break
-                if deletion_catalog.is_excluded("gemini", candidate.asset_id):
+                if deletion_catalog.is_excluded("gemini", candidate.asset_id) or (
+                    candidate.legacy_id and deletion_catalog.is_excluded("gemini", candidate.legacy_id)
+                ):
                     skipped_excluded += 1
                     processed_images += 1
                     state.update(
@@ -630,7 +967,8 @@ def sync_gemini_media(
                     )
                     continue
                 last_error: Exception | None = None
-                for _attempt in range(GEMINI_MEDIA_RETRY_LIMIT):
+                attempts = GEMINI_MEDIA_RETRY_LIMIT if candidate.source_url and not candidate.preview_url else 1
+                for _attempt in range(attempts):
                     try:
                         if _download_gemini_image(
                             page,
@@ -642,7 +980,7 @@ def sync_gemini_media(
                             downloaded_images += 1
                         last_error = None
                         break
-                    except SafariAuthenticationRequiredError:
+                    except (SafariAuthenticationRequiredError, GeminiMediaAccessError):
                         raise
                     except GeminiMediaSizeLimitError:
                         skipped_size += 1
@@ -711,6 +1049,11 @@ def sync_gemini_media(
         downloaded_images=result.cached_images,
         skipped_tweets=skipped_known + skipped_excluded + skipped_size,
         failed_tweets=failed_images + failed_sessions,
+        performance_metrics={
+            "content_mode": "media",
+            "gemini_failed_images": failed_images,
+            "gemini_failed_sessions": failed_sessions,
+        },
         message=message,
     )
     state.append_event(message)
