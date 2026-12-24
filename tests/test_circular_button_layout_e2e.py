@@ -1,4 +1,4 @@
-"""Round-action sizing and shared-shell anchor checks. Code version: v1.1.2-codex.0."""
+"""Round-action sizing and shared-shell anchor checks. Code version: v1.1.3-codex.0."""
 
 import json
 import re
@@ -432,6 +432,8 @@ def test_agent_recent_sessions_scrolls_above_the_fixed_dock(
         summary = details.locator("summary")
         expect(scroller).to_have_count(1)
         expect(details).to_have_attribute("open", "")
+        # An open mobile sidebar can still have hidden descendants on its first frame.
+        expect(summary).to_be_visible()
         summary.scroll_into_view_if_needed()
         geometry = page.evaluate(
             """() => {
