@@ -1,4 +1,4 @@
-/* Code version: v1.32.0-codex.0 */
+/* Code version: v1.32.1-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -226,11 +226,24 @@
     min-block-size: 5rem;
 }
 /* Share the available history space when both disclosures are open. */
+.wechat-group-name-history[open] + .wechat-group-membership-history[open] {
+    /* The conversation already supplies the gap between these two tables. */
+    margin-block-start: 0;
+}
 .wechat-group-name-history:has(~ .wechat-group-membership-history[open]) > .ui-collapse-body {
     max-block-size: clamp(4rem, 16cqh, 12rem);
 }
 .wechat-resources:has(> .wechat-group-name-history[open]) > .wechat-group-membership-history > .ui-collapse-body {
     max-block-size: clamp(8rem, 34cqh, 26rem);
+}
+@container wechat-conversation (max-height: 16rem) {
+    .wechat-group-name-history[open]:has(+ .wechat-group-membership-history[open]) > .ui-collapse-body {
+        max-block-size: 3rem;
+    }
+    .wechat-group-name-history[open]:has(+ .wechat-group-membership-history[open]) > summary,
+    .wechat-group-name-history[open] + .wechat-group-membership-history[open] > summary {
+        padding-block: 4px;
+    }
 }
 .wechat-group-membership-history > .ui-collapse-body {
     max-block-size: clamp(10.25rem, 50cqh, 26rem);
