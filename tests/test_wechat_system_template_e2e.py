@@ -1,6 +1,6 @@
 """Known native system templates reuse the centered notice and clock rail.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from tests.test_wechat_system_notice_markup import (
     _system_template_fixture,
 )
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 

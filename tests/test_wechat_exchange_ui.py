@@ -1,6 +1,6 @@
 """Dataset exchange controls preserve download and preview-before-import boundaries.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ from werkzeug.serving import make_server
 from tests import test_sidebar_e2e, test_wechat_session_csv
 from tests.test_wechat_resource_timeline import _session
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 session_app = test_wechat_session_csv.session_app

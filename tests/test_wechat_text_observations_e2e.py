@@ -1,6 +1,6 @@
 """Mac text observations add quote context without rewriting native message rows.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from app.web.config_store import SavedConfigStore
 from tests import test_sidebar_e2e
 from tests.test_wechat_text_observations import make_observation_fixture
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 OBSERVATION_LABEL = (

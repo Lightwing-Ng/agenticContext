@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.51.4-codex.0`
+Documentation version: `v1.51.5-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -25,6 +25,19 @@ one-row writes compare the old in-memory snapshot serialization and verification
 against a keyed SQLite transaction. Neither benchmark substitutes disk reads for
 the existing process-local memory cache. Report P95 and median, full-read costs,
 file sizes, and rollback allocation, including regressions.
+
+## WeChat archive and listener isolation
+
+Use `@pytest.mark.usefixtures("wechat_archive_without_key_setup")` for tests
+that exercise synthetic archive content independently of first-use setup.
+For an entire module, set `pytestmark` to the same mark. The fixture suppresses
+the native key guide only during those tests. Leave it off tests that exercise
+the guide or first-use behavior.
+
+The listener fixture uses a selector for the wake socket so that tests work
+even when its descriptor exceeds the limit of `select()`. Keep the queue
+substitution local to the monitor module. Native file notification tests
+continue to use the operating system's queue on macOS.
 
 ## WeChat for Mac recovery checks
 

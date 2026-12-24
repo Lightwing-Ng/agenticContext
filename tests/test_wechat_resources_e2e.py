@@ -1,6 +1,6 @@
 """Media references remain visible and reveal only their mapped Mac destinations.
 
-Code version: v1.3.3-codex.0
+Code version: v1.3.4-codex.0
 """
 
 from __future__ import annotations
@@ -35,6 +35,8 @@ from tests.test_wechat_mac_resources import native_hash
 from tests.test_wechat_native_system_notices_e2e import _assert_bubble_effects
 from tests.test_wechat_resource_timeline import _reference, _session, _sidecar
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 CHECKSUM = "0123456789abcdef0123456789abcdef"

@@ -1,6 +1,6 @@
 """Shared pytest fixtures for isolated agenticContext tests.
 
-Code version: v1.2.6-codex.0
+Code version: v1.2.7-codex.0
 """
 
 from __future__ import annotations
@@ -65,3 +65,15 @@ def macos_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(computer_use_agent, "detect_host_operating_system", lambda: "macos")
     monkeypatch.setattr(agent_routes, "is_macos_host", lambda: True)
     monkeypatch.setattr(agent_routes, "is_windows_host", lambda: False)
+
+
+@pytest.fixture
+def wechat_archive_without_key_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep synthetic archive interactions independent of macOS first-use setup."""
+    from app.web import wechat_key_guide
+
+    monkeypatch.setattr(
+        wechat_key_guide,
+        "key_guide_context",
+        lambda service, account_ids=(), account_id="": None,
+    )
