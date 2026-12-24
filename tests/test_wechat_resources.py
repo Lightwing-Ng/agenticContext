@@ -1,6 +1,6 @@
 """Resource presentation and Finder routes retain account and host boundaries.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.3-codex.0
 """
 
 from __future__ import annotations
@@ -419,9 +419,11 @@ def test_selected_conversation_header_contains_only_its_standard_kind_badge(
     }
     before = json.dumps(origin)
     rendered = environment.get_template("_wechat_browser.html").render(
+        filters=SimpleNamespace(recalled_only=False),
         text_page=SimpleNamespace(
             messaging={},
             session_detail=True,
+            current_page=1,
             current_session=SimpleNamespace(messaging=origin),
             items=[],
         )

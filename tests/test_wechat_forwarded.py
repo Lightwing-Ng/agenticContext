@@ -1,6 +1,6 @@
 """Forwarded projections reuse canonical text and never open referenced media.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -381,6 +381,24 @@ def test_native_forwarded_children_keep_their_own_speakers_text_and_clocks(quote
     assert second.last_seen_at == second.messaging["timestamp_label"] == ""
     assert first.messaging["contact"]["identity_status"] == "unresolved"
     assert provenance == before
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_partial_forward_does_not_hide_omissions_or_combine_speakers(quoted):
+    body = (
+        '<appmsg><type>19</type><recorditem><recordinfo><datalist>'
+        '<dataitem datatype="1"><datadesc>A<br/>B</datadesc></dataitem>'
+        '<dataitem datatype="1"><datadesc>Ambiguous<other/>tail</datadesc></dataitem>'
+        '<dataitem datatype="1"><datadesc>C</datadesc></dataitem>'
+        '</datalist></recordinfo></recorditem></appmsg>'
+    )
+    if quoted:
+        body = ('<appmsg><type>57</type><title>Reply</title><refermsg><type>49</type>'
+                f'<content><![CDATA[{body}]]></content></refermsg></appmsg>')
+    proof = {"message_type": 49, **extract_wechat_text(49, body)}
+    bundle = project_native_forwarded(proof, parent_id="a" * 64, account_id="wxid_test")
+    assert [item.content_text for item in bundle["items"]] == ["A\nB", "C"]
+    assert bundle["presentation_label"] == "1 item unavailable"
 
 
 @pytest.mark.parametrize("kind", ["plain_text", "app_text", "system_text"])

@@ -1,12 +1,13 @@
 """Verify recall labels from scoped native evidence independently of display order.
 
-Code version: v1.1.3-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from contextlib import closing
 import hashlib
 import json
 import sqlite3
+import sys
 
 import pytest
 
@@ -57,6 +58,31 @@ def test_acknowledged_replacement_marks_only_the_original_across_pages(event_sto
         assert not notices
         retained = pages[0]["messages"][0]
         assert _notice_links(event_store) == {retained["recalled_notice_ids"][0]: retained["id"]}
+
+
+def test_recalled_only_filters_verified_originals_before_search_and_paging(event_store):
+    _verified_partition(event_store)
+    with closing(LiveStore(event_store.store)) as store:
+        second = source._event("Second saved message")
+        second["message"].update(local_id=322, server_id="128")
+        ordinary = source._event("Second saved message")
+        ordinary["message"].update(local_id=323, server_id="129")
+        store.publish(OWNER, SHARD, {"frame": 1}, [source._event("First saved message"), second, ordinary])
+        store.publish(OWNER, SHARD, {"frame": 2}, [
+            _notice(), _notice(local=322, server="128"), _notice(local=444, server="666"),
+        ])
+        options = dict(session=SESSION, recalled_only=True, page_size=1, strict_timeline=True)
+        first = query_wechat_history(event_store.store, **options)
+        last = query_wechat_history(event_store.store, page=sys.maxsize, **options)
+        assert first.total_count == first.total_pages == last.current_page == 2
+        assert first.items[0].content_text == "First saved message"
+        assert last.items[0].content_text == "Second saved message"
+        assert all(page.items[0].messaging["is_recalled"] for page in (first, last))
+        matched = query_wechat_history(event_store.store, query="second", **options)
+        assert matched.total_count == 1 and matched.items[0].stable_id == last.items[0].stable_id
+        empty = query_wechat_history(event_store.store, query="recalled a message", **options)
+        assert empty.session_detail and not empty.items and empty.total_count == 0
+        assert query_wechat_history(event_store.store, primary_archive_only=True, **options) is None
 
 
 @pytest.mark.parametrize("mismatch", [
@@ -210,6 +236,8 @@ def test_published_aliases_replace_one_pair_and_leave_an_unmatched_notice(event_
         assert published[10000] not in visible
         unpaired = [row for row in visible.values() if 'recalled a message' in row["text"]]
         assert len(unpaired) == 1 and not unpaired[0].get("is_recalled")
+        filtered = repo.query(session=SESSION, strict_timeline=True, recalled_only=True)
+        assert [row["id"] for row in filtered["messages"]] == [published[1]]
         assert _notice_links(event_store) == {published[10000]: published[1], unpaired[0]["id"]: ""}
 
 

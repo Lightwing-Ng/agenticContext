@@ -1,6 +1,6 @@
 """Index native resource references without copying or decoding media payloads.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from __future__ import annotations
@@ -16,12 +16,11 @@ import re
 import sqlite3
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
-from xml.etree import ElementTree
 
 from .owner_only_files import ensure_owner_only
 from .wechat_archive import _identifier, _time_fields, wechat_archive_path
 from .wechat_identity import _selected_blobs
-from .wechat_text import _leaf
+from .wechat_text import _Budget, _card_label, _leaf, _parse_document
 from .wechat_wcdb import WCDBBackendUnavailableError, WCDBDecodeError, decode_wcdb_text
 
 
@@ -397,8 +396,8 @@ def _app_label_values(document, app, subtype):
         leaves = [(leaf, "appmsg/" + path) for leaf in app.findall(path)]
         if key == "app_name" and app is not document:
             leaves += [(leaf, path) for leaf in document.findall(path)]
-        if len(leaves) == 1 and not len(leaves[0][0]):
-            value = _app_label(leaves[0][0].text)
+        if len(leaves) == 1:
+            value = _app_label(_card_label(leaves[0][0]))
             if value:
                 labels[key] = value
                 if key in {"publisher_name", "app_name"}:
@@ -464,9 +463,8 @@ def _app_metadata(payload, group, received, *, index_rows=()):
         sender, payload = _group_sender_prefix(payload)
         if sender:
             result["sender_id"] = sender
-    try:
-        document = ElementTree.fromstring(payload)
-    except (ElementTree.ParseError, ValueError):
+    document = _parse_document(payload, _Budget())
+    if document is None or document.tag not in {"msg", "appmsg"}:
         return result
     if sum(1 for _ in document.iter()) > 4096:
         return result
@@ -503,11 +501,11 @@ def _app_metadata(payload, group, received, *, index_rows=()):
             labels = _app_label_values(document, app, subtype)
             if labels:
                 result.update(labels, app_metadata_version="1")
-    if subtype == "6":
-        result["filename"] = _string(app.findtext("title", ""))
-        result["file_extension"] = _extension(app.findtext("appattach/fileext", ""))
-        result["checksum_md5"] = _checksum(app.findtext("appattach/md5", ""))
-        length = app.findtext("appattach/totallen", "")
+    if result.get("app_subtype") == "6":
+        result["filename"] = _string(_leaf(app, "title"))
+        result["file_extension"] = _extension(_leaf(app, "appattach/fileext"))
+        result["checksum_md5"] = _checksum(_leaf(app, "appattach/md5"))
+        length = _leaf(app, "appattach/totallen")
         result["byte_size"] = (
             _size(int(length))
             if length.isascii() and length.isdecimal() and len(length) <= 19

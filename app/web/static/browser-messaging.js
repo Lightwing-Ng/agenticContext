@@ -1,7 +1,43 @@
-/* Code version: v1.21.0-codex.0 */
+/* Code version: v1.22.1-codex.0 */
 
 (function initializeMessagingDisclosures() {
     "use strict";
+
+    const recallFilter = document.querySelector("[data-wechat-recalled-only]");
+    if (recallFilter) {
+        recallFilter.addEventListener("change", () => {
+            const target = new URL(window.location.href);
+            const params = target.searchParams;
+            const returnPage = recallFilter.dataset.wechatRecalledOnly;
+            target.hash = "";
+            for (const name of ["live_after", "live_stay", "refresh", "roster_result", "roster_snapshot"]) {
+                params.delete(name);
+            }
+            if (recallFilter.checked) {
+                params.set("recalled_only", "1");
+                params.set("recall_from", returnPage);
+                params.set("page", "1");
+            } else {
+                params.delete("recalled_only");
+                params.delete("recall_from");
+                params.set("page", returnPage);
+            }
+            window.location.assign(target.href);
+        });
+        recallFilter.form?.addEventListener("formdata", ({ formData }) => {
+            if (!formData.has("session")) {
+                formData.delete("recalled_only");
+                formData.delete("recall_from");
+            }
+        });
+        window.addEventListener("pageshow", (event) => {
+            if (event.persisted) recallFilter.checked = recallFilter.defaultChecked;
+        });
+        // A large transcript can paint before this deferred script is ready.
+        document.querySelector("[data-wechat-initial-recall]")?.remove();
+        recallFilter.checked = recallFilter.defaultChecked;
+        recallFilter.disabled = false;
+    }
 
     document.querySelectorAll("[data-wechat-resource-reveal]").forEach((button) => {
         const feedback = button.closest(".wechat-resource")?.querySelector("[data-wechat-resource-feedback]");

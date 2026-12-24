@@ -1,6 +1,6 @@
 """Adapt indexed human conversations to the shared Local resources page model."""
 
-# Code version: v1.52.5-codex.0
+# Code version: v1.54.0-codex.0
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from .wechat_forwarded_authors import WechatForwardedAuthors
 from .wechat_forwarded_original_authors import project_forwarded_original_authors
 from .wechat_forwarded_previews import WechatForwardedPreviews
 from .wechat_html_forwarded_resources import WechatHtmlForwardedResources
-from .wechat_live_store import live_image_reference
+from .wechat_live_store import live_resource_reference
 from .wechat_mac_resources import WechatMacResourceResolver
 from .wechat_payment_copy import localize_payment_presentation
 from .wechat_payments import payment_presentation
@@ -1410,6 +1410,7 @@ def query_wechat_history(
     strict_timeline=False,
     primary_archive_only=False,
     live_read_pin=None,
+    recalled_only=False,
 ):
     """Reuse page and session contracts while retaining human-message semantics."""
     from .chat_history_browser import (
@@ -1425,6 +1426,9 @@ def query_wechat_history(
         safe_page, safe_size = 1, 100
     repository = WechatArchiveRepository(local_store_root)
     if primary_archive_only:
+        if recalled_only:
+            # The primary-only fallback has no verified recall pairs.
+            return None
         result = repository.query_primary_conversation(
             account=account, kind=chat_kind, query=query, page=safe_page,
             page_size=safe_size, session=session,
@@ -1448,6 +1452,7 @@ def query_wechat_history(
             **list_parameters,
             query=query,
             session=session,
+            recalled_only=recalled_only,
             persist_event_cache=persist_event_cache,
             include_membership_history=include_membership_history,
             strict_timeline=strict_timeline,
@@ -1603,15 +1608,21 @@ def query_wechat_history(
             metadata["display_text"] = _system_notice_display_text(
                 metadata["display_text"], peer_id=metadata["peer_id"]
             )
-        reference = resource_reference(
-            provenance, metadata["account_id"], metadata["peer_id"]
-        )
-        if reference is None and isinstance(provenance, dict) and "live_capture" in provenance:
-            reference = live_image_reference(row, provenance, metadata["account_id"], metadata["peer_id"])
-        if reference is not None:
+        if isinstance(provenance, dict) and "live_capture" in provenance:
+            reference = live_resource_reference(row, provenance, metadata["account_id"], metadata["peer_id"])
+        else:
+            reference = resource_reference(provenance, metadata["account_id"], metadata["peer_id"])
+        if row.get("retained_media"):
+            from .wechat_resources import present_retained_media
+
+            metadata["resource"] = present_retained_media(row["retained_media"])
+        elif reference is not None:
             if fields := row.get("retained_app_card_fields"):
                 reference = {**reference, **fields}
             metadata["resource"] = present_resource(reference, mac_resources)
+            if (metadata["is_recalled"] and reference.get("kind") == "image"
+                    and metadata["resource"]["status"] == "metadata_only"):
+                metadata["resource"].update(status="reference_only", status_label="Image reference only")
         supplemental_text = text_observations.project(
             message_id=row["id"],
             account_id=metadata["account_id"],
@@ -2024,7 +2035,7 @@ def query_wechat_history(
         _project_probable_video_senders(
             local_store_root, items, current.messaging, display_names, roster_names,
         )
-    _mark_sender_runs(items, filtered=bool(str(query or "").strip()))
+    _mark_sender_runs(items, filtered=recalled_only or bool(str(query or "").strip()))
     return ChatHistoryPage(
         items=tuple(items),
         total_count=result["count"],

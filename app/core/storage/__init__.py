@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.10.2-codex.0
+# Code version: v1.11.0-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -61,6 +61,7 @@ _LAZY_EXPORTS = {
     "wechat_group_rosters": frozenset({"WechatGroupRosterRepository"}),
     "wechat_history_browser": frozenset({"query_wechat_history"}),
     "wechat_html_export": frozenset({"normalize_html_clock"}),
+    "wechat_live_recalls": frozenset({"live_recall_summary"}),
     "wechat_mac_refresh": frozenset({"WechatMacRefreshService"}),
     "wechat_mac_refresh_source": frozenset({"RefreshNotice", "matches_native_account_directory"}),
     "wechat_session_export": frozenset({"WechatSessionExport", "WechatSessionSourceChanged"}),

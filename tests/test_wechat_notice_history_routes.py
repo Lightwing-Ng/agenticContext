@@ -1,12 +1,13 @@
 """Exercise on-demand notice navigation with synthetic archive records.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from html import unescape
 import re
 import sqlite3
 
+from bs4 import BeautifulSoup
 import pytest
 
 from app.core import storage as notices
@@ -57,13 +58,19 @@ def test_group_transcript_keeps_notices_inline_and_notice_routes_open_on_demand(
         assert response.status_code == 200
         link = f"/browser/wechat/conversations/{session.stable_id}/notices"
         html = response.get_data(as_text=True)
-        assert f'href="{link}"' not in html
+        transcript = BeautifulSoup(html, "html.parser")
+        assert not transcript.select(f'a[href^="{link}"]')
+        navigation = {
+            item.get("aria-label") or item.get_text(" ", strip=True)
+            for item in transcript.select('a,button,[role="link"]')
+        }
+        assert navigation.isdisjoint({"Departures and recalls", "Recalled messages"})
+        switch = transcript.select_one('input[role="switch"][name="recalled_only"]')
+        assert switch and switch.find_parent("label").get_text(strip=True) == "Recalled messages only"
         if session.messaging["kind"] == "group":
-            assert "Departures and recalls" not in html
             assert html.index("You have left the group chat.") < html.index("Between the group notices")
             assert html.index("Between the group notices") < html.index("You recalled a message.")
         else:
-            assert "Recalled messages" not in html
             assert html.index("Synthetic direct message") < html.index("You recalled a message.")
         links.append((session, link))
     assert reads == []

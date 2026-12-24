@@ -1,6 +1,6 @@
 """Watch configured local WeChat shards and publish committed changes.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
@@ -252,6 +252,7 @@ class LiveCapture:
             self._watch_sources(owner, reader, store)
 
     def _watch_sources(self, owner, reader, store):
+        from .wechat_live_media import LiveMediaRetention
         from .wechat_live_source import LiveShard
         from .wechat_live_store import _database_generation, _reader_uri
 
@@ -283,6 +284,7 @@ class LiveCapture:
 
         def report_health(**metrics):
             state = 'unavailable' if failed or missing else 'catching_up' if due else 'live'
+            media.allow_expiry(state == 'live')
             self._state(owner, state, shards=len(shards), pending=len(due), **metrics)
 
         def verify_checkpoints():
@@ -300,12 +302,16 @@ class LiveCapture:
             ):
                 raise ValueError("Live capture lost a durable checkpoint.")
 
-        report_health()
         with ExitStack() as stack:
             queue = stack.enter_context(closing(select.kqueue()))
             watches = _Vnodes(queue, reader)
             stack.callback(watches.close)
             watches.bind(all_paths)
+            native_root = getattr(registry, "native_root", None)
+            native = native_root / refs[0].account_directory if native_root else None
+            media = stack.enter_context(closing(LiveMediaRetention(self.root, owner, native)))
+            report_health()
+            media.start()
             while not self.stopping.is_set():
                 if not batch:
                     # Freeze the callers before reading any shard. A later caller
@@ -330,8 +336,13 @@ class LiveCapture:
                         current = routes.current() if rows else {}
                         events = [{'peer_id': peer, 'session_id': current.get(peer, ''), 'message': msg}
                                   for peer, msg in rows]
-                        store.publish(owner, key, checkpoint, events, expected=cursors[key], gap=gap)
+                        added = store.publish(owner, key, checkpoint, events, expected=cursors[key], gap=gap)
                         cursors[key] = checkpoint
+                        if added or any(
+                            saved.get("resource", {}).get("checksum_md5")
+                            for _, msg in rows for saved in (msg, msg.get("_previous_committed", {}))
+                        ):
+                            media.wake.set()
                         if gap:
                             report_health(observed_gap=True)
 

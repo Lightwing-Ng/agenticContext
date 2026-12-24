@@ -1,6 +1,6 @@
 """Configured keys and memory-only snapshots remain scoped and fail closed.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from dataclasses import replace
@@ -56,6 +56,25 @@ def registry(tmp_path, monkeypatch):
         database,
         row,
     )
+
+
+def test_media_registry_keeps_verified_assets_separate_from_message_and_discovery_reads(registry):
+    keys, vault, database, row = registry
+    directory = row["account_directory"]
+    records = [row]
+    for name in ("media_1.db", "message_resource.db", "media_unbound.db"):
+        path = database.with_name(name)
+        path.write_bytes(b"metadata fixture")
+        records.append(dict(row, relative_path="db_storage/message/" + name, database_path=str(path)))
+    write_owner_only_text(vault, "".join(json.dumps(record) + "\n" for record in records))
+    assert [r.database_path for r in keys.references(OWNER)] == [database]
+    assert keys.references(OWNER, discovery=True) == []
+    bound = keys.references(OWNER, account_directory=directory, media=True)
+    assert {r.database_path.name for r in bound} == {"media_1.db"}
+    assert all(r.key is None for r in bound)
+    for bad in (dict(), dict(account_directory=directory, discovery=True), dict(account_directory="other")):
+        with pytest.raises(source.RefreshError):
+            keys.references(OWNER, media=True, **bad)
 
 
 def test_registry_availability_reads_metadata_without_using_or_disclosing_keys(

@@ -1,4 +1,4 @@
-/* Code version: v1.1.2-codex.0 */
+/* Code version: v1.1.3-codex.0 */
 
 (function initializeWechatKeyGuide() {
     "use strict";
@@ -96,6 +96,9 @@
         button.addEventListener("click", () => dialog.close());
     });
     dialog.addEventListener("close", () => {
+        // The native close event is queued. A newer dialog or an explicit
+        // keyboard focus move may already own the next interaction.
+        if (dialog.open) return;
         cancelCheck();
         if (chooseAccountOnClose) {
             chooseAccountOnClose = false;
@@ -120,6 +123,8 @@
                 return;
             }
         }
+        const active = document.activeElement;
+        if (active && active !== document.body && !dialog.contains(active)) return;
         if (returnFocus.isConnected && !returnFocus.closest("[inert]")) returnFocus.focus({ preventScroll: true });
         else trigger.focus({ preventScroll: true });
     });

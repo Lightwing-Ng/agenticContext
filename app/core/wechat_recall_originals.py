@@ -1,6 +1,6 @@
 """Resolve explicit recall targets to readable originals on the accepted timeline.
 
-Code version: v1.0.2-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ def _candidate_ids(connection, owner, peer, session, servers):
     temp_names = {
         row[0] for row in connection.execute(
             "SELECT name FROM temp.sqlite_master WHERE name IN "
-            "('ipad_timeline_messages','macos_recovery_bank_validated','macos_recovery_validated')"
+            "('ipad_timeline_messages','macos_recovery_bank_validated','macos_recovery_validated','live_visible')"
         )
     }
     lookup = " IN (SELECT value FROM json_each(?))"
@@ -35,9 +35,15 @@ def _candidate_ids(connection, owner, peer, session, servers):
         tables.append("temp.macos_recovery_messages")
     ids = set()
     if any(r[1] == "live_capture" for r in connection.execute("PRAGMA database_list")):
+        # Ignore later commits and rows already represented by typed archive
+        # aliases before applying the candidate budget to a pinned transcript.
+        visible = (
+            " AND sequence IN (SELECT sequence FROM temp.live_visible)"
+            if "live_visible" in temp_names else ""
+        )
         ids.update(row[0] for row in connection.execute(
             f"SELECT id FROM {live_event_source(connection)} WHERE account=? AND peer=? AND conversation_id=? AND server"
-            + lookup + " LIMIT ?", (owner, peer, session, targets, _MAX_CANDIDATES + 1),
+            + lookup + visible + " LIMIT ?", (owner, peer, session, targets, _MAX_CANDIDATES + 1),
         ))
     if "macos_recovery_bank_validated" in temp_names:
         ids.update(row[0] for row in connection.execute(
@@ -57,8 +63,9 @@ def _candidate_ids(connection, owner, peer, session, servers):
     return ids if len(ids) <= _MAX_CANDIDATES else set()
 
 
-def _readable(row, proof, *, owner, peer):
-    from .wechat_live_store import live_image_reference
+def _readable(row, proof, *, owner, peer, connection=None):
+    from .wechat_live_receipts import retained_card
+    from .wechat_live_store import live_resource_reference
     from .wechat_reconcile import _APP_TEXT_KINDS
 
     kind = proof.get("text_extraction_kind")
@@ -67,16 +74,33 @@ def _readable(row, proof, *, owner, peer):
         return False
     if message_type == 1 and kind == "plain_text":
         return True
-    if message_type == 3:
-        return live_image_reference(row, proof, owner, peer) is not None
+    if kind == "resource_placeholder" and "live_capture" in proof:
+        if live_resource_reference(row, proof, owner, peer) is None:
+            return False
+        if message_type == 3:
+            return True
+    if message_type in (3, 34, 43, 47, 62):
+        return retained_card(connection, row, proof, owner, peer) is not None
     if message_type == 49 and kind in _APP_TEXT_KINDS:
         return True
     # Generic labels and missing media contain no original text. A retained
     # card may instead carry the original title or filename as structured data.
     ref = proof.get("resource_reference")
-    return message_type == 49 and kind == "resource_placeholder" and isinstance(ref, dict) and any(
-        isinstance(ref.get(key), str) and ref[key].strip() for key in ("safe_title", "filename")
-    )
+    if message_type != 49 or kind != "resource_placeholder" or not isinstance(ref, dict):
+        return False
+    from .wechat_resources import _CHANNELS_FALLBACK_TITLE, _card_label
+
+    if ref.get("account_id", owner) != owner or ref.get("peer_id", peer) != peer:
+        return False
+    if ref.get("app_subtype") == "6":
+        from .wechat_live_attachments import _safe_name
+
+        return (any(_safe_name(ref.get(key)) for key in ("safe_title", "filename"))
+                or retained_card(connection, row, proof, owner, peer) is not None)
+    if ref.get("app_subtype") == "51":
+        return bool(_card_label(ref.get("channels_description")) or
+                    _card_label(ref.get("safe_title")).strip() not in ("", _CHANNELS_FALLBACK_TITLE))
+    return any(_card_label(ref.get(key)) for key in ("safe_title", "filename"))
 
 
 def _verified_source(connection, row, proof, conversation, partition, snapshots):
@@ -198,7 +222,7 @@ def retained_recall_originals(connection, message_table, conversation, recalls):
                 or not _verified_source(connection, row, proof, conversation, partition, snapshots)
             ):
                 continue
-            readable = _readable(row, proof, owner=owner, peer=conversation["peer_id"])
+            readable = _readable(row, proof, owner=owner, peer=conversation["peer_id"], connection=connection)
             matches[server].append(row["id"] if readable else None)
     return {
         notice: matches[server][0] for notice, server in targets.items()

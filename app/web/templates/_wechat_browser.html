@@ -1,4 +1,4 @@
-{# Code version: v1.56.5-codex.0 #}
+{# Code version: v1.58.1-codex.0 #}
 {% set card_types = wechat_card_types(text_page.items) if wechat_card_types is defined and text_page and text_page.items else {} %}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
@@ -28,6 +28,7 @@
 {%- endmacro %}
 {% macro resource_card(resource, message_id='', embedded=false) %}
 {% set resource_can_reveal = resource.can_reveal and not embedded and message_id %}
+{% set message_id = resource.retained_event_id|default(message_id) %}
 {% set resource_feedback_id = 'wechat_resource_feedback_' ~ message_id %}
 {% set resource_is_link = resource.is_link|default(false) %}
 {% set resource_publisher = resource.publisher_name|default('') %}
@@ -248,6 +249,29 @@
 {% endmacro %}
 {% set page_messaging = text_page.messaging|default({}, true) %}
 <section class="wechat-resources" aria-label="WeChat text archive" data-wechat-resources{% if wechat_read_preview %} data-wechat-read-placeholder data-wechat-read-preview{% endif %}{% if page_messaging.event_projection is defined and page_messaging.event_projection.count_delta|default(0) %} data-wechat-event-projection="true"{% endif %}>
+    {% if wechat_account_refresh_id and not text_page.session_detail %}
+    <details class="ui-collapse wechat-live-recalls" hidden
+        data-wechat-recalls-url="{{ url_for('local_resources.browser_wechat_live_recalls', account_id=wechat_account_refresh_id) }}">
+        <summary>
+            <span>Live recalls <span data-recall-total></span>
+                <span class="wechat-recall-warning" data-recall-warning hidden>Possible gaps</span>
+            </span>
+        </summary>
+        <div class="ui-collapse-body" tabindex="0" role="region" aria-label="Account recall statistics">
+            <p class="wechat-source-note" data-recall-coverage></p>
+            <dl>
+                {% for key, label in [('texts', 'Text messages'), ('cards', 'Replies and cards'),
+                    ('original_files', 'Original files saved'), ('native_files', 'Native files saved'),
+                    ('image_references', 'Image references only'), ('placeholders', 'Other placeholders'),
+                    ('unmatched', 'No unique original')] %}
+                <div><dt>{{ label }}</dt><dd data-recall-count="{{ key }}"></dd></div>
+                {% endfor %}
+            </dl>
+            <p class="wechat-source-note">Counts cover this account’s live capture across all chats. A match may contain only an image reference. Native files may require WeChat. Historical imports are excluded.</p>
+            <p class="wechat-source-note" data-recall-gaps></p>
+        </div>
+    </details>
+    {% endif %}
     {% if page_messaging.primary_archive_only|default(false) %}
     <p class="wechat-source-note" id="wechat_primary_archive_notice" role="status" data-wechat-primary-archive-only>
         {% if text_page.session_detail %}
@@ -277,6 +301,22 @@
         <div class="wechat-conversation-labels">
             {{ conversation_kind_badge(origin) }}
         </div>
+        {% if not page_messaging.primary_archive_only|default(false) %}
+        {% if filters.recalled_only %}
+        {# Keep a native search submission scoped while the deferred navigation script loads. #}
+        <input type="hidden" name="recalled_only" value="1" form="browser_filter_form" data-wechat-initial-recall>
+        <input type="hidden" name="recall_from" value="{{ filters.recall_from }}" form="browser_filter_form">
+        {% endif %}
+        <label class="switch-row switch-row--plain wechat-recall-filter">
+            <span class="switch-label">Recalled messages only</span>
+            <span class="ios-switch-shell">
+                <input type="checkbox" role="switch" name="recalled_only" value="1" form="browser_filter_form"
+                    data-wechat-recalled-only="{{ filters.recall_from if filters.recalled_only else text_page.current_page }}"
+                    autocomplete="off" disabled{% if filters.recalled_only %} checked{% endif %}>
+                <span class="ios-switch-slider" aria-hidden="true"></span>
+            </span>
+        </label>
+        {% endif %}
         {% if page_messaging.resource_index_accounts is defined and page_messaging.resource_index_accounts is not none and origin.account_id and origin.account_id not in page_messaging.resource_index_accounts %}
         <p class="wechat-source-note" role="status">Media and file references are unavailable in this source archive.</p>
         {% endif %}
@@ -475,7 +515,13 @@
         {% for message in text_page.items %}
         {{ message_row(message) }}
         {% else %}
-        <p class="browser-empty-state" role="status">No text messages match this search.</p>
+        <p class="browser-empty-state" role="status">
+            {% if filters.recalled_only %}
+            {{ "No recalled messages match this search." if filters.q else "No recalled messages with saved originals in this conversation." }}
+            {% else %}
+            No text messages match this search.
+            {% endif %}
+        </p>
         {% endfor %}
     {% endcall %}
     {% elif text_page.sessions %}

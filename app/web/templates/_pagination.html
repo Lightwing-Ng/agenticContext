@@ -1,7 +1,8 @@
-{# Code version: v1.8.3-codex.0 #}
+{# Code version: v1.9.0-codex.0 #}
 {% macro render_browser_pagination(page, aria_label, view, filters, range_unit="pages", read_preview=false) %}
 {% set is_zhihu_text = view == "text" and filters.source == "zhihu" %}
 {% set is_wechat_text = view == "text" and filters.source == "wechat" %}
+{% set recall_args = {'recalled_only': 1, 'recall_from': filters.recall_from} if is_wechat_text and page.session_detail and filters.recalled_only else {} %}
 {% set text_detail_label = "Answer" if is_zhihu_text else "Message" %}
 {% set text_group_label = "Conversation" if filters.source == "wechat" else ("Answerer" if is_zhihu_text else "Session") %}
 {% set pagination_items = page.pagination_items %}
@@ -46,7 +47,7 @@
                 {% if view == "text" %}
                 <a
                     class="browser-pagination-range-option"
-                    href="{{ url_for('local_resources.browser', view='text', source=filters.source, account=(filters.account or none), chat_kind=(filters.chat_kind if filters.source == 'wechat' else none), project=filters.project, answerer=filters.answerer, q=filters.q, sort=filters.sort, session_view=('1' if filters.session_view else '0'), session=(filters.session if page.session_detail else ''), session_page=(filters.session_page if page.session_detail else none), page=range_target) }}"
+                    href="{{ url_for('local_resources.browser', view='text', source=filters.source, account=(filters.account or none), chat_kind=(filters.chat_kind if filters.source == 'wechat' else none), project=filters.project, answerer=filters.answerer, q=filters.q, sort=filters.sort, session_view=('1' if filters.session_view else '0'), session=(filters.session if page.session_detail else ''), session_page=(filters.session_page if page.session_detail else none), page=range_target, **recall_args) }}"
                     role="menuitem"
                     {% if is_wechat_text %}
                     data-wait-title="Loading {{ 'messages' if page.session_detail else 'conversations' }}"
@@ -84,7 +85,7 @@
     </span>
     {% else %}
     {% if view == "text" %}
-    {% set item_href = url_for('local_resources.browser', view='text', source=filters.source, account=(filters.account or none), chat_kind=(filters.chat_kind if filters.source == 'wechat' else none), project=filters.project, answerer=filters.answerer, q=filters.q, sort=filters.sort, session_view=('1' if filters.session_view else '0'), session=(filters.session if page.session_detail else ''), session_page=(filters.session_page if page.session_detail else none), page=pagination_item.page) %}
+    {% set item_href = url_for('local_resources.browser', view='text', source=filters.source, account=(filters.account or none), chat_kind=(filters.chat_kind if filters.source == 'wechat' else none), project=filters.project, answerer=filters.answerer, q=filters.q, sort=filters.sort, session_view=('1' if filters.session_view else '0'), session=(filters.session if page.session_detail else ''), session_page=(filters.session_page if page.session_detail else none), page=pagination_item.page, **recall_args) %}
     {% elif view == "prompts" %}
     {% set item_href = url_for('local_resources.browser', view='prompts', source=filters.source, q=filters.q, sort=filters.sort, page=pagination_item.page) %}
     {% else %}

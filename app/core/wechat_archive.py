@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.21.5-codex.0
+# Code version: v1.22.0-codex.0
 
 from __future__ import annotations
 
@@ -1761,6 +1761,7 @@ class WechatArchiveRepository:
         kind="all",
         query="",
         session="",
+        recalled_only=False,
         sort="newest",
         page=1,
         page_size=100,
@@ -1786,6 +1787,8 @@ class WechatArchiveRepository:
             "include_membership_history": include_membership_history,
             "strict_timeline": strict_timeline,
         }
+        if session and recalled_only:
+            parameters["recalled_only"] = True
         if session and live_read_pin is not None:
             parameters["live_read_pin"] = live_read_pin
         if strict_timeline and not session:
@@ -1884,6 +1887,7 @@ class WechatArchiveRepository:
         kind="all",
         query="",
         session="",
+        recalled_only=False,
         sort="newest",
         page=1,
         page_size=100,
@@ -2058,6 +2062,10 @@ class WechatArchiveRepository:
                 )
                 message_where = " WHERE m.conversation_id=?"
                 message_params = [session]
+                if recalled_only:
+                    # Use the same verified originals as the Recalled badge, before paging.
+                    message_where += " AND m.id IN (SELECT value FROM json_each(?))"
+                    message_params.append(json.dumps(sorted(set(recall_pairs.values()))))
                 for term in terms:
                     message_where += (
                         " AND (instr(m.search_text,?)>0 OR EXISTS("
@@ -2068,11 +2076,14 @@ class WechatArchiveRepository:
                     )
                     message_params.extend((term, term))
                 window = None
-                if tail_fingerprint and int(page) * page_size >= current["message_count"] - len(recall_pairs):
+                filtered = bool(terms) or recalled_only
+                # Tail windows and their counts always describe the full conversation.
+                use_tail = not filtered and 0 < page_size <= 1_000
+                if use_tail and tail_fingerprint and int(page) * page_size >= current["message_count"] - len(recall_pairs):
                     window = _live_message_tail(
                         connection, archived_table, session, page_size, tail_fingerprint, events, recall_pairs,
                     )
-                if not terms and 0 < page_size <= 1_000 and (
+                if use_tail and (
                     page == sys.maxsize or (window is not None and int(page) * page_size >= window[0])
                 ):
                     total, rows = _last_message_page(connection, message_table, session, page_size, window=window)
@@ -2093,7 +2104,7 @@ class WechatArchiveRepository:
                     current["message_count"] = (
                         connection.execute(
                             f"SELECT COUNT(*) FROM {message_table} WHERE conversation_id=?", (session,)
-                        ).fetchone()[0] if terms else total
+                        ).fetchone()[0] if filtered else total
                     )
                 messages = [dict(row) for row in rows]
                 from .wechat_macos_recovery import mark_mac_recovery_rows
@@ -2101,6 +2112,7 @@ class WechatArchiveRepository:
                 mark_mac_recovery_rows(connection, messages)
                 mark_direct_senders(connection, current, messages)
                 from .wechat_ipad_supplement import mark_source_context
+                from .wechat_live_receipts import retained_card
 
                 mark_source_context(connection, messages)
                 recall_notices = defaultdict(list)
@@ -2110,6 +2122,12 @@ class WechatArchiveRepository:
                     if message["id"] in recall_notices:
                         message["is_recalled"] = True
                         message["recalled_notice_ids"] = sorted(recall_notices[message["id"]])
+                        media = retained_card(
+                            connection, message, json.loads(message["provenance"]),
+                            current["account_id"], current["peer_id"],
+                        )
+                        if media:
+                            message["retained_media"] = media
                 quote_originals = self._quoted_resource_originals(
                     connection, messages, session, message_table=source_message_table,
                 )

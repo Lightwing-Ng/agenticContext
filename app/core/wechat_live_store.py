@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.6.0-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from contextlib import closing
@@ -31,6 +31,21 @@ CREATE TABLE IF NOT EXISTS checkpoints(
 CREATE TABLE IF NOT EXISTS last_gaps(
  account TEXT NOT NULL, shard TEXT NOT NULL, cursor TEXT NOT NULL,
  PRIMARY KEY(account,shard)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS gap_history(
+ account TEXT NOT NULL, shard TEXT NOT NULL, cursor TEXT NOT NULL, observed_at INTEGER,
+ PRIMARY KEY(account,shard,cursor)) WITHOUT ROWID;
+INSERT OR IGNORE INTO gap_history(account,shard,cursor)
+ SELECT account,shard,cursor FROM last_gaps;
+CREATE TABLE IF NOT EXISTS retained_media(
+ event_id TEXT PRIMARY KEY, account TEXT NOT NULL, peer TEXT NOT NULL, kind TEXT NOT NULL,
+ sha256 TEXT NOT NULL, suffix TEXT NOT NULL, byte_size INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS live_retained_owner ON retained_media(account,peer);
+CREATE TABLE IF NOT EXISTS pending_media(
+ event_id TEXT PRIMARY KEY, account TEXT NOT NULL, peer TEXT NOT NULL, kind TEXT NOT NULL,
+ sha256 TEXT NOT NULL, suffix TEXT NOT NULL, byte_size INTEGER NOT NULL, staged_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS live_pending_owner ON pending_media(account,staged_at);
+CREATE TABLE IF NOT EXISTS media_locators(
+ event_id TEXT NOT NULL, checksum_md5 TEXT NOT NULL, PRIMARY KEY(event_id,checksum_md5));
 CREATE TABLE IF NOT EXISTS events(
  sequence INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
  account TEXT NOT NULL, peer TEXT NOT NULL, conversation_id TEXT NOT NULL,
@@ -54,12 +69,51 @@ _MATCH = (
     "a.conversation_id=m.conversation_id AND a.time_sort=m.time_sort AND a.text=m.text "
     "AND CASE WHEN json_valid(a.provenance) THEN "
     "CAST(json_extract(a.provenance,'$.server_id') AS TEXT)=m.server "
-    "AND json_extract(a.provenance,'$.message_type')=json_extract(m.provenance,'$.message_type') END"
+    "AND json_extract(a.provenance,'$.message_type')=json_extract(m.provenance,'$.message_type') "
+    "AND (NULLIF(json_extract(a.provenance,'$.resource_reference.checksum_md5'),'') IS NULL "
+    "OR {digest} IN ('', lower(json_extract(a.provenance,'$.resource_reference.checksum_md5')))) END"
 )
+
+
+def live_checksum_sql(connection):
+    """Use the same pinned file identity for transcript overlap and recall aliases."""
+    original = "lower(coalesce(json_extract(m.provenance,'$.resource_reference.checksum_md5'),''))"
+    if not connection.execute("SELECT locator_revision FROM temp.live_scope").fetchone()[0]:
+        return original
+    # Ambiguous late evidence must never act like an absent file identifier.
+    return (
+        f"coalesce((SELECT CASE WHEN count(*)=1 AND {original} IN ('', min(l.checksum_md5)) "
+        "THEN min(l.checksum_md5) WHEN count(*)>0 THEN 'conflicting checksums' END "
+        "FROM live_capture.media_locators l WHERE l.event_id=m.id "
+        f"AND l.rowid<=(SELECT locator_revision FROM temp.live_scope)),{original})"
+    )
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def media_event(db, row, *, schema="main"):
+    """Resolve a late locator without altering the original observation."""
+    if schema not in ("main", "live_capture"):
+        raise ValueError("Unknown media source.")
+    if not db.execute(
+        f"SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name='media_locators'"
+    ).fetchone():
+        return row
+    limit = " AND rowid<=(SELECT locator_revision FROM temp.live_scope)" if schema == "live_capture" else ""
+    hashes = db.execute(
+        f"SELECT checksum_md5 FROM {schema}.media_locators WHERE event_id=?{limit} LIMIT 2", (row["id"],),
+    ).fetchall()
+    if not hashes:
+        return row
+    proof = json.loads(row["provenance"])
+    ref = proof.get("resource_reference")
+    if (len(hashes) != 1 or not isinstance(ref, dict)
+            or str(ref.get("checksum_md5") or "").lower() not in ("", hashes[0][0])):
+        return None
+    proof["resource_reference"] = dict(ref, checksum_md5=hashes[0][0])
+    return dict(row, provenance=_json(proof))
 
 
 def _path(history):
@@ -76,6 +130,11 @@ def _private_directory(path):
 def _private_database(path):
     attributes = getattr(path.lstat(), "st_file_attributes", 0)
     return not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and not owner_only_problem(path)
+
+
+def _private(path, *, directory=False):
+    """Use the same owner-only checks for retained copies and the Live store."""
+    return _private_directory(path) if directory else _private_database(path)
 
 
 def _reader_uri(path):
@@ -128,16 +187,20 @@ def matches_live_message(identifier, text, proof, owner, peer, message_type):
     )
 
 
-def live_image_reference(row, proof, owner, peer):
-    """Bind historical and incoming Live image metadata to the original scoped event."""
+def live_resource_reference(row, proof, owner, peer):
+    """Bind unscoped metadata to its authenticated event without changing saved evidence."""
+    from .wechat_resource_index import _KINDS
+
     resource = proof.get("resource_reference")
+    typ = proof.get("message_type")
     if (
-        proof.get("text_extraction_kind") != "resource_placeholder"
-        or not isinstance(resource, dict) or resource.get("kind") != "image"
+        type(typ) is not int or typ not in (3, 34, 43, 47, 49, 62)
+        or proof.get("text_extraction_kind") != "resource_placeholder"
+        or not isinstance(resource, dict) or resource.get("kind") != _KINDS[typ]
         or resource.get("availability") != "metadata_only"
         or resource.get("account_id", owner) != owner or resource.get("peer_id", peer) != peer
         or resource.get("native_time") != proof.get("unix_timestamp")
-        or not matches_live_message(row["id"], row["text"], proof, owner, peer, 3)
+        or not matches_live_message(row["id"], row["text"], proof, owner, peer, typ)
     ):
         return None
     return {**resource, "account_id": owner, "peer_id": peer}
@@ -177,6 +240,53 @@ def _event(owner, shard, commit_id, event):
         msg.get("sender_label", msg["sender_id"]), msg["direction"], msg["text"],
         ordering, value, label, basis, _json(proof), _json(native.get("flags", [])),
     )
+
+
+def _committed_events(owner, shard, previous, cursor, events):
+    """Keep the verified pre-image and its replacement in one durable write."""
+    commit_id = hashlib.sha256(cursor.encode()).hexdigest()
+    for event in events:
+        current = _event(owner, shard, commit_id, event)
+        message = event["message"]
+        prior = message.get("_previous_committed")
+        if (isinstance(prior, dict) and isinstance(previous, dict) and current[5] % 2
+                and all(prior.get(k) == message[k] for k in ("server_id", "local_id", "create_time"))
+                and prior["local_type"] & 0xffffffff not in (10000, 10002)):
+            previous_id = hashlib.sha256(_json(previous).encode()).hexdigest()
+            if previous_id != commit_id:
+                yield _event(owner, shard, previous_id, {**event, "message": prior})
+        yield current
+
+
+def _record_locator(conn, record):
+    """Only accept additional file evidence from a replay of this same native row."""
+    from .wechat_live_media import _reference
+
+    if '"checksum_md5"' not in record[14] or record[5] % 2:
+        return
+    incoming = dict(id=record[0], account=record[1], peer=record[2], text=record[9], provenance=record[14])
+    ref = _reference(incoming)
+    if not ref:
+        return
+    current = conn.execute(
+        "SELECT provenance FROM events WHERE id=? AND account=? AND peer=? AND conversation_id=? "
+        "AND server=? AND ordinal=? AND sender_id=? AND direction=? AND text=? AND time_sort=?",
+        record[:7] + record[8:11],
+    ).fetchone()
+    if not current or current[0] == record[14]:
+        return
+    proof = json.loads(current[0])
+    saved = proof.get("resource_reference")
+    capture = json.loads(record[14])["live_capture"]
+    checksum = ref["checksum_md5"]
+    if (not isinstance(saved, dict) or saved.get("checksum_md5") == checksum
+            or proof.get("unix_timestamp") != ref["unix_timestamp"]
+            or any(proof["live_capture"].get(k) != capture[k] for k in ("shard", "local_id"))):
+        return
+    # Record contradictory observations too. Consumers must then refuse both.
+    proof["resource_reference"] = dict(saved, checksum_md5=checksum)
+    if _reference(dict(incoming, provenance=_json(proof))):
+        conn.execute("INSERT OR IGNORE INTO media_locators VALUES(?,?)", (record[0], checksum))
 
 
 class LiveStore:
@@ -261,20 +371,25 @@ class LiveStore:
                 if expected is not _UNSET and self.checkpoint(account_id, shard) != expected:
                     raise ValueError("Live capture checkpoint changed.")
                 cursor = _json(checkpoint)
-                commit_id = hashlib.sha256(cursor.encode()).hexdigest()
-                start = conn.total_changes
-                conn.executemany(
-                    "INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(id) DO NOTHING",
-                    (_event(account_id, shard, commit_id, event) for event in events),
-                )
-                added = conn.total_changes - start
+                added = 0
+                for record in _committed_events(account_id, shard, expected, cursor, events):
+                    written = conn.execute(
+                        "INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(id) DO NOTHING", record,
+                    ).rowcount
+                    if not written:
+                        _record_locator(conn, record)
+                    added += written
                 conn.execute(
                     "INSERT INTO checkpoints VALUES(?,?,?) ON CONFLICT(account,shard) "
                     "DO UPDATE SET cursor=excluded.cursor WHERE cursor!=excluded.cursor",
                     (account_id, shard, cursor),
                 )
                 if gap:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO gap_history VALUES(?,?,?,unixepoch())",
+                        (account_id, shard, cursor),
+                    )
                     conn.execute(
                         "INSERT INTO last_gaps VALUES(?,?,?) ON CONFLICT(account,shard) "
                         "DO UPDATE SET cursor=excluded.cursor WHERE cursor!=excluded.cursor",
@@ -309,6 +424,8 @@ class LiveSessionPin:
     rows: int = 0
     native_session: str = ""
     unfiled: tuple = ()
+    media_revision: int = 0
+    locator_revision: int = 0
 
 
 class LiveReadSourceChanged(ValueError):
@@ -383,12 +500,8 @@ def session_read_pin(history, session, *, through=None):
         with closing(sqlite3.connect(archive, uri=True)) as db:
             route = _native_direct_route(db, session)
             native = route.session if route else ""
-    sql = "SELECT COALESCE(MAX(sequence),0),COUNT(*) FROM events WHERE "
-    sql += "conversation_id IN (?,?)" if native else "conversation_id=?"
+    predicate = "e.conversation_id IN (?,?)" if native else "e.conversation_id=?"
     args = (session, native) if native else (session,)
-    if through is not None:
-        sql += " AND sequence<=?"
-        args += (through,)
     unfiled = ()
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("BEGIN")
@@ -398,14 +511,36 @@ def session_read_pin(history, session, *, through=None):
             ):
                 if direct_session(owner, peer) == session:
                     unfiled = (owner, peer)
-                    sql = sql.replace("conversation_id=?", "(conversation_id=? OR "
-                                      "(conversation_id='' AND account=? AND peer=?))")
-                    args = (session, owner, peer, *args[1:])
+                    predicate = "(e.conversation_id=? OR (e.conversation_id='' AND e.account=? AND e.peer=?))"
+                    args = (session, owner, peer)
                     break
-        sequence, rows = connection.execute(sql, args).fetchone()
+        if through is not None:
+            predicate += " AND e.sequence<=?"
+            args += (through,)
+        sequence, rows = connection.execute(
+            "SELECT COALESCE(MAX(sequence),0),COUNT(*) FROM events e WHERE " + predicate, args,
+        ).fetchone()
+        media_revision = locator_revision = 0
+        if rows and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retained_media'"
+        ).fetchone():
+            # A late file can complete an older recall without advancing the WAL.
+            # Only receipts for this exact routed event prefix affect its reader.
+            media_revision = connection.execute(
+                "SELECT COALESCE(MAX(r.rowid),0) FROM retained_media r "
+                "CROSS JOIN events e ON e.id=r.event_id AND e.account=r.account AND e.peer=r.peer "
+                "WHERE " + predicate, args,
+            ).fetchone()[0]
+        if rows and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_locators'"
+        ).fetchone():
+            locator_revision = connection.execute(
+                "SELECT COALESCE(MAX(r.rowid),0) FROM media_locators r "
+                "CROSS JOIN events e ON e.id=r.event_id WHERE " + predicate, args,
+            ).fetchone()[0]
     if _database_generation(path) != database:
         raise LiveReadSourceChanged("The live database changed while checking the conversation.")
-    return LiveSessionPin(database, sequence, rows, native, unfiled)
+    return LiveSessionPin(database, sequence, rows, native, unfiled, media_revision, locator_revision)
 
 
 def live_message_conversation(history, identifier):
@@ -535,9 +670,13 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
         connection.execute("ATTACH DATABASE ? AS live_capture", (uri,))
         if _database_generation(path) != read_pin.database:
             raise LiveReadSourceChanged("The live database changed while opening the conversation.")
-        connection.execute("CREATE TEMP TABLE live_scope(session TEXT,owner TEXT,peer TEXT,revision INTEGER,native TEXT)")
+        connection.execute(
+            "CREATE TEMP TABLE live_scope(session TEXT,owner TEXT,peer TEXT,revision INTEGER,"
+            "native TEXT,media_revision INTEGER,locator_revision INTEGER)"
+        )
         connection.execute("CREATE TEMP TABLE live_visible(sequence INTEGER PRIMARY KEY)")
-        connection.execute("INSERT INTO temp.live_scope VALUES(?,?,?,?,?)", (session, owner, peer, revision, native))
+        connection.execute("INSERT INTO temp.live_scope VALUES(?,?,?,?,?,?,?)",
+                           (session, owner, peer, revision, native, read_pin.media_revision, read_pin.locator_revision))
         connection.create_function("live_casefold", 1, str.casefold, deterministic=True)
         if native or read_pin.unfiled:
             # The selected export keeps its own archive. Only authenticated Live
@@ -550,8 +689,8 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
                 "WHERE m.conversation_id IN (s.session,s.native) AND m.account=s.owner AND m.peer=s.peer "
                 "AND m.sequence<=s.revision"
             )
-    scope = connection.execute("SELECT session,owner,peer,revision,native FROM temp.live_scope").fetchone()
-    if tuple(scope) != (session, owner, peer, revision, native):
+    scope = connection.execute("SELECT * FROM temp.live_scope").fetchone()
+    if tuple(scope) != (session, owner, peer, revision, native, read_pin.media_revision, read_pin.locator_revision):
         raise LiveReadSourceChanged("The attached live timeline belongs to a different read boundary.")
     connection.execute("DROP VIEW IF EXISTS temp.live_timeline")
     # Resolve archive overlap once for this exact upstream projection. Names,
@@ -562,11 +701,12 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
     connection.execute("DELETE FROM temp.live_visible")
     source = live_event_source(connection)
     indexed = "" if native or read_pin.unfiled else " INDEXED BY live_session_time"
+    match = _MATCH.format(digest=live_checksum_sql(connection))
     connection.execute(
         f"INSERT INTO temp.live_visible SELECT m.sequence FROM {source} m "
         "WHERE m.conversation_id=?1 AND m.account=?2 AND m.peer=?3 AND m.sequence<=?4 "
         f"EXCEPT SELECT m.sequence FROM {upstream} a "
-        f"CROSS JOIN {source} m{indexed} ON {_MATCH} "
+        f"CROSS JOIN {source} m{indexed} ON {match} "
         "WHERE a.conversation_id=?1 AND m.conversation_id=?1 AND m.account=?2 AND m.peer=?3 "
         "AND m.sequence<=?4 AND a.time_sort IN ("
         f"SELECT time_sort FROM {source} WHERE conversation_id=?1 AND sequence<=?4)",
@@ -592,8 +732,9 @@ def archived_live_id(connection, upstream, conversation, identifier):
         "SELECT 1 FROM temp.sqlite_master WHERE type='view' AND name='peer_history_timeline'"
     ).fetchone():
         upstream = "temp.peer_history_timeline"
+    match = _MATCH.format(digest=live_checksum_sql(connection))
     matches = connection.execute(
-        f"SELECT a.id FROM {live_event_source(connection)} m JOIN {upstream} a ON " + _MATCH
+        f"SELECT a.id FROM {live_event_source(connection)} m JOIN {upstream} a ON " + match
         + " WHERE m.id=? AND m.conversation_id=? AND m.peer=? AND m.account=? LIMIT 2",
         (identifier, conversation["id"], conversation["peer_id"], conversation["account_id"]),
     ).fetchall()

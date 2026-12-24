@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.7.1-codex.0`
+Documentation version: `v1.9.0-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -119,8 +119,88 @@ verified bank. Readers of the newly published file share its final verification.
 If the bank or history file is replaced during a read, the reader can retry
 once against the new generation.
 
-The monitor stores the last observed gap per shard. A stopped machine or a WAL
-generation that disappeared before observation may leave an original unavailable.
+## Reading recall coverage
+
+In Local resources, select a WeChat account and expand **​Live recalls​** above
+the conversation list. The panel refreshes once a minute while visible. It counts
+recognized Live notices for that account across all chats, independently of the
+current search. The local, noncacheable `/api/browser/wechat/live/recalls` endpoint
+returns aggregate counts and coverage times only. An account without a capture
+checkpoint has no summary.
+
+Each notice contributes to one category. Matches include text, replies and cards
+with content, readable original files, native containers and image references.
+An image reference alone does not establish that its file survived. Other
+placeholders and notices without a unique original remain separate. Imported
+records are excluded from these totals. A conversation can still show additional
+matches through verified archive evidence.
+
+The green dot describes the last listener check. **​Possible gaps​** describes
+historical coverage. The monitor records each distinct uncertain checkpoint
+with the time it detected the condition. Older stores contribute their last
+known gap per shard without an invented time. WAL rotation, unreadable pages
+or a stopped machine can interrupt observation. Multiple checkpoints can belong
+to one interruption. Neither the number of interruptions nor the number of
+missing messages can be inferred from this count.
+
+The transcript and notice history resolve explicit targets across the visible
+archive and Live records for the same verified account and conversation. If the
+same row was replaced, the reader can preserve its previous committed version
+when continuity, routing, local ID, server ID and timestamp agree. It never
+uses an uncommitted page as an original. Conflicting targets or file identifiers
+prevent an ambiguous match. Duplicate or invalid XML identifiers cannot trigger
+same-row inference.
+
+Quoted and forwarded records accept bounded XML wrappers and explicit line
+breaks in display fields. The reader keeps separate speakers and source paths
+and indicates omitted items when the saved record provides a count. Existing
+Live cards can display scoped labels already in the database. Parser changes
+do not rewrite past bodies or recreate discarded fields.
+
+## Local media retention
+
+For an enabled Live account, a background worker stages eligible images, videos,
+stickers, voice messages and ordinary files from verified local sources. It never fetches remote
+attachments. The owner-private directory is
+`local_store/messaging/wechat_live/originals/`, separate from the native files.
+The rolling window is 10 minutes with a 1 GiB staging cap per account, a 512 MiB
+per-file cap and a 512 MiB free-space reserve. Expiration pauses while the monitor
+catches up. A matched pending copy is protected until publication can succeed.
+The staging cap does not limit the total size of permanently retained files.
+
+The worker retries late files and accepts a missing locator from a verified
+replay of the same event. It never edits the observed message. A
+unique Live recall match promotes the copy. The reader distinguishes verified
+file formats with matching checksums from opaque native `.dat` containers that
+may require WeChat. The Finder action checks the saved file's SHA-256 digest
+and event binding again before revealing it. Thumbnails and ambiguous candidates
+do not qualify. Files removed before capture may be unavailable permanently.
+
+Voice messages (type 34) can use a checksum-matched SILK or AMR file in the
+conversation's monthly `VoiceTemp` folder. An independent reader can also match
+committed `VoiceInfo` rows from already configured `media_N.db` shards. It checks
+the account directory, conversation, server ID, local row ID, timestamp, data slot,
+known length and any declared checksum. It rejects conflicting rows. This path
+supports messages without an XML digest and does not block ordinary file staging.
+The reader preserves original bytes without playing or transcoding them. Missing
+media configuration leaves the file cache available. It never tries message
+database credentials on media databases.
+
+Ordinary attachments require a type 49, subtype 6 message and a direct file
+checksum. The reader checks the dated account folder and the peer's `FileTemp`
+folder. A size match permits a renamed file to be examined. Only a content
+match permits retention. An unrecognized extension becomes `.bin`. A title
+alone can still count as a card without a saved original.
+
+For a targeted historical review, `wechat_live_recovery.recover_media_locators`
+previews matches by default. An explicit `apply=True` adds locator evidence
+for uniquely paired messages. `through_sequence` bounds the notice cohort.
+Only committed rows with the same account, conversation, sender, native type
+and exact raw payload SHA-256 qualify. A snapshot with a stale or preallocated
+tail supplies positive matches only. The evidence records the witness shard,
+snapshot, row and tail status separately from the original observation. The
+normal recall sweep can then retain any surviving bytes. A locator on its own
+does not count as a saved file.
 
 ## First-use key setup guide
 

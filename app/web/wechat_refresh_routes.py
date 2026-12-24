@@ -1,11 +1,12 @@
 """Expose account-scoped local WeChat refresh jobs without exposing credentials.
 
-Code version: v1.7.0-codex.0
+Code version: v1.8.0-codex.0
 """
 
 from __future__ import annotations
 
 import re
+import sqlite3
 
 from flask import current_app, jsonify, request, url_for
 
@@ -16,6 +17,7 @@ from app.core.storage import (
     GlobalRefreshBusy,
     RefreshNotice,
     classify_wechat_identifier,
+    live_recall_summary,
     safe_wechat_refresh_progress as safe_progress,
 )
 from app.web.wechat_read_routes import WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION
@@ -122,6 +124,20 @@ def register_wechat_refresh_routes(blueprint):
             if updates is not None:
                 payload["updates"] = updates
         return _response(payload)
+
+    @blueprint.get("/api/browser/wechat/live/recalls")
+    def browser_wechat_live_recalls():
+        if not is_loopback_address(request.remote_addr):
+            return _response({"error": "Recall statistics are local to this computer."}, 403)
+        account = request.args.get("account_id", "")
+        if not _ACCOUNT.fullmatch(account):
+            return _response({"error": "Choose a WeChat account."}, 400)
+        catalog = current_app.extensions.get("local_media_catalog")
+        try:
+            summary = live_recall_summary(catalog.local_store_root, account) if catalog else None
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            return _response({"error": "Recall statistics are temporarily unavailable."}, 503)
+        return _response({"summary": summary})
 
     @blueprint.post("/api/browser/wechat/refresh")
     def browser_wechat_refresh():
