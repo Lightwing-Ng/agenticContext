@@ -1,6 +1,6 @@
 """Disposable-browser coverage for Tunnel credential save failures.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -117,6 +117,8 @@ def test_storage_refusal_is_announced_until_the_next_edit(
             page.get_by_role("button", name="Toggle sidebar").click()
         problem.scroll_into_view_if_needed()
         expect(problem).to_be_visible()
+        # The narrow sidebar becomes visible while it is still sliding into view.
+        expect(problem).to_be_in_viewport(ratio=1)
         box = problem.bounding_box()
         assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= width + 1
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
