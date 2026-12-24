@@ -1,6 +1,6 @@
 """Member snapshot actions resolve canonical scope and expose safe observations.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from copy import deepcopy
@@ -148,7 +148,7 @@ def test_get_renders_snapshot_summary_without_capturing_or_listing_members(roste
     assert fixture.state["calls"] == []
     assert fixture.repository.project(fixture.owner, ROOM)["status"] == "absent"
     response = _post(fixture)
-    saved_view = fixture.client.get(response.headers["Location"])
+    saved_view = get_verified_browser_page(fixture.client, response.headers["Location"])
     assert saved_view.status_code == 200
     html = saved_view.get_data(as_text=True)
     assert "Baseline snapshot saved." in html
@@ -170,7 +170,7 @@ def test_second_capture_renders_snapshot_evidence_in_the_single_history_table(ro
     )
     response = _post(fixture, headers={"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"})
     assert response.status_code == 303
-    html = fixture.client.get(response.headers["Location"]).get_data(as_text=True)
+    html = get_verified_browser_page(fixture.client, response.headers["Location"]).get_data(as_text=True)
     assert f'2 saved snapshots · Latest <time datetime="{LATE}">' in html
     assert "Members in latest snapshot" not in html
     assert "Changes since previous snapshot" not in html
@@ -457,7 +457,9 @@ def test_private_or_missing_conversation_cannot_capture_a_group_roster(roster_ap
     assert fixture.state["calls"] == []
 
 
-def test_unavailable_source_leaves_no_snapshot_and_reports_safe_feedback(roster_app):
+def test_unavailable_source_leaves_no_snapshot_and_reports_safe_feedback(roster_app, monkeypatch):
+    # Exercise the redirect without relying on a read completing during the initial request.
+    monkeypatch.setattr("app.core.wechat_browser_read.READY_GRACE_SECONDS", 0)
     fixture = roster_app
     fixture.state["available"] = False
     response = _post(fixture)
@@ -465,7 +467,7 @@ def test_unavailable_source_leaves_no_snapshot_and_reports_safe_feedback(roster_
     assert parse_qs(urlsplit(response.headers["Location"]).query)["roster_result"] == ["unavailable"]
     assert fixture.state["calls"] == []
     assert not fixture.repository.path.exists()
-    html = fixture.client.get(response.headers["Location"]).get_data(as_text=True)
+    html = get_verified_browser_page(fixture.client, response.headers["Location"]).get_data(as_text=True)
     assert "A verified local member source is unavailable for this account." in html
 
 
@@ -479,7 +481,7 @@ def test_failed_capture_preserves_saved_bytes_and_hides_native_error_details(ros
     query = parse_qs(urlsplit(response.headers["Location"]).query)
     assert query["roster_result"] == ["failed"]
     assert fixture.repository.path.read_bytes() == before
-    html = fixture.client.get(response.headers["Location"]).get_data(as_text=True)
+    html = get_verified_browser_page(fixture.client, response.headers["Location"]).get_data(as_text=True)
     assert "The member snapshot could not be verified or saved." in html
     assert "/private/contact.db" not in html
     assert "synthetic-secret" not in html
