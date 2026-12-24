@@ -1,6 +1,6 @@
 """Read committed native WAL changes without opening WeChat's SQLite connection.
 
-Code version: v1.0.1-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from collections import Counter
@@ -45,6 +45,11 @@ def _read_at(fd, size, offset):
 
 def _digest(data):
     return hashlib.sha256(data).digest()
+
+
+def _generation(salt, main, header=b"", wal=None):
+    files = (main[:2], wal[:2] if header else ())
+    return hashlib.sha256(salt + header + str(files).encode()).hexdigest()
 
 
 def _wal_header(data):
@@ -157,7 +162,7 @@ class LiveShard:
 
     def _consume(self, mfd, wfd, main, wid, header, salt, publish, stable):
         cp = self.checkpoint
-        gen = hashlib.sha256(salt + header + str((main[:2], (wid or ())[:2] if header else ())).encode()).hexdigest()
+        gen = _generation(salt, main, header, wid)
         same = bool(cp and cp.get("generation") == gen)
         origin = int(time.time()) if cp is None else cp["started"]
         frame = cp["frame"] if same else 0
@@ -224,6 +229,15 @@ class LiveShard:
         future = Counter(n for _, _, _, pages in batch for n in pages)
         key = self.reference.key
         for position, (frame, count, checksum, updates) in enumerate(batch):
+            prior = self.checkpoint
+            prior_count = self._page_count or main[2] // 4096
+            # The first WAL commit may follow a verified main-only baseline.
+            # A rotated WAL or a changed main file cannot prove its pre-image.
+            continuous = not (changed_main or gap) and (
+                (prior.get("generation") == gen and prior["frame"] < frame)
+                or (prior.get("had_wal") is False and prior.get("frame") == 0
+                    and prior.get("generation") == _generation(salt, main))
+            )
             for n in updates:
                 future[n] -= 1
             pages = {n: self._read_image(wfd, item, key, salt, n)
@@ -231,7 +245,7 @@ class LiveShard:
 
             @lru_cache(maxsize=384)
             def base(n):
-                if not 0 < n <= count:
+                if not 0 < n <= max(count, prior_count):
                     raise InvalidTree("Page outside committed extent")
                 if n in self._overlay:
                     return self._read_image(wfd, self._overlay[n], key, salt, n)
@@ -241,6 +255,8 @@ class LiveShard:
                 return cipher.decrypt_page(key, raw, n, salt) if len(raw) == 4096 else None
 
             def read(n):
+                if not 0 < n <= count:
+                    raise InvalidTree("Page outside current commit")
                 data = pages.get(n)
                 if data is None:
                     data = base(n)
@@ -249,15 +265,24 @@ class LiveShard:
                 return data
 
             def previous(n):
-                if changed_main and n not in self._overlay:
+                if n > prior_count or (changed_main and n not in self._overlay):
                     return None
                 return base(n)
+
+            before = self._index
+
+            @lru_cache(maxsize=1)
+            def prior_index():
+                # After a restart the in-memory route may be missing. Rebuild
+                # only for a recall that actually displaced a committed row.
+                return before or TableIndex(previous, prior_count, self.reference.account_id)
 
             try:
                 if self._index is None or self._index.metadata_pages.intersection(updates):
                     self._index = TableIndex(read, count, self.reference.account_id)
                 rows, partial = self._index.changed_rows(
                     read, previous, pages, count, self.reference.account_id, origin,
+                    prior_index=prior_index if continuous else None,
                 )
             except _HistoricalPageUnavailable:
                 self._index = None

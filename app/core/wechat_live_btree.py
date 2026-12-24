@@ -1,6 +1,6 @@
 """Bounded SQLite rowid-table reads for authenticated, commit-local pages.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from array import array
@@ -11,7 +11,7 @@ import sqlite3
 import struct
 
 from .wechat_mac_refresh_projection import _owner_row, _project_message, _table
-from .wechat_mac_refresh_source import MAX_NAMES, RefreshError
+from .wechat_mac_refresh_source import MAX_NAMES, RefreshError, SourceSnapshotChanged
 from .wechat_wcdb import WCDBDecodeError, WCDBBackendUnavailableError
 
 USABLE = 4016
@@ -21,6 +21,12 @@ MAX_DEPTH = 24
 
 class InvalidTree(ValueError):
     """The source does not prove a complete supported b-tree or row."""
+
+
+_ROW_ERRORS = (
+    InvalidTree, WCDBDecodeError, WCDBBackendUnavailableError, RefreshError,
+    TypeError, KeyError, UnicodeError, OverflowError,
+)
 
 
 def _varint(data, pos):
@@ -176,6 +182,46 @@ def _fields(sql):
     return _columns(sql[sql.index("("):])
 
 
+def _project_cell(cell, read, rowid, table, names, owner, *, since=None):
+    from .wechat_live_media import add_media_locator
+
+    peer, columns = table
+    kind = "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct"
+    row = dict(zip(columns, _record(_payload(cell, read))))
+    if since is not None and row.get("create_time", 0) < since:
+        return None
+    row["local_id"] = rowid
+    row["compression_marker"] = row.get("wcdb_ct_message_content")
+    message = _project_message(row, owner, kind, names, peer_id=peer)
+    add_media_locator(row, message)
+    return message
+
+
+def _replaces_original(message, peer):
+    if message["local_type"] & 0xffffffff not in (10000, 10002):
+        return False
+    from .wechat_message_recall_status import can_match_replacement
+    from .wechat_recall_notices import recall_notice
+
+    proof = {**message["native_text"], "message_type": message["local_type"] & 0xffffffff}
+    event = recall_notice(message["text"], proof, peer_id=peer)
+    return event and (
+        event["target_server_id"] == message["server_id"]
+        or can_match_replacement(event, proof, message["text"])
+    )
+
+
+def _same_message(body, notice):
+    return (
+        body["local_type"] & 0xffffffff not in (10000, 10002)
+        and body.get("native_text", {}).get("text_extraction_kind") != "system_text"
+        and type(body["create_time"]) is int and body["create_time"] > 0
+        and type(notice["create_time"]) is int and body["create_time"] == notice["create_time"]
+        and body["server_id"] == notice["server_id"]
+        and body["local_id"] == notice["local_id"] > 0
+    )
+
+
 class TableIndex:
     """Index message b-tree pointers and identity metadata, never scan message leaves."""
 
@@ -270,7 +316,7 @@ class TableIndex:
                     break
         raise InvalidTree("Message table route is too deep")
 
-    def changed_rows(self, read, previous, pages, page_count, owner, since):
+    def changed_rows(self, read, previous, pages, page_count, owner, since, *, prior_index=None):
         self.refresh_pointers(pages, page_count)
         result = []
         gap = False
@@ -283,23 +329,39 @@ class TableIndex:
             table = self.route(read, number, next(iter(cells)))
             if not table:
                 continue
-            peer, columns = table
-            kind = "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct"
+            peer = table[0]
             old = previous(number)
             prior = dict(_leaf_cells(old, number)) if old and old[0] == 13 else {}
             for rowid, cell in cells.items():
                 if cell == prior.get(rowid) and not cell[2]:
                     continue
                 try:
-                    row = dict(zip(columns, _record(_payload(cell, read))))
-                    if not old and row.get("create_time", 0) < since:
+                    msg = _project_cell(cell, read, rowid, table, self.names, owner, since=None if old else since)
+                    if msg is None:
                         continue
-                    row["local_id"] = rowid
-                    row["compression_marker"] = row.get("wcdb_ct_message_content")
-                    msg = _project_message(row, owner, kind, self.names, peer_id=peer)
-                except (InvalidTree, WCDBDecodeError, WCDBBackendUnavailableError, RefreshError,
-                        TypeError, KeyError, UnicodeError, OverflowError):
+                except SourceSnapshotChanged:
+                    raise
+                except _ROW_ERRORS:
                     gap = True
                     continue
+                if prior_index and rowid in prior and _replaces_original(msg, peer):
+                    # A new checkpoint may have skipped the send at startup.
+                    # Read the displaced cell and every overflow page exclusively
+                    # from the acknowledged image, using its own sender table.
+                    try:
+                        index = prior_index()
+                        if (
+                            len(prior) == int.from_bytes(old[3:5], "big")
+                            and len(cells) == int.from_bytes(data[3:5], "big")
+                            and index.route(previous, number, rowid) == table
+                            and self.route(read, number, rowid) == table
+                        ):
+                            body = _project_cell(prior[rowid], previous, rowid, table, index.names, owner)
+                            if _same_message(body, msg):
+                                msg["_previous_committed"] = body
+                    except SourceSnapshotChanged:
+                        raise
+                    except _ROW_ERRORS:
+                        gap = True
                 result.append((peer, msg))
         return result, gap

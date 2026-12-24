@@ -1,6 +1,6 @@
 """Resolve explicitly targeted archive recalls once per verified conversation.
 
-Code version: v1.1.0-codex.0
+Code version: v1.2.0-codex.0
 """
 
 from collections import OrderedDict
@@ -106,16 +106,35 @@ def cached_recall_pairs(connection, table, conversation, verified_events, eviden
         return dict(pairs)
 
 
-def archived_recall_pairs(connection, archived_table, conversation, verified_events):
-    """Map visible, evidenced notices to their unique original across archive pages."""
+def archived_recall_targets(connection, archived_table, conversation, verified_events):
+    """Pin authenticated notice targets independently of changing Live originals."""
     def resolve(layers):
         targets = {}
         for event in _targets(connection, archived_table, conversation, layers):
             notice = event["message_id"]
-            if targets.setdefault(notice, event) != event:
+            server = event["target_server_id"]
+            if targets.setdefault(notice, server) != server:
                 targets[notice] = None
+        return targets
+
+    targets = cached_recall_pairs(
+        connection, archived_table, conversation, verified_events, ("archived_targets",), resolve,
+    ) or {}
+    return [
+        {"message_id": notice, "target_server_id": server}
+        for notice, server in targets.items() if server
+    ]
+
+
+def archived_recall_pairs(connection, archived_table, conversation, verified_events):
+    """Resolve an archive with no Live overlay using its own publication pin."""
+    targets = archived_recall_targets(connection, archived_table, conversation, verified_events)
+    if not targets:
+        return {}
+
+    def resolve(_layers):
         pairs = {}
-        for batch in batched((event for event in targets.values() if event), 1000):
+        for batch in batched(targets, 1000):
             pairs.update(retained_recall_originals(connection, archived_table, conversation, batch))
         return pairs
 

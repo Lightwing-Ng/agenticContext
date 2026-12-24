@@ -1,13 +1,26 @@
 """Recognition of archived recall evidence without guessing the original message.
 
-Test version: v1.0.0-codex.0
+Test version: v1.1.0-codex.0
 """
+
+from contextlib import closing
+import hashlib
+import sqlite3
 
 import pytest
 
+from app.core.wechat_live_store import LiveStore
+from app.core.wechat_mac_refresh_projection import _project_message
+from app.core.wechat_mac_refresh_source import RefreshError
+from app.core.wechat_native_delta import project_native_text
+from app.core.wechat_notice_history import notice_history
 from app.core.wechat_recall_notices import recall_notice
+from app.core.wechat_text import extract_wechat_text
+from tests import test_wechat_live_store as live
+from tests.test_wechat_conversation_events import NATIVE, OWNER, PEER, SESSION
 
 
+event_store = live.event_store
 ROOM = "1001@chatroom"
 PROOF = {"message_type": 10000, "text_extraction_kind": "system_text", "server_id": "999"}
 TARGET = "9223372036854775807"
@@ -87,3 +100,84 @@ def test_typed_system_wording_identifies_an_event_without_a_target(text):
 ])
 def test_indirect_or_conflicting_evidence_is_not_a_recall(text, proof):
     assert recall_notice(text, proof, peer_id=ROOM) is None
+
+
+def _mac_system_row(raw, *, peer=PEER, sender=""):
+    return _project_message(
+        dict(local_type=10000, server_id=127, local_id=321, real_sender_id=0,
+             create_time=1800000010, compression_marker=None, message_content=raw),
+        OWNER, "group" if peer == ROOM else "direct", {0: {"user_name": sender}}, peer_id=peer,
+    )
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ("", "paired"),
+    (f"<session>{PEER}</session><newmsgid>127</newmsgid>", "paired"),
+    ("<session>other</session><newmsgid>127</newmsgid>", "rejected"),
+    (f"<session>{PEER}</session><session>{PEER}</session>", "rejected"),
+    ('<session extra="1">other</session>', "rejected"),
+    ("<newmsgid/>", "unpaired"),
+    ("<newmsgid>128</newmsgid><newmsgid>129</newmsgid>", "unpaired"),
+    ('<newmsgid extra="1">127</newmsgid>', "unpaired"),
+    ("<newmsgid><value>127</value></newmsgid>", "unpaired"),
+    ("<extra><newmsgid>127</newmsgid></extra>", "unpaired"),
+])
+def test_projection_cannot_turn_bad_xml_evidence_into_a_live_match(event_store, fields, expected):
+    """A matching live coordinate must not override an explicit but invalid claim."""
+    raw = xml(fields + "<replacemsg>Localized recall</replacemsg>")
+    projected = _mac_system_row(raw)
+    assert projected["text"] == "Localized recall"
+    notice = recall_notice(raw, PROOF, peer_id=PEER)
+    assert (notice is None) == (expected == "rejected")
+    if expected == "unpaired":
+        assert not notice["target_server_id"]
+    repo = event_store.repository
+    with closing(sqlite3.connect(repo.path)) as db, db:
+        db.execute("UPDATE conversations SET partition_id=? WHERE id=?", (NATIVE, SESSION))
+    with closing(LiveStore(event_store.store)) as store:
+        shard = "db_storage/message/message_6.db"
+        store.publish(OWNER, shard, {"frame": 1}, [live._event("Original")])
+        store.publish(OWNER, shard, {"frame": 2}, [
+            {"peer_id": PEER, "session_id": SESSION, "message": projected},
+        ])
+    page = repo.query(session=SESSION, strict_timeline=True, recalled_only=True)
+    assert [r["text"] for r in page["messages"]] == (["Original"] if expected == "paired" else [])
+    events = notice_history(event_store.store, SESSION)["events"]
+    links = [bool(event["original_message_id"]) for event in events if event["kind"] == "recalled"]
+    assert links == {"rejected": [], "unpaired": [False], "paired": [True]}[expected]
+
+
+@pytest.mark.parametrize("sender", ["", "1002@chatroom"])
+def test_mac_room_prefix_survives_sender_normalization(sender):
+    raw = xml("<newmsgid>127</newmsgid><replacemsg>Notice</replacemsg>")
+    assert _mac_system_row(f"{ROOM}:\n{raw}", peer=ROOM, sender=sender)["text"] == "Notice"
+    with pytest.raises(RefreshError, match="cannot be projected"):
+        _mac_system_row("1002@chatroom:\n" + raw, peer=ROOM, sender=sender)
+
+
+def test_verified_replay_preserves_old_projection_but_unbound_scope_still_needs_a_match():
+    body = "<newmsgid>127</newmsgid><replacemsg>Notice</replacemsg>"
+    raw = xml(f"<session>{PEER}</session>" + body)
+    assert _mac_system_row(raw)["native_text"] == _mac_system_row(xml(body))["native_text"]
+    unbound = extract_wechat_text(10000, raw)
+    proof = {**PROOF, **unbound}
+    assert recall_notice(unbound["text"], proof, peer_id=PEER)["target_server_id"] == "127"
+    assert recall_notice(unbound["text"], proof, peer_id="other") is None
+
+
+def test_replacement_copy_cannot_inject_a_second_target_envelope():
+    raw = xml("<replacemsg><![CDATA[" + xml("<newmsgid>127</newmsgid>") + "]]></replacemsg>")
+    assert recall_notice(raw, PROOF, peer_id=PEER)["target_server_id"] == ""
+    with pytest.raises(RefreshError, match="cannot be projected"):
+        _mac_system_row(raw)
+
+
+def test_ipad_system_projection_rejects_another_room_prefix():
+    row = {"Type": 10002, "Message": "1002@chatroom:\n" + xml("<replacemsg>Notice</replacemsg>"),
+           "Des": 1, "source_rowid": 7, "MesLocalID": 7}
+    with pytest.raises(ValueError, match="cannot classify"):
+        project_native_text(
+            row, peer=ROOM, kind="group", table="Chat_" + hashlib.md5(ROOM.encode()).hexdigest(),
+            source={"source_account_id": OWNER, "source_id": NATIVE, "account_hash_verified": True},
+            database={"path": "message.sqlite", "sha256": "a" * 64, "file_id": "b" * 40},
+        )

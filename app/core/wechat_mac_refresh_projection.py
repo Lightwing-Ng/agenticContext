@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.15.2-codex.0
+Code version: v1.15.5-codex.0
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from .wechat_resource_index import (
     _APP_LABEL_FIELDS,
     _KINDS,
     _LABELS,
+    _app_label,
     _app_metadata,
     packed_media_md5,
 )
@@ -498,12 +499,13 @@ def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TE
         if marker is None:
             marker = infer_wcdb_compression_marker(raw)
         decoded = decode_wcdb_text(raw, marker, limit=text_limit)
-        if kind == "group" and sender and sender != owner:
+        if (kind == "group" and sender and sender != owner
+                and not (typ in {10000, 10002} and sender.endswith(("@chatroom", "@im.chatroom")))):
             for prefix in (sender + ":\r\n", sender + ":\n"):
                 if decoded.startswith(prefix):
                     decoded = decoded[len(prefix) :]
                     break
-        projection = extract_wechat_text(typ, decoded)
+        projection = extract_wechat_text(typ, decoded, peer_id=peer_id or "")
         if (
             kind == "group"
             and peer_id
@@ -568,6 +570,10 @@ def _project_message(row, owner, kind, names, *, peer_id=None, text_limit=MAX_TE
             message["resource"]["app_subtype"] = subtype
             metadata = _app_metadata(decoded, False, False)
             if metadata.get("app_subtype") == subtype:
+                if subtype == "6" and (filename := _app_label(metadata.get("filename"))):
+                    # Filenames are inert evidence, never filesystem paths or file receipts.
+                    if not any(mark in filename for mark in ("/", "\\", "<", ">", "\r", "\n")):
+                        metadata["safe_title"] = filename
                 message["resource"].update({
                     key: metadata[key]
                     for key in (*_APP_LABEL_FIELDS, "app_metadata_version")

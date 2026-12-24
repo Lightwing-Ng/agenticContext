@@ -1,6 +1,6 @@
 """Present persistent WeChat resource references without exposing host paths.
 
-Code version: v1.8.0-codex.0
+Code version: v1.10.0-codex.0
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import json
 import re
 
 from .wechat_archive import WechatArchiveRepository
+from .wechat_live_attachments import _safe_name
 from .wechat_mac_resources import WechatMacResourceResolver
 from .wechat_resource_index import CHANNELS_APP_SUBTYPE
 
@@ -52,6 +53,9 @@ def _app_card_text(reference):
     """Keep source attribution independent of the local attachment's availability."""
     if reference.get("app_subtype") == "19":
         return "Chat history", ""
+    if reference.get("app_subtype") == "6":
+        name = _safe_name(reference.get("filename")) or _safe_name(reference.get("safe_title"))
+        return name or RESOURCE_LABELS["app"], ""
     title = _card_label(reference.get("safe_title"))
     if reference.get("app_subtype") == str(CHANNELS_APP_SUBTYPE):
         if title.strip() == _CHANNELS_FALLBACK_TITLE:
@@ -282,8 +286,27 @@ def present_resource(reference, resolver):
     return resource
 
 
+def present_retained_media(media):
+    """Distinguish native containers from readable, checksum-verified files."""
+    opaque = media["opaque"]
+    name = _safe_name(media.get("filename")) if media["kind"] == "file" else ""
+    return {
+        "kind": media["kind"], "label": name or RESOURCE_LABELS[media["kind"]],
+        "kind_label": RESOURCE_LABELS[media["kind"]],
+        "status": "native_copy" if opaque else "preserved",
+        "status_label": "Native file saved · May require WeChat" if opaque else "Original saved",
+        "action_label": "Show saved native file in Finder" if opaque else "Show saved original in Finder",
+        "can_reveal": True, "retained_event_id": media["id"],
+    }
+
+
 def resolve_resource_for_reveal(local_store_root, message_id):
     """Revalidate a stored reference and destination for each native action."""
+    from .wechat_live_media import retained_destination
+
+    retained = retained_destination(local_store_root, message_id)
+    if retained is not None:
+        return retained
     message = WechatArchiveRepository(local_store_root).resource_message(message_id)
     if message is None:
         raise LookupError("This resource reference is unavailable or needs refreshing.")

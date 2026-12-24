@@ -1,4 +1,4 @@
-/* Code version: v1.2.1-codex.0 */
+/* Code version: v1.3.0-codex.0 */
 
 (function observeWechatLiveStatus() {
     "use strict";
@@ -72,4 +72,90 @@
         if (event.persisted) resume();
     });
     check();
+})();
+
+(function observeWechatRecalls() {
+    "use strict";
+
+    const panel = document.querySelector("[data-wechat-recalls-url]");
+    if (!panel) return;
+    const total = panel.querySelector("[data-recall-total]");
+    const warning = panel.querySelector("[data-recall-warning]");
+    const counts = panel.querySelectorAll("[data-recall-count]");
+    const coverage = panel.querySelector("[data-recall-coverage]");
+    const gaps = panel.querySelector("[data-recall-gaps]");
+    const number = new Intl.NumberFormat("en-US");
+    const stamp = (value) => window.APP_DATES.dateTime(value * 1000, { seconds: false });
+    let timer;
+    let controller;
+
+    function render(data) {
+        if (!data) {
+            panel.hidden = true;
+            return;
+        }
+        const fields = ["notices", "paired", "shards", "gap_records", "affected_shards", "undated_gaps",
+            ...Array.from(counts, (node) => node.dataset.recallCount)];
+        if (fields.some((key) => !Number.isSafeInteger(data[key]) || data[key] < 0)) {
+            throw new Error("Invalid recall totals");
+        }
+        total.textContent = `· ${number.format(data.paired)} of ${number.format(data.notices)} matched`;
+        for (const field of counts) field.textContent = number.format(data[field.dataset.recallCount]);
+        coverage.textContent = data.started_at ? `Tracking since ${stamp(data.started_at)}` : "Start time unavailable";
+        warning.hidden = data.gap_records === 0;
+        const affected = number.format(data.affected_shards);
+        const sources = number.format(data.shards);
+        const latest = data.last_gap_at ? ` Last detected ${stamp(data.last_gap_at)}.` : "";
+        const older = data.undated_gaps ? " Older records lack exact times." : "";
+        gaps.textContent = data.gap_records
+            ? `Possible gaps in ${affected} of ${sources} local databases. `
+                + `${number.format(data.gap_records)} recorded interruptions or uncertain reads.${latest}${older} `
+                + "These counts cannot tell how many messages were missed."
+            : "No gaps recorded. Messages missed before capture started are unknown.";
+        panel.hidden = false;
+    }
+
+    function stop() {
+        window.clearTimeout(timer);
+        controller?.abort();
+        controller = null;
+    }
+
+    async function update() {
+        stop();
+        if (document.hidden) return;
+        const request = new AbortController();
+        controller = request;
+        const timeout = window.setTimeout(() => request.abort(), 10_000);
+        try {
+            const response = await fetch(panel.dataset.wechatRecallsUrl, {
+                signal: request.signal, cache: "no-store", headers: { Accept: "application/json" },
+            });
+            if (!response.ok) throw new Error("Recall summary unavailable");
+            const result = await response.json();
+            if (request === controller) render(result.summary);
+        } catch {
+            if (request === controller) {
+                total.textContent = "· Statistics unavailable";
+                panel.hidden = false;
+                warning.hidden = true;
+                for (const field of counts) field.textContent = "—";
+                coverage.textContent = "Could not check live capture. Retrying shortly.";
+                gaps.textContent = "Gap history is unavailable.";
+            }
+        } finally {
+            window.clearTimeout(timeout);
+            if (request === controller) {
+                controller = null;
+                timer = window.setTimeout(update, 60_000);
+            }
+        }
+    }
+
+    document.addEventListener("visibilitychange", update);
+    window.addEventListener("pagehide", stop);
+    window.addEventListener("pageshow", (event) => {
+        if (event.persisted) update();
+    });
+    update();
 })();

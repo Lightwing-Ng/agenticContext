@@ -1,6 +1,6 @@
 """Compare complete native Chat tables without guessing from clocks or rowids.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -137,7 +137,7 @@ def project_native_text(row, *, source, database, table, peer, kind):
                            sender_prefix_identity_status="native_message_prefix")
         else:
             flags.append("native_group_sender_prefix_unavailable")
-    projected = wechat_text.extract_wechat_text(message_type, payload)
+    projected = wechat_text.extract_wechat_text(message_type, payload, peer_id=peer)
     if projected is None:
         raise ValueError("The current text projector cannot classify the native payload.")
     fields = (*wechat_reconcile._TEXT_METADATA_FIELDS, "forwarded_original_roles", "original_roles",

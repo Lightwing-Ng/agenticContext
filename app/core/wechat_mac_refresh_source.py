@@ -1,6 +1,6 @@
 """Read configured Mac WeChat sources into authenticated memory-only snapshots.
 
-Code version: v1.5.2-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ MAX_KEY_FILES = 32
 MAX_KEY_RECORDS = 512
 MAX_NAMES = 1_000_000
 _DATABASE = re.compile(r"db_storage/message/message_[0-9]+\.db")
+_MEDIA_DATABASE = re.compile(r"db_storage/message/media_[0-9]+\.db")
 DISCOVERY_DATABASE_PATHS = frozenset({
     "db_storage/session/session.db",
     "db_storage/contact/contact.db",
@@ -174,6 +175,34 @@ def _source_receipt(reference, main_sha, wal_sha, crypto):
     return source
 
 
+def verify_media_snapshot(snapshot, reference, table):
+    """Admit committed media evidence only with its exact account and source receipt."""
+    from .wechat_macos_recovery import _validate_source
+
+    source = dict(snapshot.source, table=table)
+    try:
+        _validate_source(source)
+    except ValueError:
+        raise RefreshError("Invalid media source receipt.") from None
+    binding = (reference.account_id + "\0" + reference.relative_path).encode()
+    receipt = (source["main_sha256"] + source["wal_sha256"]).encode()
+    # A stale or preallocated tail permits positive evidence from committed
+    # rows only. No missing row becomes a permanent negative result.
+    tail = snapshot.wal_tail_status
+    committed = (
+        snapshot.partial is False and tail in {"none", "uncommitted_frames"}
+        or snapshot.partial is True and tail in {"stale_salt_tail", "zero_preallocation"}
+    )
+    if (
+        snapshot.account_directory != reference.account_directory
+        or not committed
+        or source["database_relative_path"] != reference.relative_path
+        or source["source_id"] != "macos-refresh-" + hashlib.sha256(binding).hexdigest()[:32]
+        or source["snapshot_id"] != "committed-" + hashlib.sha256(receipt).hexdigest()
+    ):
+        raise RefreshError("Incomplete or mismatched media snapshot.")
+
+
 def _checked_path(path):
     path = Path(path)
     if not path.is_absolute():
@@ -273,10 +302,12 @@ class KeyRegistry:
         )
 
     def references(
-        self, account_id, *, load_keys=False, account_directory=None, discovery=False,
+        self, account_id, *, load_keys=False, account_directory=None, discovery=False, media=False,
     ):
         if not _valid_native_component(account_id):
             return []
+        if media and (discovery or not matches_native_account_directory(account_id, account_directory)):
+            raise RefreshError("Media requires one exact native account directory.")
         if account_directory is not None and not _valid_native_component(account_directory):
             raise RefreshError("A native message directory is invalid.")
         if not self.key_root.is_dir():
@@ -308,7 +339,10 @@ class KeyRegistry:
                     continue
                 if not isinstance(relative, str):
                     continue
-                if discovery:
+                if media:
+                    if not _MEDIA_DATABASE.fullmatch(relative):
+                        continue
+                elif discovery:
                     if (
                         relative not in DISCOVERY_DATABASE_PATHS
                         or not matches_native_account_directory(account_id, directory)

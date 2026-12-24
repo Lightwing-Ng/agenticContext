@@ -1,6 +1,6 @@
 """Project scoped forwarded references without copying bodies or opening media.
 
-Code version: v1.6.1-codex.0
+Code version: v1.6.2-codex.0
 """
 
 from __future__ import annotations
@@ -413,7 +413,11 @@ def project_native_forwarded(provenance, *, parent_id, account_id):
             "status": "embedded_text",
         }
 
-    return record(components, bundle.get("forwarded_record_title"))
+    projected = record(components, bundle.get("forwarded_record_title"))
+    omitted = bundle.get("omitted_forwarded_items", 0)
+    if omitted:
+        projected["presentation_label"] = f"{omitted:,} item{'s' if omitted != 1 else ''} unavailable"
+    return projected
 
 
 def project_html_forwarded(

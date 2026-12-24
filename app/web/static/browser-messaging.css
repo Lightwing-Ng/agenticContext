@@ -1,4 +1,4 @@
-/* Code version: v1.30.1-codex.0 */
+/* Code version: v1.32.0-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -114,9 +114,56 @@
 }
 
 .wechat-conversation-context { justify-content: space-between; }
+.wechat-conversation-context[data-wechat-read-placeholder],
+.wechat-recall-filter.switch-row {
+    min-height: var(--circular-icon-button-size);
+}
+.wechat-recall-filter.switch-row {
+    margin-inline-start: auto;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+}
+.wechat-recall-filter input:focus-visible + .ios-switch-slider {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 3px;
+}
 .wechat-source-label,
 .wechat-source-note { color: var(--theme-muted); font-size: 0.85em; }
 .wechat-source-note { margin: 0; }
+
+.wechat-live-recalls { flex: 0 0 auto; }
+.wechat-live-recalls > summary { padding-block: 4px; }
+.wechat-live-recalls [data-recall-total] {
+    color: var(--theme-muted);
+    font-variant-numeric: tabular-nums;
+}
+.wechat-recall-warning {
+    margin-inline-start: 6px;
+    padding: 2px 7px;
+    border-radius: var(--radius-soft);
+    background: var(--theme-warning-translucent);
+    color: var(--theme-warning-text);
+    white-space: nowrap;
+}
+.wechat-live-recalls > .ui-collapse-body {
+    max-block-size: min(32vh, 18rem);
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+.wechat-live-recalls dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: 4px 24px;
+    margin-block: 8px;
+}
+.wechat-live-recalls dl > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+}
+.wechat-live-recalls dd { margin: 0; font-variant-numeric: tabular-nums; }
+.wechat-live-recalls [data-recall-gaps] { margin-block-start: 6px; }
 
 :is(.wechat-group-name-history, .wechat-group-membership-history) { flex: 0 0 auto; }
 :is(.wechat-group-name-history, .wechat-group-membership-history) > summary {

@@ -1,6 +1,6 @@
 """Extract known WeChat textual envelopes without opening attachments or rendering HTML.
 
-Code version: v1.11.1-codex.0
+Code version: v1.11.3-codex.0
 """
 
 from __future__ import annotations
@@ -17,8 +17,13 @@ MAX_XML_BYTES = 2 * 1024 * 1024
 MAX_XML_DEPTH = 32
 MAX_XML_NODES = 20_000
 MAX_FORWARD_DEPTH = 8
-PARSER_VERSION = "v1.11.1-codex.0"
+PARSER_VERSION = "v1.11.3-codex.0"
 _XML_DECLARATION = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_WRAPPED_XML = re.compile(r"(?:<!\[CDATA\[|&(?:lt|#0*60|#x0*3[cC]);)")
+_NATIVE_ENVELOPE = re.compile(
+    r"(?:<|&lt;)(?:\?xml\b|/?(?:msg|appmsg|sysmsg|revokemsg|recordinfo|recordxml|refermsg|appattach|"
+    r"recorditem|aeskey|cdnthumburl|cdnattachurl)(?=[\s/>]|&gt;|$))"
+)
 _CODE = re.compile(r"[0-9]{1,10}")
 _SYSTEM_ROOM_PREFIX = re.compile(r"(?P<room>[0-9]{1,32}@chatroom):[ \t]*(?:\r\n|\n|\r)")
 _SYSTEM_PLACEHOLDER = re.compile(r"\$(?P<name>[A-Za-z_][A-Za-z0-9_]*)\$")
@@ -101,6 +106,40 @@ def _parse_xml(raw: str, budget: _Budget) -> ElementTree.Element | None:
     except (ElementTree.ParseError, ValueError):
         return None
     return root if depth == 0 else None
+
+
+def _document_text(raw: str, budget: _Budget) -> str | None:
+    """Unwrap a single serialized document only in a typed XML slot."""
+    if len(raw) > MAX_XML_BYTES:
+        return None
+    value = raw.lstrip("\ufeff \t\r\n")
+    if _WRAPPED_XML.match(value):
+        # XML decoding preserves literal ampersands inside CDATA. Do not
+        # repeatedly unescape text fields or accept mixed markup as a wrapper.
+        wrapper = _parse_xml("<document>" + value + "</document>", budget)
+        if wrapper is None or len(wrapper):
+            return None
+        return (wrapper.text or "").lstrip("\ufeff \t\r\n")
+    return raw
+
+
+def _parse_document(raw: str, budget: _Budget) -> ElementTree.Element | None:
+    document = _document_text(raw, budget)
+    return _parse_xml(document, budget) if document else None
+
+
+def _display_value(node: ElementTree.Element | None) -> str:
+    """Join literal display fragments separated only by explicit line breaks."""
+    if node is None or any(
+        child.tag != "br" or child.attrib or len(child) or child.text for child in node
+    ):
+        return ""
+    return (node.text or "") + "".join("\n" + (child.tail or "") for child in node)
+
+
+def _card_label(node: ElementTree.Element | None) -> str:
+    value = _display_value(node)
+    return "" if _NATIVE_ENVELOPE.match(value.lstrip("\ufeff \t\r\n")) else value
 
 
 def _child(parent: ElementTree.Element | None, tag: str) -> ElementTree.Element | None:
@@ -226,32 +265,24 @@ def _source_fields(item: ElementTree.Element) -> dict[str, Any]:
 def _record_root(
     node: ElementTree.Element | None, budget: _Budget
 ) -> ElementTree.Element | None:
-    if node is None:
+    # The only supported chain is recorditem -> [recordxml] -> recordinfo.
+    # A second envelope or trailing literal cannot be silently discarded.
+    for tag in ("recorditem", "recordxml"):
+        if node is None or node.tag != tag:
+            continue
+        if tag == "recordxml" and node.attrib:
+            return None
+        if not len(node):
+            node = _parse_document(node.text or "", budget)
+        elif len(node) == 1 and not (node.text or "").strip() and not (node[0].tail or "").strip():
+            node = node[0]
+        else:
+            return None
+    if node is not None and node.tag == "recordinfo" and not len(node):
+        node = _parse_document(node.text or "", budget)
+    if node is None or node.tag != "recordinfo" or _child(node, "datalist") is None:
         return None
-    if node.tag == "recordxml" and (
-        node.attrib
-        or len(node) > 1
-        or len(node) == 1
-        and (
-            node[0].tag != "recordinfo"
-            or (node.text or "").strip()
-            or (node[0].tail or "").strip()
-        )
-    ):
-        return None
-    if node.tag == "recordinfo" and _child(node, "datalist") is not None:
-        return node
-    direct = _child(node, "recordinfo")
-    if direct is not None:
-        return _record_root(direct, budget)
-    if len(node) == 0 and _usable(node.text or ""):
-        parsed = _parse_xml(node.text or "", budget)
-        return (
-            _record_root(parsed, budget)
-            if parsed is not None and parsed.tag in {"recordinfo", "recordxml"}
-            else None
-        )
-    return None
+    return node
 
 
 def _forwarded_quote_component(quoted, metadata):
@@ -318,14 +349,14 @@ def _forward_components(
         kind = _code(item.get("datatype", ""))
         metadata = {"forwarded_item_path": list(path), **_source_fields(item)}
         # Only explicit app envelopes establish payment or quote roles.
-        appmsg = _child(item, "appmsg")
-        wrapped = _child(item, "msg")
-        if appmsg is None and wrapped is not None:
-            appmsg = _child(wrapped, "appmsg")
+        envelopes = [child for child in item if child.tag in {"appmsg", "msg"}]
+        appmsg = envelopes[0] if len(envelopes) == 1 else None
+        if appmsg is not None and appmsg.tag == "msg":
+            appmsg = _child(appmsg, "appmsg")
         subtype = _code(_leaf(appmsg, "type")) if appmsg is not None else None
         if kind in {1, 49} and subtype in {2000, 2001}:
             payment = extract_payment_card(appmsg, subtype)
-            literal = _leaf(item, "datadesc") if kind == 1 else ""
+            literal = _display_value(_child(item, "datadesc")) if kind == 1 else ""
             if _usable(literal) and (payment is None or literal != payment["text"]):
                 components.append(
                     {"kind": "forwarded_text", "text": literal, **metadata}
@@ -353,7 +384,7 @@ def _forward_components(
                 quoted = _quoted(appmsg, budget)
             finally:
                 budget.forward_depth -= depth
-            literal = _leaf(item, "datadesc") if kind == 1 else ""
+            literal = _display_value(_child(item, "datadesc")) if kind == 1 else ""
             if _usable(literal) and (quoted is None or literal != quoted["text"]):
                 # Preserve the previously extracted body when two explicit fields disagree.
                 components.append(
@@ -366,7 +397,7 @@ def _forward_components(
                 omitted += 1
                 incomplete = True
         elif kind == 1:
-            text = _leaf(item, "datadesc")
+            text = _display_value(_child(item, "datadesc"))
             if _usable(text):
                 quoted = _forwarded_item_quote(item, text, budget)
                 components.append(
@@ -374,6 +405,9 @@ def _forward_components(
                     if quoted is not None
                     else {"kind": "forwarded_text", "text": text, **metadata}
                 )
+            else:
+                omitted += 1
+                incomplete = True
         elif kind == 17:
             if depth + budget.forward_depth > MAX_FORWARD_DEPTH:
                 incomplete = True
@@ -445,7 +479,7 @@ def _forwarded(
             flags=flags,
             allow_empty=allow_metadata and bool(components),
             text_components=components,
-            forwarded_record_title=_leaf(appmsg, "title"),
+            forwarded_record_title=_card_label(_child(appmsg, "title")),
             omitted_forwarded_items=omitted,
         )
     finally:
@@ -460,7 +494,7 @@ def _quoted_app_document(
     if content is None:
         return None
     if len(content) == 0:
-        root = _parse_xml(content.text or "", budget)
+        root = _parse_document(content.text or "", budget)
     elif (
         len(content) == 1
         and not (content.text or "").strip()
@@ -500,7 +534,7 @@ def _quoted_app_card(document, appmsg, subtype, reference):
     if document is not appmsg:
         names += document.findall("appinfo/appname")
     paths.append(names)
-    if any(len(nodes) > 1 or any(len(node) for node in nodes) for nodes in paths):
+    if any(len(nodes) > 1 or any(len(node) and not _card_label(node) for node in nodes) for nodes in paths):
         return None
     # Import lazily: the resource catalog also imports the archive module.
     from .wechat_resource_index import CHANNELS_APP_SUBTYPE, _app_label_values
@@ -512,7 +546,7 @@ def _quoted_app_card(document, appmsg, subtype, reference):
 
 
 def _quoted(appmsg: ElementTree.Element, budget: _Budget) -> dict[str, Any] | None:
-    return _quoted_reply(_leaf(appmsg, "title"), _child(appmsg, "refermsg"), budget)
+    return _quoted_reply(_card_label(_child(appmsg, "title")), _child(appmsg, "refermsg"), budget)
 
 
 def _quoted_reply(
@@ -535,7 +569,7 @@ def _quoted_reply(
             if (value := _leaf(reference, key))
         },
     }
-    content = _leaf(reference, "content") if reference_type == 1 else ""
+    content = _display_value(_child(reference, "content")) if reference_type == 1 else ""
     quoted_document = (
         _quoted_app_document(reference, budget) if reference_type == 49 else None
     )
@@ -547,7 +581,7 @@ def _quoted_reply(
     quoted_subtype = (
         _code(_leaf(quoted_app, "type")) if quoted_app is not None else None
     )
-    quoted_reply_body = _leaf(quoted_app, "title") if quoted_subtype == 57 else ""
+    quoted_reply_body = _card_label(_child(quoted_app, "title")) if quoted_subtype == 57 else ""
     forwarded = (
         _forwarded(quoted_app, budget, allow_metadata=True)
         if quoted_subtype == 19
@@ -624,15 +658,16 @@ def _quoted_reply(
     )
 
 
-def _system_xml_payload(raw: str, peer_id: str = "") -> str | None:
+def _system_xml_payload(raw: str, peer_id: str = "", *, budget: _Budget | None = None) -> str | None:
     stripped = raw.lstrip("\ufeff \t\r\n")
-    if stripped.startswith("<"):
-        return stripped
     prefix = _SYSTEM_ROOM_PREFIX.match(stripped)
-    if prefix is None or (peer_id and prefix["room"] != peer_id):
-        return None
-    payload = stripped[prefix.end() :].lstrip("\ufeff \t\r\n")
-    return payload if payload.startswith("<") else None
+    if prefix:
+        if peer_id and prefix["room"] != peer_id:
+            return None
+        stripped = stripped[prefix.end() :].lstrip("\ufeff \t\r\n")
+    if _WRAPPED_XML.match(stripped):
+        stripped = _document_text(stripped, budget or _Budget()) or ""
+    return stripped if stripped.startswith("<") else None
 
 
 def _system_container(node: ElementTree.Element | None, allowed: set[str]) -> bool:
@@ -1053,6 +1088,40 @@ def _system_deleted_member_text(root: ElementTree.Element) -> str | None:
     return plain
 
 
+def _system_recall_ids(root: ElementTree.Element) -> dict[str, str] | None:
+    """Keep the same scope and target evidence for XML and projected notices."""
+    containers = [("", root)]
+    if root.tag == "sysmsg" and root.attrib == {"type": "revokemsg"}:
+        nested = root.findall("revokemsg")
+        if len(nested) > 1 or (nested and nested[0].attrib):
+            return None
+        if nested:
+            containers.append(("revokemsg/", nested[0]))
+    elif root.tag != "revokemsg" or root.attrib:
+        return None
+    if not any(
+        _system_leaf(node, name)
+        for _, node in containers
+        for name in ("replacemsg", "content", "newmsgid")
+    ):
+        return None
+
+    # An empty ID records a declared but unusable field. Dropping its key
+    # would allow a malformed explicit target to become a same-row match.
+    ids = {}
+    for prefix, node in containers:
+        for tag in ("session", "newmsgid"):
+            if node.find(tag) is not None:
+                ids[prefix + tag] = _system_leaf(node, tag) or ""
+        if legacy := _system_leaf(node, "msgid"):
+            ids[prefix + "msgid"] = legacy
+    for tag in ("session", "newmsgid"):
+        declarations = sum(node.tag.rsplit("}", 1)[-1] == tag for node in root.iter())
+        if declarations > len({tag, "revokemsg/" + tag}.intersection(ids)):
+            ids[tag] = ""
+    return ids
+
+
 def _system_xml_fields(raw: str, budget: _Budget) -> dict[str, Any] | None:
     root = _parse_xml(raw, budget)
     if root is None:
@@ -1092,15 +1161,17 @@ def _system_xml_fields(raw: str, budget: _Budget) -> dict[str, Any] | None:
         text = _leaf(root, "replacemsg")
     if not _usable(text):
         return None
-    return {
-        "text": text,
-        "system_message_subtype": subtype,
-        "system_source_ids": {
+    if subtype == "revokemsg":
+        ids = _system_recall_ids(root)
+        if ids is None:
+            return None
+    else:
+        ids = {
             path: value
             for path in ("revokemsg/newmsgid", "revokemsg/msgid", "newmsgid", "msgid")
             if (value := _leaf(root, path))
-        },
-    }
+        }
+    return {"text": text, "system_message_subtype": subtype, "system_source_ids": ids}
 
 
 def project_system_notice_text(raw: str, *, peer_id: str = "") -> str | None:
@@ -1118,10 +1189,11 @@ def project_system_notice_text(raw: str, *, peer_id: str = "") -> str | None:
         or "\x00" in raw
     ):
         return None
-    payload = _system_xml_payload(raw, peer_id)
+    budget = _Budget()
+    payload = _system_xml_payload(raw, peer_id, budget=budget)
     if payload is None:
         return None
-    fields = _system_xml_fields(payload, _Budget())
+    fields = _system_xml_fields(payload, budget)
     return fields["text"] if fields is not None else None
 
 
@@ -1163,12 +1235,13 @@ def project_news_digest_text(raw: str) -> str | None:
     return "\n\n".join(sections)
 
 
-def _system_text(message_type: int, raw: str, budget: _Budget) -> dict[str, Any] | None:
+def _system_text(message_type: int, raw: str, budget: _Budget, peer_id: str) -> dict[str, Any] | None:
     stripped = raw.lstrip("\ufeff \t\r\n")
-    payload = _system_xml_payload(raw)
+    payload = _system_xml_payload(raw, peer_id, budget=budget)
     if payload is None:
         if (
             _SYSTEM_ROOM_PREFIX.match(stripped)
+            or _WRAPPED_XML.match(stripped)
             or stripped.startswith(("{", "["))
             or "\x00" in raw
             or not any(character.isalpha() for character in raw)
@@ -1181,13 +1254,25 @@ def _system_text(message_type: int, raw: str, budget: _Budget) -> dict[str, Any]
     if fields is None:
         return None
     text = fields.pop("text")
+    if fields["system_message_subtype"] == "revokemsg":
+        # An encoded second envelope in the display copy is not source evidence.
+        display = text.lstrip("\ufeff \t\r\n").removeprefix("System Message:").strip()
+        if "revokemsg" in display and _system_xml_payload(display) is not None:
+            return None
+        # A verified matching peer is already bound by the native source. Keep
+        # the stored projection signature stable when replaying that same row.
+        ids = fields["system_source_ids"]
+        sessions = [path for path in ("session", "revokemsg/session") if path in ids]
+        if peer_id and len(sessions) == 1 and ids[sessions[0]] == peer_id:
+            del ids[sessions[0]]
     return _result(message_type, text, "system_text", flags=["system_notice"], **fields)
 
 
-def extract_wechat_text(message_type: int, raw: str) -> dict[str, Any] | None:
+def extract_wechat_text(message_type: int, raw: str, *, peer_id: str = "") -> dict[str, Any] | None:
     """Return known text plus provenance, or None for unsupported or unsafe content.
 
-    The caller removes a verified received-group sender prefix first. Forwarded and
+    The caller removes a verified received-group sender prefix first. A known
+    peer also binds the numeric room prefix of a system envelope. Forwarded and
     quoted content remains embedded source evidence, not independent conversations.
     XML work is bounded across nested documents; no external resources are opened.
     """
@@ -1204,8 +1289,8 @@ def extract_wechat_text(message_type: int, raw: str) -> dict[str, Any] | None:
         return None
     budget = _Budget()
     if message_type in {10000, 10002}:
-        return _system_text(message_type, raw, budget)
-    root = _parse_xml(raw, budget)
+        return _system_text(message_type, raw, budget, peer_id)
+    root = _parse_document(raw, budget)
     if root is None:
         return None
     appmsg = root if root.tag == "appmsg" else _child(root, "appmsg")
@@ -1215,7 +1300,7 @@ def extract_wechat_text(message_type: int, raw: str) -> dict[str, Any] | None:
     if subtype == 1:
         values = []
         for path in ("title", "des"):
-            text = _leaf(appmsg, path)
+            text = _card_label(_child(appmsg, path))
             if _usable(text) and text not in values:
                 values.append(text)
         return _result(49, "\n".join(values), "app_text", subtype=1)

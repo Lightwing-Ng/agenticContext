@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.9.7-codex.0
+Code version: v1.10.1-codex.0
 """
 
 from __future__ import annotations
@@ -103,6 +103,86 @@ def read_server(tmp_path, monkeypatch, request):
         server.shutdown()
         thread.join(timeout=5)
         assert (history.read_bytes(), registry.read_bytes()) == before
+
+
+@pytest.mark.parametrize("read_server", [205], indirect=True)
+def test_recalled_switch_keeps_session_search_and_restores_page(disposable_browser, read_server, monkeypatch):
+    # Exercise actual query, read-cache, and navigation paths with deterministic pair evidence.
+    def pairs(connection, _archive, table, conversation, _events):
+        ids = [row[0] for row in connection.execute(
+            f"SELECT id FROM {table} WHERE conversation_id=? ORDER BY ordinal", (conversation["id"],)
+        )]
+        return dict(zip(ids[101:202], ids[:101], strict=True))
+
+    monkeypatch.setattr("app.core.wechat_message_recall_status.visible_recall_pairs", pairs)
+    read_server.controlled.release_all()
+    url = read_server.url + "/browser?" + urlencode({
+        "view": "text", "source": "wechat", "account": "account:wxid_account_a",
+        "chat_kind": "group", "session": read_server.session, "session_page": 7, "page": 2,
+        "sort": "newest", "session_view": 1,
+    })
+    context = disposable_browser.new_context(viewport={"width": 661, "height": 1006})
+    try:
+        page = context.new_page()
+        page.goto(url)
+        switch = page.get_by_role("switch", name="Recalled messages only")
+        rows = page.locator("[data-chat-message-id]")
+        expect(rows).to_have_count(4)
+        page.wait_for_load_state("load")
+        guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if guide.is_visible():
+            guide.get_by_role("button", name="Close key setup", exact=True).click()
+            expect(guide).to_be_hidden()
+        expect(switch).not_to_be_checked()
+        switch.focus()
+        expect(switch).to_be_focused()
+        switch.press("Space")
+        expect(page.locator(".metric-card").filter(has_text="Recalled messages")).to_contain_text("101")
+        expect(page.locator(".wechat-message-header--recalled")).to_have_count(100)
+        assert parse_qs(urlsplit(page.url).query)["page"] == ["1"]
+        page.locator(".browser-pagination a").filter(has_text="2").first.click()
+        expect(rows).to_have_count(1)
+        expect(switch).to_be_checked()
+        switch.click()
+        expect(rows).to_have_count(4)
+        expect(switch).not_to_be_checked()
+        assert parse_qs(urlsplit(page.url).query) == parse_qs(urlsplit(url).query)
+        switch.click()
+        expect(rows).to_have_count(100)
+        search = page.locator("#browser_search_input")
+        search.fill("absent keyword")
+        search.press("Enter")
+        expect(page.get_by_text("No recalled messages match this search.")).to_be_visible()
+        expect(switch).to_be_checked()
+        assert parse_qs(urlsplit(page.url).query)["recall_from"] == ["2"]
+    finally:
+        context.close()
+
+
+def test_recall_switch_waits_for_navigation_handler(disposable_browser, read_server):
+    read_server.controlled.release_all()
+    url = read_server.url + "/browser?" + urlencode({
+        "view": "text", "source": "wechat", "account": "account:wxid_account_a",
+        "chat_kind": "group", "session": read_server.session, "session_view": 1,
+        "recalled_only": 1, "recall_from": 3,
+    })
+    context = disposable_browser.new_context()
+    try:
+        page = context.new_page()
+        pending = []
+        page.route("**/static/browser-messaging.js?*", lambda route: pending.append(route))
+        page.goto(url, wait_until="commit")
+        switch = page.locator("[data-wechat-recalled-only]")
+        expect(switch).to_be_visible()
+        assert len(pending) == 1
+        expect(switch).to_be_disabled()
+        values = "el => new FormData(el.form).getAll('recalled_only')"
+        assert switch.evaluate(values) == ["1"]
+        pending[0].continue_()
+        expect(switch).to_be_enabled()
+        assert switch.evaluate(values) == ["1"]
+    finally:
+        context.close()
 
 
 class ReadStatusScenario:
@@ -282,6 +362,11 @@ def test_signed_overview_follows_republication_while_its_account_refresh_remains
     monkeypatch.setattr(WechatMacRefreshService, "account_available", lambda *_a: True)
     context = disposable_browser.new_context(reduced_motion="reduce")
     page = context.new_page()
+    page.route("**/api/browser/wechat/live/recalls?*", lambda route: route.fulfill(json={"summary": {
+        "notices": 3, "paired": 1, "texts": 1, "cards": 0, "original_files": 0, "native_files": 0,
+        "image_references": 0, "placeholders": 1, "unmatched": 1, "shards": 1, "affected_shards": 1,
+        "gap_records": 1, "undated_gaps": 1,
+    }}))
     page.route("**/api/browser/wechat/refresh/account", lambda r: r.fulfill(
         status=202, json={"state": "running", "status_url": _REFRESH_STATUS_URL}))
     page.route("**" + _REFRESH_STATUS_URL, lambda r: r.fulfill(json={"state": "running"}))
@@ -292,6 +377,7 @@ def test_signed_overview_follows_republication_while_its_account_refresh_remains
                   "account": "account:wxid_account_a", "chat_kind": "all"}))
         panel = page.locator("[data-wechat-read-account-preview]:not([data-wechat-read-primary-preview])")
         expect(panel).to_be_visible()
+        expect(page.locator("[data-wechat-recalls-url] summary")).to_contain_text("1 of 3 matched")
         first = panel.get_attribute("data-task-id")
         assert entered.wait(2)
         page.get_by_role("button", name="Refresh WeChat account", exact=True).click()

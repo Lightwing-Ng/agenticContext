@@ -1,6 +1,6 @@
 """On-demand, source-pinned pages of saved WeChat departures and recalls.
 
-Code version: v1.0.3-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from collections import OrderedDict
@@ -45,7 +45,7 @@ def _snapshot(repository, session, *, through=None):
     except (OSError, ValueError) as error:
         raise NoticeHistoryChanged("Saved sources are being updated.") from error
     # Routing an earlier original into this room leaves the maximum sequence unchanged.
-    revision = (live.database, live.sequence, live.rows)
+    revision = (live.database, live.sequence, live.rows, live.media_revision, live.locator_revision)
     digest = hashlib.sha256(json.dumps([session, inputs, revision], sort_keys=True).encode()).hexdigest()
     return digest, live
 
@@ -78,7 +78,7 @@ def _page(connection, table, conversation, before, archived_table="main.messages
     ).fetchall()
     ids = [row[0] for row in positions[:_ROW_WINDOW]]
     events = []
-    replacements = {}
+    live_notices = {}
     snapshots = {}
     partition = None
     cursor = ids[-1] if len(positions) > _ROW_WINDOW else ""
@@ -111,9 +111,11 @@ def _page(connection, table, conversation, before, archived_table="main.messages
                         ).fetchone()
                     if _verified_source(connection, dict(row), proof, conversation, partition, snapshots):
                         target = recall["target_server_id"]
-                elif (table == "temp.live_timeline" and _verified_account(conversation)
-                      and can_match_replacement(recall, proof, text) and proof.get("server_id")):
-                    replacements[identifier] = str(proof["server_id"])
+                if table == "temp.live_timeline" and (
+                    target or (_verified_account(conversation) and can_match_replacement(recall, proof, text)
+                               and proof.get("server_id"))
+                ):
+                    live_notices[identifier] = str(proof.get("server_id") or "")
                 kind = "recalled"
                 text = _system_notice_display_text(text, peer_id=conversation["peer_id"])
             else:
@@ -132,16 +134,19 @@ def _page(connection, table, conversation, before, archived_table="main.messages
                 break
         if len(events) == _PAGE_SIZE:
             break
-    originals = retained_recall_originals(connection, table, conversation, events)
-    if projected and any(event["kind"] == "recalled" for event in events):
-        # An exported alias carries no Live proof of its own. Resolve its
-        # authenticated counterpart with the transcript's exact overlap rules.
-        originals.update(visible_recall_pairs(connection, archived_table, table, conversation))
-    elif replacements:
-        # Limit the indexed live lookup to this page and preserve explicit target decisions.
-        pairs = visible_recall_pairs(connection, archived_table, table, conversation,
-                                     replacement_servers=set(replacements.values()))
-        originals.update({key: pairs[key] for key in replacements if key in pairs})
+    if live_notices or (projected and any(event["kind"] == "recalled" for event in events)):
+        # An exported alias carries no Live proof of its own. For native
+        # rooms, probe only the notice servers on this page. In both cases,
+        # reconcile explicit targets from both sources before linking a row.
+        targets = [{"message_id": event["message_id"], "target_server_id": event["target_server_id"]}
+                   for event in events if event["target_server_id"]]
+        pairs = visible_recall_pairs(
+            connection, archived_table, table, conversation,
+            replacement_servers=None if projected else set(live_notices.values()), page_targets=targets,
+        )
+        originals = pairs if projected else {key: pairs[key] for key in live_notices if key in pairs}
+    else:
+        originals = retained_recall_originals(connection, table, conversation, events)
     for event in events:
         event["original_message_id"] = originals.get(event["message_id"], "")
     return events, cursor

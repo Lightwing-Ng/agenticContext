@@ -1,6 +1,6 @@
 """The Mac key guide advances only after successful account-scoped checks.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -92,6 +92,23 @@ def _verification_step(page):
     page.locator(_SOURCE_CHECK).click()
     expect(page.locator(_CHECK)).to_be_visible()
     expect(page.locator(_RETURN)).to_be_hidden()
+
+
+def test_delayed_close_keeps_the_readers_next_focus(disposable_browser, wechat_server, guide_state):
+    context, page, _ = _open(disposable_browser, wechat_server)
+    try:
+        dialog = page.locator(_DIALOG)
+        expect(dialog).to_be_visible()
+        # Move before the queued close event, as a fast keyboard user can.
+        dialog.evaluate("""dialog => new Promise(resolve => {
+            dialog.addEventListener("close", () => resolve(), {once: true});
+            dialog.querySelector("[data-wechat-key-guide-close]").click();
+            document.getElementById("browser_search_input").focus();
+        })""")
+        expect(page.locator("#browser_search_input")).to_be_focused()
+        expect(dialog).to_be_hidden()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("width,height", [(1280, 900), (390, 844), (844, 390)])

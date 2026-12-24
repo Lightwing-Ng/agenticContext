@@ -1,13 +1,15 @@
 """Recognize a message recall from a single archived native system row.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
 
 import re
 
-from .wechat_text import MAX_XML_BYTES, _Budget, _parse_xml, _system_leaf, _system_xml_payload
+from .wechat_text import (
+    MAX_XML_BYTES, _SYSTEM_ROOM_PREFIX, _WRAPPED_XML, _Budget, _parse_xml, _system_recall_ids, _system_xml_payload,
+)
 
 
 _NAME = r'(?:"[^"\r\n]+"|“[^”\r\n]+”|「[^」\r\n]+」)'
@@ -27,39 +29,9 @@ def _server_target(values):
     return value if is_native_server_id(value) else ""
 
 
-def _xml_recall(payload, peer_id):
-    root = _parse_xml(payload, _Budget())
-    if root is None:
-        return None
-    if root.tag == "sysmsg" and root.attrib == {"type": "revokemsg"}:
-        nested = root.findall("revokemsg")
-        if len(nested) > 1:
-            return None
-        containers = [root, *nested]
-    elif root.tag == "revokemsg" and not root.attrib:
-        containers = [root]
-    else:
-        return None
-    if any(node.attrib for node in containers if node.tag == "revokemsg"):
-        return None
-    if not any(
-        _system_leaf(node, name)
-        for node in containers
-        for name in ("replacemsg", "content", "newmsgid")
-    ):
-        return None
-    sessions = [element for node in containers for element in node.findall("session")]
-    if sessions and (
-        len(sessions) != 1 or sessions[0].attrib or len(sessions[0])
-        or sessions[0].text != peer_id
-    ):
-        return None
-    targets = [
-        _system_leaf(node, "newmsgid")
-        for node in containers
-        if node.find("newmsgid") is not None
-    ]
-    return _server_target(targets)
+def _matches_session(ids, peer_id):
+    sessions = [ids[path] for path in ("session", "revokemsg/session") if path in ids]
+    return not sessions or sessions == [peer_id]
 
 
 def recall_notice(text, proof, *, peer_id):
@@ -83,20 +55,25 @@ def recall_notice(text, proof, *, peer_id):
     text = text.lstrip("\ufeff \t\r\n").removeprefix("System Message:").strip()
     if not text:
         return None
-    source_ids = proof.get("system_source_ids")
-    saved_targets = [
-        source_ids[path] for path in _TARGET_PATHS if path in source_ids
-    ] if isinstance(source_ids, dict) else []
-    payload = _system_xml_payload(text)
+    source_ids = proof.get("system_source_ids", {})
+    if not isinstance(source_ids, dict) or not _matches_session(source_ids, peer_id):
+        return None
+    saved_targets = [source_ids[path] for path in _TARGET_PATHS if path in source_ids]
+    budget = _Budget()
+    payload = _system_xml_payload(text, peer_id, budget=budget)
     if payload is not None:
-        if "revokemsg" not in payload or _system_xml_payload(text, peer_id) is None:
+        if "revokemsg" not in payload:
             return None
-        target = _xml_recall(payload, peer_id)
-        if target is None:
+        root = _parse_xml(payload, budget)
+        ids = _system_recall_ids(root) if root is not None else None
+        if ids is None or not _matches_session(ids, peer_id):
             return None
+        target = _server_target([ids[path] for path in _TARGET_PATHS if path in ids])
         if saved_targets and target != _server_target(saved_targets):
             target = ""
         return {"evidence": "native_recall_xml", "target_server_id": target}
+    if _SYSTEM_ROOM_PREFIX.match(text) or _WRAPPED_XML.match(text):
+        return None
     if subtype == "revokemsg":
         return {
             "evidence": "native_recall_projection",

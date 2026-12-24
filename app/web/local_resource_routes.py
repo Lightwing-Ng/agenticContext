@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.30.3-codex.0
+# Code version: v1.31.0-codex.0
 
 from __future__ import annotations
 
@@ -587,6 +587,12 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             chat_kind=request.args.get("chat_kind"),
         )
         force_refresh = request.args.get("refresh") == "1"
+        filters["recalled_only"] = bool(
+            filters["view"] == "text" and filters["source"] == "wechat"
+            and filters["session"] and request.args.get("recalled_only") == "1"
+        )
+        if filters["recalled_only"]:
+            filters["recall_from"] = max(1, min(sys.maxsize, request.args.get("recall_from", 1, type=int)))
         wechat_read_job = None
         wechat_view_id = ""
         live_after = ""
@@ -609,6 +615,8 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             if filters["source"] == "wechat":
                 from app.core.storage import ChatHistoryPage
 
+                if filters["recalled_only"]:
+                    parameters["recalled_only"] = True
                 summary_worker = app.extensions.get(WECHAT_SUMMARY_EXTENSION)
                 scoped = bool(
                     summary_worker and summary_worker.active
@@ -628,7 +636,10 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                             if re.fullmatch(r"[A-Za-z0-9_-]{24,128}", token):
                                 live_after = token
                                 # The archive clamps this to the last page after merging recalls.
-                                follow_live = not filters["q"] and request.args.get("live_stay") != "1"
+                                follow_live = (
+                                    not filters["q"] and not filters["recalled_only"]
+                                    and request.args.get("live_stay") != "1"
+                                )
                                 if follow_live:
                                     parameters["page"] = sys.maxsize
                         reader = app.extensions[extension]
