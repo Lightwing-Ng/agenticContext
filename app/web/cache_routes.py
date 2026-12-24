@@ -11,7 +11,7 @@ The Safari mutual-exclusion check belongs to the Agent surface, so it arrives as
 capability instead of being reimplemented here.
 """
 
-# Code version: v1.10.2-codex.0
+# Code version: v1.10.4-codex.0
 
 from __future__ import annotations
 
@@ -179,7 +179,17 @@ def _public_cache_snapshot(
     """Keep private worker diagnostics out of the public progress/status schema."""
     fallback = "The cache task reported an error. Please try again."
     metrics = snapshot.get("performance_metrics", {})
-    if (
+    if isinstance(metrics, dict) and metrics.get("gemini_failed_images"):
+        fallback = (
+            "Gemini Media is incomplete. Safari could not retrieve or verify all images. "
+            "Progress includes failed attempts. Safari must verify each image before saving it."
+        )
+    elif isinstance(metrics, dict) and metrics.get("gemini_failed_sessions"):
+        fallback = (
+            "Gemini Media is incomplete. Safari could not inspect all conversations. "
+            "Existing files were preserved."
+        )
+    elif (
         isinstance(metrics, dict)
         and metrics.get("status") == "incomplete"
         and metrics.get("sync_complete") is False

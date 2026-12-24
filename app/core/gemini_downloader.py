@@ -1,6 +1,6 @@
 """Browser-backed Gemini session history caching."""
 
-# Code version: v1.15.0-codex.0
+# Code version: v1.15.1-codex.0
 
 from __future__ import annotations
 
@@ -611,6 +611,11 @@ def inspect_gemini_bot_check(page) -> dict[str, Any]:
                 while (walker.nextNode()) {
                     const node = walker.currentNode;
                     const parent = node.parentElement;
+                    /* Safari also renders plain prompt paragraphs without a user-query element.
+                       Still inspect interactive prompts, dialogs, and challenge widgets. */
+                    if (parent?.closest('section[data-test-id="user-query"] p')
+                        && !parent.closest('dialog, [role="dialog"], [role="alertdialog"], [role="alert"], '
+                            + 'form, a, button, [role="button"], [aria-modal="true"]')) continue;
                     if (parent && !chatContent(parent) && visible(parent)) {
                         pageText.push(node.textContent || '');
                     }
