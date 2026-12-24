@@ -1,4 +1,4 @@
-{# Code version: v1.58.1-codex.0 #}
+{# Code version: v1.58.2-codex.0 #}
 {% set card_types = wechat_card_types(text_page.items) if wechat_card_types is defined and text_page and text_page.items else {} %}
 {% from "_wechat_view_layout.html" import conversation_transcript, conversation_table, conversation_list_note %}
 {% from "_wechat_conversation_kind.html" import conversation_kind_label, conversation_kind_badge %}
@@ -296,13 +296,15 @@
     {% endif %}
     {% if text_page.session_detail %}
     {% set origin = text_page.current_session.messaging %}
+    {% set can_filter_recalls = filters is defined and not page_messaging.primary_archive_only|default(false) %}
+    {% set recalled_only = can_filter_recalls and filters.recalled_only|default(false) %}
     <header class="wechat-conversation-context" data-wechat-conversation-kind="{{ origin.kind }}"
         {% if wechat_follow_live %}data-wechat-live-page="{{ text_page.current_page }}"{% endif %}>
         <div class="wechat-conversation-labels">
             {{ conversation_kind_badge(origin) }}
         </div>
-        {% if not page_messaging.primary_archive_only|default(false) %}
-        {% if filters.recalled_only %}
+        {% if can_filter_recalls %}
+        {% if recalled_only %}
         {# Keep a native search submission scoped while the deferred navigation script loads. #}
         <input type="hidden" name="recalled_only" value="1" form="browser_filter_form" data-wechat-initial-recall>
         <input type="hidden" name="recall_from" value="{{ filters.recall_from }}" form="browser_filter_form">
@@ -311,8 +313,8 @@
             <span class="switch-label">Recalled messages only</span>
             <span class="ios-switch-shell">
                 <input type="checkbox" role="switch" name="recalled_only" value="1" form="browser_filter_form"
-                    data-wechat-recalled-only="{{ filters.recall_from if filters.recalled_only else text_page.current_page }}"
-                    autocomplete="off" disabled{% if filters.recalled_only %} checked{% endif %}>
+                    data-wechat-recalled-only="{{ filters.recall_from if recalled_only else text_page.current_page }}"
+                    autocomplete="off" disabled{% if recalled_only %} checked{% endif %}>
                 <span class="ios-switch-slider" aria-hidden="true"></span>
             </span>
         </label>
@@ -516,7 +518,7 @@
         {{ message_row(message) }}
         {% else %}
         <p class="browser-empty-state" role="status">
-            {% if filters.recalled_only %}
+            {% if recalled_only %}
             {{ "No recalled messages match this search." if filters.q else "No recalled messages with saved originals in this conversation." }}
             {% else %}
             No text messages match this search.

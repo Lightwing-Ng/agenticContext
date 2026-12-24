@@ -1,6 +1,6 @@
 """Service orchestration and Flask contract tests.
 
-Code version: v1.8.24-codex.0
+Code version: v1.8.25-codex.0
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ NEW_BLUEPRINT_ENDPOINTS = frozenset(
         "local_resources.browser_wechat_session_csv",
         "local_resources.browser_wechat_account_refresh",
         "local_resources.browser_wechat_key_setup",
+        "local_resources.browser_wechat_live_recalls",
         "local_resources.browser_wechat_live_status",
         "local_resources.browser_wechat_exchange_cancel",
         "local_resources.browser_wechat_exchange_download",
@@ -116,6 +117,8 @@ def test_pre_blueprint_endpoints_remain_buildable_without_dispatching_requests(a
         and rule.endpoint.partition(".")[0] in split_blueprints
     }
     assert len(LEGACY_ENDPOINT_ALIASES) == 93
+    assert NEW_BLUEPRINT_ENDPOINTS <= current_endpoints
+    assert NEW_BLUEPRINT_ENDPOINTS.isdisjoint(LEGACY_ENDPOINT_ALIASES.values())
     assert set(LEGACY_ENDPOINT_ALIASES.values()) == (
         current_endpoints - NEW_BLUEPRINT_ENDPOINTS
     )

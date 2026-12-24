@@ -1,6 +1,6 @@
 """Account recall coverage, private file actions and bounded media publication.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -312,7 +312,8 @@ def test_archive_alias_requires_the_same_file_card_and_scope(event_store, tmp_pa
     retain()
     history = event_store.repository.path
     scope = {"id": SESSION, "account_id": OWNER, "account_key": "account:" + OWNER, "peer_id": PEER}
-    with closing(sqlite3.connect(history)) as db:
+    # ATTACH needs URI support on the parent connection even when SQLite defaults it off.
+    with closing(sqlite3.connect(history.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         timeline = live_timeline(db, history, "main.messages", scope)
         row = dict(db.execute(f"SELECT * FROM {timeline} WHERE text='[App message]'").fetchone())

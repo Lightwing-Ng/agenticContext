@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.9-codex.0
+Code version: v1.58.10-codex.0
 """
 
 from __future__ import annotations
@@ -2757,6 +2757,16 @@ def test_agent_response_pagination_is_immersed_but_keeps_interactive_effects(
         """,
     )
     try:
+        # DOMContentLoaded can precede the first composer ResizeObserver delivery.
+        page.wait_for_function(
+            """() => {
+                const form = document.getElementById("agent_prompt_form");
+                if (!form || document.fonts.status !== "loaded") return false;
+                const height = form.getBoundingClientRect().height;
+                const reserved = form.parentElement.style.getPropertyValue("--agent-composer-height");
+                return height > 0 && Number.parseFloat(reserved) === height;
+            }"""
+        )
         contract = page.evaluate(
             """() => {
                 const pagination = document.querySelector("#agent_response_pagination");

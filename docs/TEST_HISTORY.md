@@ -1,6 +1,6 @@
 # Historical test evidence
 
-Documentation version: `v1.1.0-claude.0`
+Documentation version: `v1.1.1-codex.0`
 
 These dated snapshots preserve the commands, versions, and outcomes observed at the time.
 They are not current runtime requirements or proof that the current checkout passes.
@@ -178,3 +178,18 @@ objects, 81 older than a later commit of their primary), 18 orphaned `.pyc` file
 `test-results/.coverage N` files, an empty `coverage-start` temporary, and 12 `.DS_Store` files.
 None was tracked or open. The final scan found no numbered copies, patch leftovers, recovery
 temporaries, or orphaned caches, and unrelated dirty work was preserved.
+
+## Local test artifact cleanup, 24 Dec 2026
+
+After confirming that Git ignored each file and no process held it open, we moved
+157 generated files (27,625,186 bytes) to the macOS Trash.
+
+- Of 113 Python bytecode files, 101 failed timestamp validation, 10 failed source hash
+  validation, one had no source file, and one duplicated a current pytest cache file.
+- Eight files came from obsolete Ruff versions. Two pytest indexes referenced missing tests.
+- The remaining 34 files were 30 superseded UI test artifacts, three obsolete coverage
+  files, and one broken pointer to a prior quality check.
+
+All 157 files matched their original sizes and SHA-256 hashes after the move. The final
+scan found no remaining cleanup targets or numbered copies. We verified that the move
+preserved all 173 pre-existing changes and kept the recovery manifest outside the repository.
