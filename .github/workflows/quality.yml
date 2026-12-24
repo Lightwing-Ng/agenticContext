@@ -1,4 +1,4 @@
-# Code version: v1.8.4-codex.0
+# Code version: v1.8.5-codex.0
 name: Quality gate
 
 on:
@@ -40,9 +40,6 @@ jobs:
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
-
-      - name: Audit Python dependencies
-        run: python -m scripts.audit_dependencies requirements
 
       - name: Prefer the canonical Ubuntu package mirror
         run: |
@@ -112,9 +109,6 @@ jobs:
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
-
-      - name: Audit Python dependencies
-        run: python -m scripts.audit_dependencies requirements
 
       - name: Install Playwright Chromium
         env:

@@ -1,6 +1,6 @@
 """Prove complete test partitions and fail-closed branch-coverage aggregation.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from __future__ import annotations
@@ -27,20 +27,37 @@ TRUE_ARCS = MODULE_ARCS | {(-1, 2), (2, 3), (3, -1)}
 FALSE_ARCS = MODULE_ARCS | {(-1, 2), (2, 4), (4, -1)}
 
 
+@pytest.fixture
+def workflow_jobs():
+    workflow = (ROOT / ".github/workflows/quality.yml").read_text(encoding="utf-8")
+    return dict(re.findall(
+        r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow,
+    ))
+
+
+@pytest.mark.parametrize("job,launcher", [
+    ("check-shards", "scripts/check.sh"),
+    ("check-windows-shards", "scripts/check.ps1"),
+])
+def test_shards_use_the_local_gate_for_one_installed_environment_audit(workflow_jobs, job, launcher):
+    shard = workflow_jobs[job].replace("\\", "/")
+    assert shard.index("pip install -r requirements.txt") < shard.index(launcher)
+    gate = (ROOT / launcher).read_text(encoding="utf-8")
+    audits = re.findall(r"-m (scripts\.audit_dependencies|pip_audit) (\S+)", shard + gate)
+    assert audits == [("scripts.audit_dependencies", "local")]
+    assert "test-results/pip-audit-*.json" in shard
+
+
 @pytest.mark.parametrize("job,consumer_steps", [
     ("check-shards", ["Run the quality gate"]),
     ("check-windows-shards", [
         "Verify the first Windows browser boundary", "Run the quality gate",
     ]),
 ])
-def test_ci_browser_install_and_consumers_share_a_home_independent_cache(job, consumer_steps):
+def test_ci_browser_install_and_consumers_share_a_home_independent_cache(workflow_jobs, job, consumer_steps):
     """The isolated test HOME must not redirect an installed browser into a missing cache."""
-    workflow = (ROOT / ".github/workflows/quality.yml").read_text(encoding="utf-8")
-    jobs = dict(re.findall(
-        r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow,
-    ))
     steps = dict(re.findall(
-        r"(?ms)^      - name: ([^\n]+)\n(.*?)(?=^      - name: |\Z)", jobs[job],
+        r"(?ms)^      - name: ([^\n]+)\n(.*?)(?=^      - name: |\Z)", workflow_jobs[job],
     ))
     for name in ["Install Playwright Chromium", *consumer_steps]:
         environment = re.search(r"(?m)^        env:\n((?:          [^\n]*\n)+)", steps[name])
