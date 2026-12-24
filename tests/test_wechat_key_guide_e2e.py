@@ -1,6 +1,6 @@
 """The Mac key guide advances only after successful account-scoped checks.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -173,6 +173,9 @@ def test_guide_keeps_footer_actions_visible_and_their_shadows_unclipped(
         _verification_step(page)
         dialog = page.locator(_DIALOG)
         dialog.get_by_text("I already have a database key", exact=True).click()
+        command = dialog.locator("pre")
+        expect(command).to_be_visible()
+        assert command.evaluate("node => getComputedStyle(node).cornerShape") in {"squircle", "superellipse(2)"}
         copy = dialog.get_by_role("button", name="Copy import command", exact=True)
         expect(copy).to_be_in_viewport()
         assert copy.evaluate("""button => {

@@ -1,10 +1,18 @@
 # Shared UI workflow
 
-Documentation version: `v1.4.8-codex.0`
+Documentation version: `v1.4.10-codex.0`
+
+## Live frosted surfaces
+
+Follow [Live frosted surfaces](../../shared_docs/SHARED_UI_LAYOUT_CONTRACT.md#live-frosted-surfaces)
+in layout contract v1.24.1. Paint a filtered parent on a separate layer when its
+popover must sample the page. Use `tests/test_popover_glass_e2e.py` and
+`tests/test_scrollable_table_glass_e2e.py` to verify color transmission and
+loss of fine detail against a control with filtering disabled.
 
 ## Shared spring motion
 
-The central layout contract v1.23.0 delegates finite accelerated motion to
+The central layout contract v1.24.1 delegates finite accelerated motion to
 `../../shared_docs/SHARED_UI_MOTION_CONTRACT.md` v1.0.0. AgenticContext defines the
 shared `--motion-spring-080` CSS sample in `style.css` and resolves its finite
 motion aliases through that one token. The reference spring uses mass 1,
@@ -14,17 +22,21 @@ stiffness 180, damping ratio 0.80, and a 620ms sample interval.
 tokens `resizer.js` samples pointer release velocity and settles only its visual
 handle layer; the split width remains clamped. At a hard edge that handle also
 stretches along the drag axis and compresses across it. Sidebar title and iPhone
-gesture feedback read the computed spring token. Continuous loading rotation,
+gesture feedback read the computed spring token. The collapsing desktop title
+caps its samples at the final rail to keep at least 12px clear of the toggle.
+The toggle retains the complete spring. Continuous loading rotation,
 steady skeleton travel, and Reduced Motion remain separate from finite spring
 travel. Browser acceptance should sample slow and fast releases at both bounds,
 reversal, cancellation, and the resting geometry.
 
 ## Shared pagination range selection
 
-The central layout contract v1.22.3 defines an inclusive range destination as
+The central layout contract v1.24.1 defines an inclusive range destination as
 `clamp(current_page, range_start, range_end)`. Text, Media, and Prompts link
 targets and Agent conversation history buttons apply that rule for pointer and
-keyboard activation. Range labels and five-page grouping remain unchanged.
+keyboard activation. Closed range menus use native `hidden` so keyboard traversal
+skips their options immediately. Escape returns focus to the trigger without
+reopening the menu. The functional number stepper buttons remain accessible.
 
 ## Global notice hit area
 
@@ -45,7 +57,11 @@ existing border-radius values. The token is defined once in `style.css` and reus
 by cards, sidebar, modal, dropdown, table shell and clipped header, notice,
 preview, and small Badge adapters. Circular actions, avatars, status dots, and
 true pill controls retain round geometry. Unsupported browsers keep their
-existing border-radius shape; the radius and layout dimensions do not change.
+existing border-radius shape and layout dimensions. Pseudo-elements that inherit
+a surface radius must inherit its corner shape too. Check these layers with their
+menu open, including the table header with only its top corners rounded.
+`tests/test_workspace_content_grid_e2e.py` scans visible surfaces at 390, 834,
+and 1,512 CSS pixels. `tests/test_popover_glass_e2e.py` checks active menu layers.
 
 ## Shared Circular icon button
 

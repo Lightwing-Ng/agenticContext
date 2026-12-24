@@ -1,4 +1,4 @@
-{# Code version: v1.0.2-codex.0 #}
+{# Code version: v1.0.3-codex.0 #}
 {% from "_wechat_timestamp.html" import wechat_timestamp %}
 {% set room = notice_page.conversation if notice_page else none %}
 {% set title = 'Departures and recalls' if room and room.kind == 'group' else 'Recalled messages' if room else 'Conversation notices' %}
@@ -10,7 +10,7 @@
     <meta name="robots" content="noindex, nofollow">
     <title>{{ title }}{% if room %} · {{ room.title }}{% endif %} · Local resources</title>
     <script src="{{ url_for('static', filename='theme-mode.js', v='theme-mode-v1.0.0-codex.1') }}"></script>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version ~ '-style-v2.162.4-codex.0') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version ~ '-style-v2.162.7-codex.0') }}">
     <style>
         .notice-history { position: relative; height: 100%; overflow: auto; }
         .notice-history > article { max-width: 56rem; margin: 0 auto; padding: 1rem clamp(1rem, 4vw, 3rem); overflow-wrap: anywhere; }

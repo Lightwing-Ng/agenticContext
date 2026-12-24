@@ -1,6 +1,6 @@
 """Paint WeChat page feedback before delayed document navigation completes.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -267,5 +267,25 @@ def test_wechat_pagination_preserves_native_link_actions(
             native_action,
         )
         assert result == {"intercepted": False, "hidden": True}
+    finally:
+        context.close()
+
+
+def test_escape_restores_trigger_focus_and_removes_ranges_from_tab_order(
+    disposable_browser, wechat_pagination_server,
+):
+    context, page = _open_pagination(disposable_browser, wechat_pagination_server)
+    try:
+        trigger = page.get_by_role("button", name="Show earlier messages")
+        menu = page.locator("[data-pagination-range-menu]")
+        expect(menu).to_have_js_property("hidden", True)
+        trigger.press("ArrowDown")
+        expect(menu.get_by_role("menuitem").first).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(trigger).to_be_focused()
+        expect(trigger).to_have_attribute("aria-expanded", "false")
+        expect(menu).to_have_js_property("hidden", True)
+        page.keyboard.press("Tab")
+        assert not menu.evaluate("node => node.contains(document.activeElement)")
     finally:
         context.close()

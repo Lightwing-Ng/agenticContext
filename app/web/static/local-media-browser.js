@@ -1,4 +1,4 @@
-/* Code version: v1.45.1-codex.0 */
+/* Code version: v1.45.2-codex.0 */
 
 (function initializeLocalMediaBrowser() {
     "use strict";
@@ -936,7 +936,10 @@
         const { trigger, menu } = paginationRangeElements(picker);
         picker.classList.toggle("is-open", shouldOpen);
         trigger?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
-        menu?.setAttribute("aria-hidden", shouldOpen ? "false" : "true");
+        if (menu) {
+            menu.hidden = !shouldOpen;
+            menu.setAttribute("aria-hidden", String(!shouldOpen));
+        }
         if (!shouldOpen) {
             menu?.classList.remove("is-below");
             menu?.classList.remove("is-scrollable");
@@ -948,6 +951,7 @@
             if (otherPicker !== picker) setPaginationRangePickerOpen(otherPicker, false);
         });
         window.requestAnimationFrame(() => {
+            if (menu?.hidden) return;
             positionPaginationRangeMenu(picker);
             if (focusFirst) {
                 menu?.querySelector(".browser-pagination-range-option")?.focus();
@@ -1031,8 +1035,9 @@
             if (!openPicker) return;
             event.preventDefault();
             pinnedPaginationRangePicker = null;
+            // Focus first because focusin also opens a range picker.
+            paginationRangeElements(openPicker).trigger?.focus({ preventScroll: true });
             setPaginationRangePickerOpen(openPicker, false);
-            paginationRangeElements(openPicker).trigger?.focus();
         });
         window.addEventListener("resize", () => {
             paginationRangePickers.forEach(positionPaginationRangeMenu);

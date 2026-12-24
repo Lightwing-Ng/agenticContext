@@ -1,6 +1,6 @@
 """Check real table rows pass behind a single fixed or sticky glass header.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ def _assert_header_paint(page: Page, header: Locator) -> None:
         const rows = table.tBodies[0];
         // Keep the first row intact for the live column measurement controller.
         const cell = rows.insertRow(1).insertCell();
+        cell.id = 'glass_probe';
         cell.colSpan = rows.rows[0].cells.length;
         cell.style.height = scroll.clientHeight + 2 * header.offsetHeight + 'px';
         cell.style.background = background;
@@ -77,7 +78,7 @@ def _assert_header_paint(page: Page, header: Locator) -> None:
     assert metrics["filter"] == "blur(12px)", metrics
     assert metrics["background"] != "none", metrics
     assert set(metrics["cells"]) == {"none"}, metrics
-    assert_frosted_glass(page, header, metrics["clip"])
+    assert_frosted_glass(page, header, metrics["clip"], pattern=page.locator("#glass_probe"))
 
 
 def _check_split_table(page: Page, url: str, selector: str) -> None:

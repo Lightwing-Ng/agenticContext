@@ -1,4 +1,4 @@
-/* Code version: v3.74.5-codex.0 */
+/* Code version: v3.74.6-codex.0 */
 
 (() => {
     const BOOTSTRAPPED_SOURCE_PLATFORMS = new Set(["chatgpt", "gemini", "grok", "claude"]);
@@ -4938,7 +4938,10 @@
         const {trigger, menu} = agentPaginationRangeElements(picker);
         picker.classList.toggle("is-open", shouldOpen);
         trigger?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
-        menu?.setAttribute("aria-hidden", shouldOpen ? "false" : "true");
+        if (menu) {
+            menu.hidden = !shouldOpen;
+            menu.setAttribute("aria-hidden", String(!shouldOpen));
+        }
         if (!shouldOpen) {
             menu?.classList.remove("is-below", "is-scrollable");
             menu?.style.removeProperty("--pagination-range-menu-shift-x");
@@ -4949,6 +4952,7 @@
             if (otherPicker !== picker) setAgentPaginationRangePickerOpen(otherPicker, false);
         });
         window.requestAnimationFrame(() => {
+            if (menu?.hidden) return;
             positionAgentPaginationRangeMenu(picker);
             if (focusFirst) menu?.querySelector(".browser-pagination-range-option")?.focus();
         });
@@ -5072,6 +5076,7 @@
         menu.setAttribute("role", "menu");
         menu.setAttribute("aria-label", `${direction[0].toUpperCase()}${direction.slice(1)} conversation pages`);
         menu.setAttribute("aria-hidden", "true");
+        menu.hidden = true;
         menu.dataset.paginationRangeMenu = "";
         const grid = document.createElement("span");
         grid.className = "browser-pagination-range-grid";

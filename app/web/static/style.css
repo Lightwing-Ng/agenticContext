@@ -1,4 +1,4 @@
-/* Code version: v2.162.4-codex.0 */
+/* Code version: v2.162.7-codex.0 */
 /*
  * Standalone faces are extracted from the approved TTC by scripts/build_web_fonts.py.
  * Collection URL fragments are not reliable face selectors in Chromium.
@@ -1564,6 +1564,7 @@ h2 {
     inset: 0;
     z-index: -1;
     border-radius: inherit;
+    corner-shape: inherit;
     background: transparent;
     pointer-events: none;
     backdrop-filter: var(--frosted-glass-blur);
@@ -3567,6 +3568,7 @@ a.ghost-link[href$="/settings"] {
 
 /* The tooltip and range menu must sample the page outside their parent controls. */
 .sidebar-dock::after,
+.browser-view-dock::after,
 .browser-pagination:has(.browser-pagination-range-picker.is-open)::before {
     content: "";
     position: absolute;
@@ -7029,7 +7031,7 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
         --theme-accent-caution: #f4c542;
         --theme-accent-negative: #ef4444;
         --theme-shadow: 0 24px 80px rgba(17, 24, 39, 0.10);
-        --theme-glass-highlight: rgba(255, 255, 255, 0.08);
+        --theme-glass-highlight: rgba(255, 255, 255, 0.02);
         --theme-color-white-adaptive: #f8fafc;
         --theme-glass-surface-background-soft: rgba(255, 255, 255, 0.04);
         --theme-glass-surface-background: rgba(255, 255, 255, 0.06);
@@ -7066,7 +7068,7 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
     --theme-accent-caution: #f4c542;
     --theme-accent-negative: #ef4444;
     --theme-shadow: 0 24px 80px rgba(17, 24, 39, 0.10);
-    --theme-glass-highlight: rgba(255, 255, 255, 0.08);
+    --theme-glass-highlight: rgba(255, 255, 255, 0.02);
     --theme-color-white-adaptive: #f8fafc;
     --theme-glass-surface-background-soft: rgba(255, 255, 255, 0.04);
     --theme-glass-surface-background: rgba(255, 255, 255, 0.06);
@@ -7278,9 +7280,9 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
     letter-spacing: 0;
 }
 
-.segmented-control-option:has(input:focus-visible) span,
-.range-mode-option:has(input:focus-visible) span {
-    outline: 2px solid var(--accent-focus-ring);
+.segmented-control-option:has(input:focus-visible) > span,
+.range-mode-option:has(input:focus-visible) > span {
+    outline: 3px solid color-mix(in srgb, var(--theme-accent-primary) 78%, transparent);
     outline-offset: 2px;
 }
 
@@ -9460,6 +9462,24 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     transform: none;
 }
 
+/* Blur the control separately so the tooltip can sample outside its bounds. */
+.browser-session-control-button:has(> .browser-session-control-tooltip) {
+    isolation: isolate;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+.browser-session-control-button:has(> .browser-session-control-tooltip)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
+    pointer-events: none;
+}
+
 .browser-session-control-tooltip {
     position: absolute;
     z-index: var(--layer-global-popover);
@@ -9555,10 +9575,7 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     padding: 6px;
     border: var(--frosted-glass-border);
     border-radius: var(--radius-pill);
-    background: var(--frosted-glass-background);
     box-shadow: var(--frosted-glass-shadow);
-    backdrop-filter: var(--frosted-glass-blur);
-    -webkit-backdrop-filter: var(--frosted-glass-blur);
     isolation: isolate;
 }
 

@@ -1,6 +1,6 @@
 """Regression tests for synchronized sibling-project color tokens.
 
-Code version: v1.90.4-codex.0
+Code version: v1.90.5-codex.0
 """
 
 import hashlib
@@ -607,8 +607,21 @@ def test_light_color_tokens_match_the_sibling_theme() -> None:
         assert token in stylesheet
 
 def test_dark_color_tokens_match_the_sibling_theme() -> None:
-    """Keep the dark palette aligned with antigravity/config.toml."""
+    """Keep the dark palette aligned with Worthward's config.toml."""
     stylesheet = _stylesheet()
+    for selector in (
+        ':root:not([data-theme-override="light"])',
+        ':root[data-theme-override="dark"]',
+        ':root[data-style-token-reference-skin]:not([data-theme-override="light"])',
+    ):
+        rules = re.findall(re.escape(selector) + r"\s*\{([^{}]+)\}", stylesheet)
+        assert rules
+        highlights = [
+            value.strip()
+            for rule in rules
+            for value in re.findall(r"--theme-glass-highlight:([^;]+);", rule)
+        ]
+        assert highlights == ["rgba(255, 255, 255, 0.02)"]
 
     expected_tokens = (
         "--theme-background: #0b0c0c;",

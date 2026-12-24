@@ -1,6 +1,6 @@
 """Production and catalog segmented controls share their complete visual contract.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import pytest
@@ -78,6 +78,9 @@ def test_long_labels_scroll_without_losing_disabled_slots_or_active_pill(
         page.locator("#long_a").focus()
         page.locator("#long_a").press("ArrowRight")
         expect(page.locator("#long_c")).to_be_checked()
+        expect(page.locator("#long_c + span")).to_have_css("outline-width", "3px")
+        expect(page.locator("#long_c + span")).to_have_css("outline-style", "solid")
+        expect(page.locator("#long_a + span")).to_have_css("outline-style", "none")
         expect(control).to_have_attribute("data-segmented-active-index", "2")
         assert control.evaluate(
             """shell => {

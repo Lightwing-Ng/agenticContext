@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.10-codex.0
+Code version: v1.58.11-codex.0
 """
 
 from __future__ import annotations
@@ -1984,40 +1984,48 @@ def test_sidebar_gel_motion_is_content_only_across_product_surfaces(
                         || !(title instanceof HTMLElement)) return null;
 
                     const frames = [];
-                    const startedAt = performance.now();
                     toggle.click();
-                    await new Promise(resolve => {
-                        const sample = () => {
-                            const transform = getComputedStyle(content).transform;
-                            const matrix = transform === "none"
-                                ? new DOMMatrixReadOnly()
-                                : new DOMMatrixReadOnly(transform);
-                            const contentRect = content.getBoundingClientRect();
-                            const titleRect = title.getBoundingClientRect();
-                            const toggleRect = toggle.getBoundingClientRect();
-                            frames.push({
-                                animationNames: content.getAnimations()
-                                    .map(animation => animation.animationName || ""),
-                                className: shell.className,
-                                contentGap: contentRect.top - titleRect.bottom,
-                                documentOverflow: Math.max(
-                                    document.documentElement.scrollWidth,
-                                    document.body.scrollWidth,
-                                ) - document.documentElement.clientWidth,
-                                offsetWidth: content.offsetWidth,
-                                scaleX: matrix.a,
-                                scaleY: matrix.d,
-                                titleToggleGap: titleRect.left - toggleRect.right,
-                                translateX: matrix.e,
-                            });
-                            if (performance.now() - startedAt >= 760) {
-                                resolve();
-                                return;
-                            }
-                            requestAnimationFrame(sample);
-                        };
-                        requestAnimationFrame(sample);
-                    });
+                    const sample = () => {
+                        const transform = getComputedStyle(content).transform;
+                        const matrix = transform === "none"
+                            ? new DOMMatrixReadOnly()
+                            : new DOMMatrixReadOnly(transform);
+                        const contentRect = content.getBoundingClientRect();
+                        const titleRect = title.getBoundingClientRect();
+                        const toggleRect = toggle.getBoundingClientRect();
+                        frames.push({
+                            animationNames: content.getAnimations()
+                                .map(animation => animation.animationName || ""),
+                            className: shell.className,
+                            contentGap: contentRect.top - titleRect.bottom,
+                            documentOverflow: Math.max(
+                                document.documentElement.scrollWidth,
+                                document.body.scrollWidth,
+                            ) - document.documentElement.clientWidth,
+                            offsetWidth: content.offsetWidth,
+                            scaleX: matrix.a,
+                            scaleY: matrix.d,
+                            titleToggleGap: titleRect.left - toggleRect.right,
+                            translateX: matrix.e,
+                        });
+                    };
+                    // Sample every spring stop before live playback. A busy renderer can
+                    // otherwise skip the short peak of the content deformation.
+                    const animations = [
+                        ...content.getAnimations(), ...title.getAnimations(), ...toggle.getAnimations(),
+                    ];
+                    for (let i = 0; i <= 32; i++) {
+                        for (const animation of animations) {
+                            animation.currentTime = animation.effect.getTiming().duration * i / 32;
+                        }
+                        sample();
+                    }
+                    for (const animation of animations) animation.currentTime = 0;
+                    const startedAt = performance.now();
+                    while (performance.now() - startedAt < 760) {
+                        await new Promise(resolve => requestAnimationFrame(resolve));
+                        sample();
+                    }
                     const finalRect = content.getBoundingClientRect();
                     return {
                         finalAnimationNames: content.getAnimations()
@@ -2050,7 +2058,7 @@ def test_sidebar_gel_motion_is_content_only_across_product_surfaces(
         assert max(abs(frame["scaleY"] - 1) for frame in closing["frames"]) > 0.01
         assert max(frame["documentOverflow"] for frame in closing["frames"]) <= 1
         assert min(frame["contentGap"] for frame in closing["frames"]) >= 0
-        assert min(frame["titleToggleGap"] for frame in closing["frames"]) >= 11.5
+        assert min(frame["titleToggleGap"] for frame in closing["frames"]) >= 12 - 0.01
         assert (
             max(frame["offsetWidth"] for frame in closing["frames"])
             - min(frame["offsetWidth"] for frame in closing["frames"])
@@ -2070,7 +2078,7 @@ def test_sidebar_gel_motion_is_content_only_across_product_surfaces(
         )
         assert max(frame["documentOverflow"] for frame in opening["frames"]) <= 1
         assert min(frame["contentGap"] for frame in opening["frames"]) >= 0
-        assert min(frame["titleToggleGap"] for frame in opening["frames"]) >= 11.5
+        assert min(frame["titleToggleGap"] for frame in opening["frames"]) >= 12 - 0.01
         assert "is-sidebar-animating" not in opening["finalClassName"]
         assert opening["finalTransform"] == "none"
         for key in ("left", "top", "width"):

@@ -1,4 +1,4 @@
-{# Code version: v1.9.0-codex.0 #}
+{# Code version: v1.9.1-codex.0 #}
 {% macro render_browser_pagination(page, aria_label, view, filters, range_unit="pages", read_preview=false) %}
 {% set is_zhihu_text = view == "text" and filters.source == "zhihu" %}
 {% set is_wechat_text = view == "text" and filters.source == "wechat" %}
@@ -39,6 +39,7 @@
             role="menu"
             aria-label="{{ range_direction|capitalize }} {{ range_unit }}"
             aria-hidden="true"
+            hidden
             data-pagination-range-menu
         >
             <span class="browser-pagination-range-grid">
