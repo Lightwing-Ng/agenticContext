@@ -1,6 +1,6 @@
 """Account recall coverage, private file actions and bounded media publication.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from flask import Blueprint, Flask
 import pytest
 
+from app.core import wechat_live_recalls as recalls
 from app.core.wechat_history_browser import query_wechat_history
 from app.core.wechat_live_media import LiveMediaRetention
 from app.core.wechat_live_receipts import retained_card
@@ -68,6 +69,46 @@ def test_summary_is_local_private_and_partitioned(tmp_path):
         placeholders=1, unmatched=1, notices=4, paired=2, started_at=samples.NOW,
         shards=1, gap_records=0, affected_shards=0, last_gap_at=None, undated_gaps=0,
     )
+
+
+@pytest.mark.parametrize("notice_count", [1, 3])
+def test_recall_deadline_discards_partial_counts_and_allows_retry(tmp_path, monkeypatch, notice_count):
+    with closing(LiveStore(tmp_path)) as store:
+        store.publish(OWNER, samples.SHARD, {"frame": 1}, [
+            samples._notice(server_id=str(127 + n)) for n in range(notice_count)
+        ])
+    client = _client(tmp_path)
+    query = {"account_id": OWNER}
+    outcome = recalls._outcome
+    processed = 0
+
+    def slow_outcome(*args, owner):
+        nonlocal processed
+        processed += 1
+        return outcome(*args, owner=owner)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recalls, "monotonic", lambda: processed * 2.0)
+        patch.setattr(recalls, "_outcome", slow_outcome)
+        response = client.get(ENDPOINT, query_string=query)
+    assert processed == 1
+    assert response.status_code == 503 and response.cache_control.no_store
+    assert response.json == {"error": "Recall statistics are temporarily unavailable."}
+    assert client.get(ENDPOINT, query_string=query).json["summary"]["notices"] == notice_count
+
+
+def test_recall_budget_interrupts_sqlite_before_the_first_notice(tmp_path, monkeypatch):
+    with closing(LiveStore(tmp_path)) as store:
+        store.publish(OWNER, samples.SHARD, {"frame": 1}, [])
+        with closing(sqlite3.connect(store.path)) as db, db:
+            db.executemany(
+                "INSERT INTO gap_history VALUES(?, ?, ?, NULL)",
+                ((OWNER, samples.SHARD, str(n)) for n in range(2_000)),
+            )
+    clock = iter([0.0])
+    monkeypatch.setattr(recalls, "monotonic", lambda: next(clock, 2.0))
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        live_recall_summary(tmp_path, OWNER)
 
 
 def test_legacy_gaps_have_no_invented_time_and_replay_is_atomic(tmp_path):

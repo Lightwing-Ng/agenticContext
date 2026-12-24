@@ -1,6 +1,6 @@
 """Verify Live recall coverage on the selected account without a native listener.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +30,9 @@ def test_live_recall_coverage_is_scoped_responsive_and_honest(disposable_browser
 
     def status(route):
         observed.append(parse_qs(urlsplit(route.request.url).query))
+        if len(observed) == 2:
+            route.fulfill(status=503, json={"error": "Recall statistics are temporarily unavailable."})
+            return
         route.fulfill(json={"summary": summary})
 
     page.route("**/api/browser/wechat/live/recalls?*", status)
@@ -51,8 +54,14 @@ def test_live_recall_coverage_is_scoped_responsive_and_honest(disposable_browser
         expect(panel.locator("[data-recall-gaps]")).to_contain_text("Older records lack exact times")
         assert panel.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1")
         assert panel.locator("[role=region]").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        expect(panel.locator("summary")).to_contain_text("Statistics unavailable")
+        expect(panel.locator("[data-recall-count=texts]")).to_have_text("—")
+        expect(panel.locator("[data-recall-warning]")).to_be_hidden()
+        expect(panel.locator("[data-recall-coverage]")).to_contain_text("Retrying shortly")
         summary.update(gap_records=0, affected_shards=0, undated_gaps=0, last_gap_at=None)
         page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        expect(panel.locator("[data-recall-count=texts]")).to_have_text("2,500")
         expect(panel.locator("[data-recall-warning]")).to_be_hidden()
         expect(panel.locator("[data-recall-gaps]")).to_contain_text("No gaps recorded")
     finally:
