@@ -4,7 +4,7 @@ Every ``/api/iphone/*`` request is fulfilled in the browser, so these checks nev
 the iPhone runtime, start a process, or contact a device. The test server keeps external
 Agent operations disabled; the mocked status endpoint is what enables the page.
 
-Code version: v1.1.3-codex.0
+Code version: v1.1.4-codex.0
 """
 
 from __future__ import annotations
@@ -219,7 +219,9 @@ def test_agent_modes_nav_offers_iphone_and_navigates_from_jurors(
         expect(nav.locator('a[aria-current="page"]')).to_have_text("Jurors")
         assert api.calls == []
 
-        page.get_by_role("radio", name="iPhone", exact=True).click()
+        # The server-rendered heading can appear before the first status request.
+        with page.expect_response(f"{sidebar_server_url}/api/iphone/status"):
+            page.get_by_role("radio", name="iPhone", exact=True).click()
         expect(page).to_have_url(f"{sidebar_server_url}/iphone")
         expect(nav.locator("a")).to_have_text(MODE_LABELS)
         expect(nav.locator('a[aria-current="page"]')).to_have_text("iPhone")
