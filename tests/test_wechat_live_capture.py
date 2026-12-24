@@ -1,13 +1,13 @@
 """Verify the native file notification, commit reader, and durable sink together.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import json
-import select
+import selectors
 import sqlite3
 import sys
 from threading import Event
@@ -85,7 +85,7 @@ def test_shard_health_recovers_from_transient_writes_without_masking_failures(tm
     monkeypatch.setattr(monitor, "monotonic", lambda: clock)
     monkeypatch.setattr(monitor, "KeyRegistry", lambda: registry)
     monkeypatch.setattr(monitor._SessionRoutes, "current", lambda self: {})
-    monkeypatch.setattr(monitor.select, "kqueue", lambda: SimpleNamespace(close=lambda: None), raising=False)
+    monkeypatch.setattr(monitor, "select", SimpleNamespace(kqueue=selectors.DefaultSelector))
     monkeypatch.setattr(monitor, "_Vnodes", lambda *_: watcher)
     monkeypatch.setattr(LiveShard, "read_changes", read_changes)
     with closing(LiveStore(tmp_path)) as store:
@@ -182,14 +182,18 @@ def listener(native, tmp_path, monkeypatch, listener_store):
     capture, scope, registry = _configured_capture([ref, other], tmp_path, monkeypatch)
 
     def watcher(queue, reader):
+        # The full suite can assign a socket above select()'s descriptor limit.
+        # LiveCapture closes the selector with the rest of the watch resources.
+        queue.register(reader, selectors.EVENT_READ)
+
         def wait(timeout):
-            if select.select([reader], [], [], timeout)[0]:
+            if queue.select(timeout):
                 reader.recv(4096)
             return set()
         return SimpleNamespace(bind=lambda paths: set(), close=lambda: None, wait=wait)
 
     monkeypatch.setattr(monitor, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(monitor.select, "kqueue", lambda: SimpleNamespace(close=lambda: None), raising=False)
+    monkeypatch.setattr(monitor, "select", SimpleNamespace(kqueue=selectors.DefaultSelector))
     monkeypatch.setattr(monitor, "_Vnodes", watcher)
     capture.start()
     try:

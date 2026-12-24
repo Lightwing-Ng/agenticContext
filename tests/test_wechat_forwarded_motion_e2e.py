@@ -1,6 +1,6 @@
 """Forwarded disclosures reuse measured springs without losing native interaction.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ from playwright.sync_api import expect
 from tests import test_wechat_forwarded_e2e as forwarded_fixtures
 from tests import test_wechat_nested_forwarded_e2e as nested_fixtures
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = forwarded_fixtures.disposable_browser
 forwarded_server = forwarded_fixtures.forwarded_server

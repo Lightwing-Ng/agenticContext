@@ -1,6 +1,6 @@
 """Verified HTML forwarded quotes retain literal envelopes and shared geometry.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from tests import test_sidebar_e2e
 from tests.test_wechat_contacts import _make_forwarded_html_store
 from tests.wechat_browser_markup import get_verified_browser_page
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 TITLE = "Source forwarding title"

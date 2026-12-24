@@ -1,6 +1,6 @@
 """Message cards share provenance activation without taking over text or actions.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from tests import test_wechat_contact_analysis_e2e as contact_fixtures
 from tests import test_wechat_forwarded_e2e as forwarded_fixtures
 from tests import test_wechat_sender_runs_e2e as sender_fixtures
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = sender_fixtures.disposable_browser
 sender_run_server = sender_fixtures.sender_run_server

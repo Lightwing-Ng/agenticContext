@@ -1,6 +1,6 @@
 """Localized payment cards share bubble geometry without activating payment links.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from tests import test_sidebar_e2e
 from tests import test_wechat_payment_presentation as payment_cases
 from tests.test_wechat_payment_presentation import payment_fixture
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 PAYMENT_SYMBOLS = {

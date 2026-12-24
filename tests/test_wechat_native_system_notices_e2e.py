@@ -1,6 +1,6 @@
 """Known system clocks keep their rail; untimed HTML notices stay compact.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ from tests import test_sidebar_e2e
 from tests.test_wechat_archive import make_archive
 from tests.test_wechat_system_notices_e2e import _assert_source_csv, _notice_geometry
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 RAW_TEXTS = (

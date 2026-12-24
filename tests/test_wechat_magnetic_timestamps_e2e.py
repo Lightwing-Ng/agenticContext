@@ -1,6 +1,6 @@
 """Timestamp rails settle in complete containment or complete separation.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from tests.test_wechat_disclosure_e2e import (
     _sample_motion,
 )
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = senders.disposable_browser
 sender_run_server = senders.sender_run_server

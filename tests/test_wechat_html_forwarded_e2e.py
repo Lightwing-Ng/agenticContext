@@ -1,6 +1,6 @@
 """Published HTML forwarding reuses the collapsed transcript and message rows.
 
-Code version: v1.3.3-codex.0
+Code version: v1.3.4-codex.0
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ from tests import test_sidebar_e2e
 from tests.test_wechat_contacts import _make_forwarded_html_store, insert_contact
 from tests.wechat_browser_markup import reload_browser_after_verification
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 VIEWER_NAME = "Canonical original participant"

@@ -1,6 +1,6 @@
 """Quoted and nested forwards reuse one compact transcript across viewports.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from threading import Thread
@@ -22,6 +22,8 @@ from app.web.config_store import SavedConfigStore
 from tests import test_sidebar_e2e
 from tests.test_wechat_reconcile import merge, record, source
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 

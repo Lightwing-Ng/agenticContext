@@ -1,6 +1,6 @@
 """Nested transcript cards preserve one outer clock rail and literal source text.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ from tests import test_wechat_forwarded_contact_analysis as html_fixtures
 from tests.test_wechat_reconcile import merge, record, source
 from tests.test_wechat_html_forwarded import _macro_message
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 forwarded_activity_store = html_fixtures.forwarded_activity_store

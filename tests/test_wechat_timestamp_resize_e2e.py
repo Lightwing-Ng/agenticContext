@@ -1,6 +1,6 @@
 """Keep nested source clocks on one outer rail after repeated viewport changes.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import json
@@ -10,6 +10,8 @@ from playwright.sync_api import expect
 
 from tests import test_wechat_nested_forwarded_e2e as fixtures
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = fixtures.disposable_browser
 forwarded_activity_store = fixtures.forwarded_activity_store

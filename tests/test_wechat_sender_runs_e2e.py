@@ -1,6 +1,6 @@
 """Consecutive native senders retain clocks and actions while reclaiming headers.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ from tests import test_sidebar_e2e
 from tests.test_wechat_archive import make_archive
 from tests.test_wechat_native_system_notices_e2e import _assert_bubble_effects
 
+
+pytestmark = pytest.mark.usefixtures("wechat_archive_without_key_setup")
 
 disposable_browser = test_sidebar_e2e.disposable_browser
 OWNER = "wxid_account_a"
