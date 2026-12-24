@@ -1,4 +1,4 @@
-/* Code version: v1.31.1-codex.0 */
+/* Code version: v1.31.2-codex.0 */
 
 (function initializeSidebar() {
     "use strict";
@@ -20,6 +20,10 @@
     const reducedMotionMedia = window.matchMedia("(prefers-reduced-motion: reduce)");
     const springEasing = getComputedStyle(document.documentElement)
         .getPropertyValue("--motion-spring-080").trim() || "linear";
+    // The title must stay on its side of the collapsed rail even during spring overshoot.
+    const titleEasing = springEasing.startsWith("linear(")
+        ? `linear(${springEasing.slice(7, -1).split(",").map(stop => Math.min(1, Number(stop))).join(", ")})`
+        : "linear";
     const sidebarGelAnimationNames = new Set([
         "workspace-sidebar-gel-open",
         "workspace-sidebar-gel-close",
@@ -266,7 +270,7 @@
                 ],
                 {
                     duration: sidebarMotionDurationMs,
-                    easing: springEasing,
+                    easing: titleEasing,
                     fill: "both",
                 },
             );

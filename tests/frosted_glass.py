@@ -1,6 +1,6 @@
 """Measure color transmission and fine detail on a painted glass surface.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -37,25 +37,37 @@ def _contrast(png: bytes) -> tuple[float, float]:
     return sum(colors) / len(colors), median(stripes)
 
 
-def assert_frosted_glass(page: Page, surface: Locator, clip: dict | None = None) -> None:
+def assert_frosted_glass(
+    page: Page, surface: Locator, clip: dict | None = None, *,
+    pattern: Locator | None = None, pseudo_selector: str | None = None,
+) -> None:
     """Place STRIPED_BACKGROUND behind the visible clip before calling this check."""
     clip = clip or surface.bounding_box()
     assert clip
     color, detail = _contrast(page.screenshot(clip=clip, scale="css"))
-    original = surface.evaluate("""node => {
-        const original = node.getAttribute('style');
-        node.style.setProperty('transition', 'none', 'important');
-        node.style.setProperty('backdrop-filter', 'none', 'important');
-        node.style.setProperty('-webkit-backdrop-filter', 'none', 'important');
-        return original;
-    }""")
-    try:
-        _, sharp = _contrast(page.screenshot(clip=clip, scale="css"))
-    finally:
-        surface.evaluate("""(node, original) => {
-            if (original === null) node.removeAttribute('style');
-            else node.setAttribute('style', original);
-        }""", original)
+    if pattern:
+        pattern.evaluate("(node, bg) => node.style.backgroundImage = bg", STRIPED_BACKGROUND.replace("90deg", "270deg"))
+        reversed_color, _ = _contrast(page.screenshot(clip=clip, scale="css"))
+        assert reversed_color < -10, (color, reversed_color)
+        pattern.evaluate("(node, bg) => node.style.backgroundImage = bg", STRIPED_BACKGROUND)
+    if pseudo_selector:
+        style = pseudo_selector + " {backdrop-filter:none!important; -webkit-backdrop-filter:none!important}"
+        _, sharp = _contrast(page.screenshot(clip=clip, scale="css", style=style))
+    else:
+        original = surface.evaluate("""node => {
+            const original = node.getAttribute('style');
+            node.style.setProperty('transition', 'none', 'important');
+            node.style.setProperty('backdrop-filter', 'none', 'important');
+            node.style.setProperty('-webkit-backdrop-filter', 'none', 'important');
+            return original;
+        }""")
+        try:
+            _, sharp = _contrast(page.screenshot(clip=clip, scale="css"))
+        finally:
+            surface.evaluate("""(node, original) => {
+                if (original === null) node.removeAttribute('style');
+                else node.setAttribute('style', original);
+            }""", original)
     metrics = {"transmitted": color, "blurred": detail, "unblurred": sharp}
     assert sharp > 20, metrics
     assert color > 10, metrics

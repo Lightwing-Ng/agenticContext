@@ -1,4 +1,4 @@
-/* Code version: v1.0.3-codex.0 */
+/* Code version: v1.0.4-codex.0 */
 /* This product adapter keeps the shared Workspace modal material and controls. */
 .wechat-key-guide-entry {
     margin-block: 8px;
@@ -81,6 +81,7 @@
     overflow-wrap: anywhere;
     border: var(--glass-chip-border);
     border-radius: var(--radius-panel);
+    corner-shape: var(--corner-shape-continuous);
     background: var(--glass-surface-background-soft);
 }
 

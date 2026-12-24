@@ -1,6 +1,6 @@
 """Rendered coverage for the shared twelve-track workspace grid.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import pytest
@@ -115,11 +115,12 @@ def test_beta_textarea_uses_continuous_corner_shape(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("width", (390, 834, 1_512))
 def test_visible_painted_rounded_surfaces_use_continuous_corners(
-    disposable_browser: Browser, sidebar_server_url: str
+    disposable_browser: Browser, sidebar_server_url: str, width: int
 ) -> None:
     context = disposable_browser.new_context(
-        viewport={"width": 834, "height": 982}, color_scheme="dark"
+        viewport={"width": width, "height": 982}, color_scheme="dark", reduced_motion="reduce"
     )
     page = context.new_page()
     failures: dict[str, list[dict[str, str]]] = {}

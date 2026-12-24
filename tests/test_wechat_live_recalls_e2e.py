@@ -1,6 +1,6 @@
 """Verify Live recall coverage on the selected account without a native listener.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from urllib.parse import parse_qs, urlsplit
@@ -43,7 +43,9 @@ def test_live_recall_coverage_is_scoped_responsive_and_honest(disposable_browser
         expect(panel).to_be_visible()
         assert observed == [{"account_id": ["wxid_account_a"]}]
         expect(panel.locator("summary")).to_contain_text("3,600 of 4,100 matched")
-        expect(panel.get_by_text("Possible gaps", exact=True)).to_be_visible()
+        warning = panel.get_by_text("Possible gaps", exact=True)
+        expect(warning).to_be_visible()
+        assert warning.evaluate("node => getComputedStyle(node).cornerShape") in {"squircle", "superellipse(2)"}
         panel.locator("summary").press("Enter")
         expect(panel.locator("[data-recall-count=texts]")).to_have_text("2,500")
         expect(panel.locator("[data-recall-gaps]")).to_contain_text("Older records lack exact times")

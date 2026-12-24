@@ -1,4 +1,4 @@
-/* Code version: v1.32.1-codex.0 */
+/* Code version: v1.32.2-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -142,6 +142,7 @@
     margin-inline-start: 6px;
     padding: 2px 7px;
     border-radius: var(--radius-soft);
+    corner-shape: var(--corner-shape-continuous);
     background: var(--theme-warning-translucent);
     color: var(--theme-warning-text);
     white-space: nowrap;
@@ -368,6 +369,17 @@
 .wechat-read-bubble:nth-child(even) .wechat-read-line:last-child { --wechat-read-line-width: 9em; }
 .wechat-account-label,
 .wechat-source-label { display: block; overflow-wrap: anywhere; }
+/* One stationary backdrop keeps the separate shadow track and scrolling text sharp. */
+.wechat-resources > [data-browser-chat-pane]::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
+}
+
 .wechat-message-list { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .wechat-message-row { position: relative; min-width: 0; }
 
