@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.9.0-codex.0
+# Code version: v1.9.1-codex.0
 
 set -euo pipefail
 
@@ -33,7 +33,7 @@ echo "Quality gate configuration: Python=$PYTHON_BIN, branch coverage minimum=${
 echo "[1/6] Python environment checks"
 "$PYTHON_BIN" scripts/check_python_requirements.py quality requirements.txt
 "$PYTHON_BIN" -m pip check
-"$PYTHON_BIN" -m pip_audit --local --progress-spinner off
+"$PYTHON_BIN" -m scripts.audit_dependencies local
 
 echo "[2/6] Python static checks"
 "$PYTHON_BIN" -m ruff check main.py app tests scripts
