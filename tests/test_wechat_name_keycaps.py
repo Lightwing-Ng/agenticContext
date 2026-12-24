@@ -1,6 +1,6 @@
 """Visible WeChat names repair reversed keycaps without changing source strings.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -145,6 +145,7 @@ def test_complete_template_repairs_primary_quote_and_nested_forward_names_only(q
     rendered = _environment().get_template("_wechat_browser.html").render(text_page=page)
     parsed = _RenderedNames()
     parsed.feed(rendered)
+    assert "data-wechat-recalled-only" not in rendered
     assert parsed.parts["wechat-speaker"] == ["Viewer 2" + STANDARD, "Forwarding envelope", "Forward viewer 7" + STANDARD, "Nested envelope", "Nested viewer 9" + STANDARD]
     assert parsed.parts["wechat-quoted-speaker"] == ["Quoted viewer 4" + STANDARD if quoted_viewer else "Quoted 3" + STANDARD, "Forward quoted #" + STANDARD]
     assert parsed.parts["wechat-quoted-text"] == ["Quoted body 5" + REVERSED, "Forward quote body *" + REVERSED]
@@ -152,6 +153,20 @@ def test_complete_template_repairs_primary_quote_and_nested_forward_names_only(q
     for source in ("Source 1", "Forward source 6", "Nested source 8"):
         assert any(value == source + REVERSED for value in parsed.parts["source_detail"])
     assert messages == preserved
+
+
+def test_standalone_empty_transcript_needs_no_browser_filter_form():
+    page = SimpleNamespace(
+        messaging={}, session_detail=True, current_page=3,
+        current_session=SimpleNamespace(messaging={"kind": "group"}), items=(),
+    )
+    transcript = _environment().get_template("_wechat_browser.html")
+    standalone = transcript.render(text_page=page)
+    assert "No text messages match this search." in standalone
+    assert "data-wechat-recalled-only" not in standalone
+    filtered = transcript.render(text_page=page, filters={"recalled_only": True, "recall_from": 2, "q": "term"})
+    assert "No recalled messages match this search." in filtered
+    assert 'data-wechat-recalled-only="2"' in filtered
 
 
 def test_real_browser_route_repairs_names_while_model_markdown_csv_and_database_stay_raw(tmp_path):
