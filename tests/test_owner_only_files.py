@@ -1,6 +1,6 @@
 """Owner-only secret-file boundary on POSIX and Windows, and its Tunnel consumers.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from __future__ import annotations
@@ -483,23 +483,27 @@ def test_legacy_tunnel_credentials_are_narrowed_on_load(credentials_path: Path) 
     assert stat.S_IMODE(credentials_path.stat().st_mode) == 0o600
 
 
-def test_unnarrowable_credentials_still_load_and_warn(
+@pytest.mark.parametrize("raise_error", (True, False))
+def test_unnarrowable_credentials_are_withheld_and_warn(
     credentials_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    raise_error: bool,
 ) -> None:
     save_tunnel_credentials(TunnelCredentials("tunnel_abc", "sk-proj-secret-ABCD"))
-    monkeypatch.setattr(tunnel_credentials, "owner_only_problem", lambda _path: "simulated")
+    monkeypatch.setattr(tunnel_credentials, "owner_only_problem", lambda _path: "unsafe permissions")
 
     def refuse(_path: Path) -> None:
-        raise OwnerOnlyFileError("simulated ACL refusal")
+        if raise_error:
+            raise OwnerOnlyFileError("simulated ACL refusal")
 
     monkeypatch.setattr(tunnel_credentials, "ensure_owner_only", refuse)
     with caplog.at_level(logging.WARNING, logger=tunnel_credentials.__name__):
         loaded = load_tunnel_credentials()
 
-    assert loaded == TunnelCredentials("tunnel_abc", "sk-proj-secret-ABCD")
-    assert "simulated ACL refusal" in caplog.text
+    assert loaded == TunnelCredentials()
+    expected_warning = "simulated ACL refusal" if raise_error else "unsafe permissions"
+    assert expected_warning in caplog.text
     assert "sk-proj-secret-ABCD" not in caplog.text
 
 
