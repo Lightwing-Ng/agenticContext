@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.52.0-codex.0`
+Documentation version: `v1.52.1-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -1016,6 +1016,12 @@ menus, and touch drawer hit testing at desktop, tablet, and phone sizes. Chromiu
 full-suite browser. Both browser profiles set `PLAYWRIGHT_BROWSERS_PATH` explicitly so the
 temporary pytest `HOME` cannot hide installed binaries. Compatibility profiles are required by
 the Linux aggregate gate.
+
+The required macOS job uses GitHub's standard `macos-26-intel` runner. The
+`macos-latest` label selected the arm64 pool, where repeated capacity failures
+prevented jobs from starting. This job checks native macOS and WebKit behavior on
+Intel. It does not establish arm64 compatibility. When investigating a canceled
+job, check its runner annotations before changing a test or its timeout.
 
 Run the additional browser profile locally after installing its binary:
 
