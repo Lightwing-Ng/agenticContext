@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.9-codex.0
+Code version: v1.58.10-codex.0
 """
 
 from __future__ import annotations
@@ -11706,10 +11706,15 @@ def test_cache_annotations_keep_static_icons_and_remaining_space(
         if width <= 900:
             page.locator("#sidebar_toggle").click()
         expect(page.locator("#activity")).to_have_count(0)
+        # Let the actual status renderer own the icon through every background poll.
+        payload = _finished_chatgpt_agent_payload()
+        page.route("**/api/agent/status", lambda route: route.fulfill(json=payload))
         page.goto(
             f"{sidebar_server_url}/agent/edge/chatgpt",
             wait_until="domcontentloaded",
         )
+        status = page.locator("#agent_response_status")
+        expect(status).to_have_attribute("data-status", "finished")
         if width <= 900:
             page.locator("#sidebar_toggle").click()
         page.locator('.agent-session-mode-combobox [data-agent-combobox-trigger]').click()
@@ -11731,8 +11736,7 @@ def test_cache_annotations_keep_static_icons_and_remaining_space(
         assert (geometry["iconWidth"], geometry["iconHeight"]) == ("20px", "20px")
         assert geometry["iconAnimation"] == "none"
         assert geometry["sourceImageDisplay"] == "none"
-        status = page.locator('#agent_response_status')
-        status.evaluate("el => el.dataset.status = 'finished'")
+        expect(status.locator(".agent-response-status-dot")).to_be_visible()
         assert status.locator('.agent-response-status-dot').evaluate(
             "el => getComputedStyle(el).maskImage"
         ).endswith('checkmark.circle.fill.svg")')
