@@ -1,6 +1,6 @@
 """Exercise media retention with disposable accounts, files and commit receipts.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from contextlib import closing
@@ -232,6 +232,16 @@ def test_only_proven_unfiled_direct_alias_shares_the_recall(fixture, direct):
     item.publish(dict(_notice(), session_id=session))
     item.tick()
     assert bool(_receipt(item)) is direct
+
+
+def test_foreign_notice_cannot_supply_the_account_for_a_direct_alias(fixture):
+    fixture.publish(dict(_original(), session_id=""))
+    fixture.publish(dict(_notice(explicit=True), session_id=direct_session(OWNER, PEER)))
+    notice = fixture.db.execute("SELECT * FROM events WHERE ordinal % 2 = 1").fetchone()
+    assert media._recalled_candidate(fixture.db, notice, owner=OWNER) is not None
+    assert media._recalled_candidate(fixture.db, notice, owner="wxid_another") is None
+    fixture.worker._enqueue(fixture.db, dict(notice, account="wxid_another"))
+    assert not fixture.worker.pending and not fixture.worker.waiting
 
 
 def test_staged_recalled_copy_survives_all_retries_under_disk_pressure(fixture, monkeypatch):

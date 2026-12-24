@@ -1,6 +1,6 @@
 """Supplement missing Live locators from identical authenticated native payloads.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from collections import defaultdict
@@ -19,8 +19,8 @@ from .wechat_mac_refresh_source import (
 )
 
 
-def _target(db, notice):
-    row = _recalled_candidate(db, notice)
+def _target(db, notice, *, owner):
+    row = _recalled_candidate(db, notice, owner=owner)
     if not row or not row["sender_id"]:
         return None
     event = media_event(db, row)
@@ -98,7 +98,7 @@ def _apply(db, path, generation, owner, results):
             notice = db.execute(
                 "SELECT * FROM events WHERE id=? AND account=? AND ordinal%2=1", (notice_id, owner),
             ).fetchone()
-            target = _target(db, notice) if notice else None
+            target = _target(db, notice, owner=owner) if notice else None
             if not target or target[0]["id"] != event_id or target[1] != key:
                 continue
             db.execute("INSERT INTO media_locators VALUES(?,?)", (event_id, checksum))
@@ -129,7 +129,7 @@ def recover_media_locators(root, owner, *, apply=False, through_sequence=None):
             "SELECT * FROM events INDEXED BY live_recall_notices WHERE account=? AND ordinal%2=1 "
             "AND (? IS NULL OR sequence<=?)", (owner, through_sequence, through_sequence),
         ):
-            if target := _target(db, notice):
+            if target := _target(db, notice, owner=owner):
                 original, key = target
                 targets[key].append((original, notice["id"]))
         matches = defaultdict(dict)

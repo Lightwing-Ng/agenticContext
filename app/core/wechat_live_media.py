@@ -1,6 +1,6 @@
 """Keep exact, owner-scoped native media copies outside the message reader.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -281,11 +281,13 @@ def retained_destination(local_store_root, message_id):
         return None
 
 
-def _recalled_candidate(db, notice):
+def _recalled_candidate(db, notice, *, owner):
     """Look up the exact capture before the readable-original check can succeed."""
     from .wechat_message_recall_status import _row_coordinate, can_match_replacement
     from .wechat_recall_notices import recall_notice
 
+    if not owner or notice["account"] != owner:
+        return None
     proof = json.loads(notice["provenance"])
     evidence = recall_notice(notice["text"], proof, peer_id=notice["peer"])
     if not evidence:
@@ -295,14 +297,15 @@ def _recalled_candidate(db, notice):
         return None
     rows = db.execute(
         "SELECT * FROM events INDEXED BY live_server WHERE account=? AND peer=? AND server=? "
-        "AND ordinal % 2=0 LIMIT 16", (notice["account"], notice["peer"], target or notice["server"]),
+        "AND ordinal % 2=0 LIMIT 16", (owner, notice["peer"], target or notice["server"]),
     ).fetchall()
     if len(rows) >= 16:
         return None
     candidates = []
     for row in rows:
         if row["conversation_id"] != notice["conversation_id"]:
-            native = direct_session(notice["account"], notice["peer"])
+            # Only the bound account can supply the legacy archive route.
+            native = direct_session(owner, notice["peer"])
             if not native or {row["conversation_id"], notice["conversation_id"]} != {"", native}:
                 continue
         original = json.loads(row["provenance"])
@@ -499,7 +502,7 @@ class LiveMediaRetention:
         if recalled:
             notice = db.execute("SELECT * FROM events WHERE id=? AND account=? AND ordinal%2=1",
                                 (recalled, self.owner)).fetchone()
-            candidate = _recalled_candidate(db, notice) if notice else None
+            candidate = _recalled_candidate(db, notice, owner=self.owner) if notice else None
             if not candidate or candidate["id"] != event_id:
                 return True
         if voice:
@@ -552,8 +555,10 @@ class LiveMediaRetention:
         from .wechat_recall_notices import recall_notice
 
         recalled = ""
+        if row["account"] != self.owner:
+            return
         if row["ordinal"] % 2:
-            candidate = _recalled_candidate(db, row)
+            candidate = _recalled_candidate(db, row, owner=self.owner)
             if not candidate:
                 # A different shard can publish an explicitly targeted body later.
                 evidence = recall_notice(row["text"], json.loads(row["provenance"]), peer_id=row["peer"])

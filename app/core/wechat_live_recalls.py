@@ -1,6 +1,6 @@
 """Count account-scoped Live recall evidence without scanning the full archive.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from contextlib import closing
@@ -15,12 +15,12 @@ from .wechat_recall_notices import recall_notice
 from .wechat_recall_originals import _readable
 
 
-def _outcome(db, root, notice, has_media):
-    original = _recalled_candidate(db, notice)
+def _outcome(db, root, notice, has_media, *, owner):
+    original = _recalled_candidate(db, notice, owner=owner)
     if original is None:
         return "unmatched"
     proof = json.loads(original["provenance"])
-    owner, peer = original["account"], original["peer"]
+    peer = original["peer"]
     if has_media and retained_kind(proof):
         enriched = media_event(db, original)
         if enriched is None and proof["message_type"] != 49:
@@ -47,12 +47,14 @@ def live_recall_summary(local_store_root, account):
     with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        start, shards = db.execute(
-            "SELECT MIN(json_extract(cursor,'$.started')),COUNT(*) FROM checkpoints WHERE account=?",
+        checkpoint = db.execute(
+            "SELECT MIN(json_extract(cursor,'$.started')),COUNT(*),account FROM checkpoints "
+            "WHERE account=? GROUP BY account",
             (account,),
         ).fetchone()
-        if not shards:
+        if not checkpoint:
             return None
+        start, shards, owner = checkpoint
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "gap_history" in tables:
             gaps, affected, latest, legacy = db.execute(
@@ -79,7 +81,7 @@ def live_recall_summary(local_store_root, account):
             except (TypeError, ValueError):
                 continue
             if recall_notice(notice["text"], evidence, peer_id=notice["peer"]):
-                counts[_outcome(db, local_store_root, notice, "retained_media" in tables)] += 1
+                counts[_outcome(db, local_store_root, notice, "retained_media" in tables, owner=owner)] += 1
     if _database_generation(path) != generation:
         raise ValueError("The live capture database was replaced.")
     total = sum(counts.values())
