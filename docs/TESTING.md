@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.51.3-codex.0`
+Documentation version: `v1.51.4-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -933,6 +933,24 @@ Historical coverage counts are preserved in [TEST_HISTORY.md](TEST_HISTORY.md).
 
 Raise the coverage floor only after adding behavior-level tests. Do not exclude production modules
 or lower the threshold to mask a gap.
+
+### Temporary Pillow protection
+
+The dependency checks run `python -m scripts.audit_dependencies requirements`
+against the installation plan and `python -m scripts.audit_dependencies local`
+against installed packages. Both run strict pip-audit scans. The original JSON
+is in `test-results/pip-audit-*.json` and the hosted jobs retain these files as dependency audit artifacts.
+
+Until 7 Jan 2027 at 00:00 UTC, the only permitted finding is
+[CVE-2026-137940](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
+on Pillow 13.0.0 with no available fix reported by the scanner. The application
+blocks imports of both `PIL.ImageMath` and `PIL._imagingmath` on that version.
+The audit verifies the block before accepting this finding. Other findings,
+skipped dependencies, invalid reports, a reported fix or expiration fail the gate.
+
+When 13.1.0 is published, raise the Pillow floor, remove the temporary
+guard and exception, and rerun both scans and the image tests. Keep the
+existing visual fingerprint and decoding behavior.
 
 ### Publication and restart safety
 

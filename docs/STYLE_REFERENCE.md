@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.21-codex.0`
+Documentation version: `v1.38.23-codex.0`
 
 ## Authority
 
@@ -12,6 +12,14 @@ The explicit notification exception is the user-approved Local resources waiting
 card during local media delete/restore. Its `--frosted-glass-notice-*` variant is
 the shared notification baseline in all three projects; it does not replace the
 general control material.
+
+General controls use the shared 62% tint and 12px backdrop blur. Scrolling
+rows pass behind one continuous header surface with transparent cells. Paint
+the dock, search field, and open pagination bar on their own pseudo-elements
+so their popovers can sample the page directly. Keep loading masks stationary
+while the highlight moves. The sidebar, notification, and intentionally opaque
+surfaces retain their own materials. Use `tests/test_scrollable_table_glass_e2e.py`
+and `tests/test_popover_glass_e2e.py` to check color transmission and blur.
 
 The shared waiting host keeps its full-screen interaction barrier transparent so the
 notification card samples the page directly, without a second pale scrim washing out
@@ -327,6 +335,13 @@ Only the existing flat Settings content host with a direct
 nested filtered ancestor would prevent the menu's `12px` blur from obscuring local
 supporting text. The host retains its background, border, shadow, and layout;
 ordinary cards and general Frosted Glass tokens are unchanged.
+When a translucent browser or Agent picker opens, the sidebar or composer
+paints its blur on a separate pseudo-element. The sidebar also releases its
+opacity hint while the picker is open. Apply the same separation to the
+catalog table shell and fixed header while the Type filter is open. Its menu
+can exceed the column width to fit the checkmark and label, stays inside
+the table, and leaves the header sampling the live rows. Verify the actual
+text underneath these menus in both themes with `tests/test_popover_glass_e2e.py`.
 The catalog's inline-size containers retain their responsive measurement, but an
 open Shared select elevates its owning `.style-token-demo` through the shared
 global-popover layer. This prevents following specimens from intercepting options

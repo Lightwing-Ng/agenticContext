@@ -1,11 +1,12 @@
 """Controller-measured table headers retain body geometry in the first painted frame.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import pytest
 
 from tests import test_wechat_browser_e2e as conversation_browser
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = conversation_browser.disposable_browser
@@ -28,6 +29,7 @@ def test_reduced_motion_header_width_updates_match_body_without_interpolation(
             wechat_server + "/browser?view=text&source=wechat",
             wait_until="networkidle",
         )
+        _dismiss_key_guide(page)
         if page.locator("#sidebar_toggle").get_attribute("aria-expanded") == "true":
             page.locator("#sidebar_toggle").click()
         page.evaluate("""async () => {

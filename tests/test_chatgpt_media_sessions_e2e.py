@@ -1,6 +1,6 @@
 """Disposable-browser coverage for the ChatGPT Media Sessions index.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.1-codex.0
 """
 
 from __future__ import annotations
@@ -153,7 +153,10 @@ def test_gallery_card_bottom_edge_stays_hovered(
 
         selector = ".browser-session-card" if sessions_index else ".browser-media-card"
         card = page.locator(selector).first
-        card.locator("img").evaluate("image => image.decode()")
+        # The preview observer assigns src after the card enters the viewport.
+        image = card.locator("img")
+        expect(image).to_have_attribute("src", re.compile(r".+"))
+        image.evaluate("image => image.decode()")
         page.evaluate("document.fonts.ready")
         page.mouse.move(2, 2)
         point = card.evaluate(

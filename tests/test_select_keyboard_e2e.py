@@ -1,4 +1,4 @@
-"""Shared select keyboard adapters. Code version: v1.3.1-codex.0."""
+"""Shared select keyboard adapters. Code version: v1.3.2-codex.0."""
 
 from pathlib import Path
 
@@ -285,7 +285,24 @@ def test_settings_operating_system_uses_standard_shared_select(
         assert materials["menuBackground"] != "none"
         assert materials["menuColor"] == materials["themeBackground"], materials
         assert materials["menuOpacity"] == "1", materials
-        assert materials["triggerColor"] != materials["menuColor"], materials
+        # Both controls now share Worthward's standard glass. Their semantic tokens
+        # remain independent so a menu-specific override cannot tint the trigger.
+        assert materials["triggerColor"] == materials["themeBackground"], materials
+        assert materials["triggerBackground"] == materials["menuBackground"], materials
+        override = menu.evaluate("""(menu, trigger) => {
+            const root = document.documentElement;
+            const key = '--shared-select-dropdown-surface-opacity';
+            const prior = root.style.getPropertyValue(key);
+            try {
+                root.style.setProperty(key, '40%');
+                return [getComputedStyle(menu).backgroundColor, getComputedStyle(trigger).backgroundColor];
+            } finally {
+                if (prior) root.style.setProperty(key, prior);
+                else root.style.removeProperty(key);
+            }
+        }""", trigger.element_handle())
+        assert override[0] != materials["menuColor"]
+        assert override[1] == materials["triggerColor"]
         assert all(
             owner["backdrop"] == "none" and owner["filter"] == "none"
             for owner in materials["ancestorFilters"]

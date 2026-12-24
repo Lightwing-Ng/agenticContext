@@ -1,5 +1,5 @@
 # agenticContext Windows quality gate.
-# Code version: v1.8.0-codex.0
+# Code version: v1.8.1-codex.0
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
@@ -44,7 +44,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $Python @PythonArgs -m pip check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $Python @PythonArgs -m pip_audit --local --progress-spinner off
+    & $Python @PythonArgs -m scripts.audit_dependencies local
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/6] Python static checks"

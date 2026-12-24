@@ -1,4 +1,4 @@
-"""Session switching, capacity, and selected controls. Code version: v1.37.8-codex.0."""
+"""Session switching, capacity, and selected controls. Code version: v1.37.9-codex.0."""
 
 import json
 import re
@@ -2203,12 +2203,17 @@ def _native_tunnel_guide_motion(page, guide):
                     slot.removeEventListener('transitionrun', state.listener);
                     state.listenerAttached = false;
                     try {
-                        const group = slot.getAnimations().filter(animation => (
-                            animation instanceof CSSTransition && animation.effect.target === slot
-                        ));
+                        // Chromium 161 exposes the details host as the effect target.
+                        // Collect only the slot's own transitions in both representations.
+                        const group = slot.getAnimations().filter(animation => animation instanceof CSSTransition);
                         const properties = group.map(animation => animation.transitionProperty).sort();
                         if (properties.join(',') !== 'content-visibility,height,opacity') {
-                            throw new Error('Expected the three original UA-slot transitions');
+                            throw new Error('Unexpected UA-slot transitions: ' + properties.join(','));
+                        }
+                        const target = group[0].effect.target;
+                        if ((target !== slot && target !== slot.getRootNode().host)
+                            || group.some(({effect}) => effect.target !== target || effect.pseudoElement)) {
+                            throw new Error('Unexpected native details transition target');
                         }
                         for (const animation of group) {
                             const timing = animation.effect.getTiming();

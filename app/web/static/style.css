@@ -1,4 +1,4 @@
-/* Code version: v2.162.2-codex.0 */
+/* Code version: v2.162.4-codex.0 */
 /*
  * Standalone faces are extracted from the approved TTC by scripts/build_web_fonts.py.
  * Collection URL fragments are not reliable face selectors in Chromium.
@@ -636,7 +636,7 @@
     --scrollable-data-table-shell-blur: var(--frosted-glass-blur);
     --scrollable-data-table-scroll-background: transparent;
     --scrollable-data-table-scrollbar-color: color-mix(in srgb, var(--theme-muted) 62%, transparent);
-    --scrollable-data-table-header-background: color-mix(in srgb, var(--scrollable-data-table-header-material) 92%, var(--panel-strong));
+    --scrollable-data-table-header-background: var(--scrollable-data-table-header-material);
     --scrollable-data-table-header-border: 1px solid var(--theme-glass-border);
     --scrollable-data-table-body-color: var(--text);
     --scrollable-data-table-body-font-size: var(--font-table-body);
@@ -1541,6 +1541,37 @@ h2 {
 
 .cache-source-switcher-dropdown {
     background: var(--frosted-glass-opaque-background);
+}
+
+/* Let each listbox sample the text beneath it. A filtered ancestor or a
+   pending opacity change would otherwise isolate the menu from that text. */
+.panel.sidebar:has(.is-agent-combobox-open, .is-browser-menu-open),
+.agent-composer-shell:has(.is-agent-combobox-open),
+.style-token-table-demo-surface:has(.style-token-table-filter-field.is-open),
+.style-token-table-demo-surface:has(.style-token-table-filter-field.is-open) > [data-table-header] {
+    isolation: isolate;
+    will-change: auto;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+.panel.sidebar:has(.is-agent-combobox-open, .is-browser-menu-open)::before,
+.agent-composer-shell:has(.is-agent-combobox-open)::before,
+.style-token-table-demo-surface:has(.style-token-table-filter-field.is-open)::before,
+.style-token-table-demo-surface:has(.style-token-table-filter-field.is-open) > [data-table-header]::before {
+    content: "";
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: transparent;
+    pointer-events: none;
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
+}
+.panel.sidebar:has(.is-agent-combobox-open, .is-browser-menu-open)::before {
+    backdrop-filter: var(--sidebar-shell-blur);
+    -webkit-backdrop-filter: var(--sidebar-shell-blur);
 }
 
 /* Native thin scrollbars override WebKit track paint in Chromium. */
@@ -2736,6 +2767,8 @@ html.sidebar-memory-collapsed .app-shell .cache-overview-title-card {
 
 .ghost-link {
     background: var(--glass-chip-background-strong);
+    backdrop-filter: var(--glass-chip-blur);
+    -webkit-backdrop-filter: var(--glass-chip-blur);
     border: var(--glass-chip-border);
     box-shadow: var(--glass-chip-shadow);
     color: var(--accent-text);
@@ -2911,6 +2944,8 @@ a.ghost-link[href$="/settings"] {
     border: var(--glass-chip-border);
     border-radius: var(--radius-pill);
     background: var(--glass-chip-background-strong);
+    backdrop-filter: var(--glass-chip-blur);
+    -webkit-backdrop-filter: var(--glass-chip-blur);
     box-shadow: var(--glass-chip-shadow);
     color: var(--accent-text);
     font-size: var(--font-size-3);
@@ -3115,7 +3150,10 @@ a.ghost-link[href$="/settings"] {
     inset-inline-start: 0;
     z-index: calc(var(--layer-surface-content) + 1);
     pointer-events: none;
+    /* One surface samples the live rows across column boundaries. */
     background: var(--scrollable-data-table-header-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
     border-bottom: var(--scrollable-data-table-header-border);
     border-radius: var(--scrollable-data-table-shell-radius) var(--scrollable-data-table-shell-radius) 0 0;
     corner-shape: var(--corner-shape-continuous);
@@ -3146,9 +3184,7 @@ a.ghost-link[href$="/settings"] {
     letter-spacing: var(--field-title-letter-spacing);
     text-transform: none;
     color: var(--scrollable-data-table-header-color);
-    background: var(--scrollable-data-table-header-background);
-    backdrop-filter: var(--frosted-glass-blur);
-    -webkit-backdrop-filter: var(--frosted-glass-blur);
+    background: transparent;
     padding: var(--scrollable-data-table-header-padding);
     border-bottom: var(--scrollable-data-table-header-border);
     vertical-align: middle;
@@ -3524,12 +3560,23 @@ a.ghost-link[href$="/settings"] {
     border-radius: var(--radius-pill);
     min-height: 0;
     pointer-events: auto;
-    background: var(--frosted-glass-background);
     box-shadow: var(--frosted-glass-shadow);
-    backdrop-filter: var(--frosted-glass-blur);
-    -webkit-backdrop-filter: var(--frosted-glass-blur);
     border: var(--frosted-glass-border);
     isolation: isolate;
+}
+
+/* The tooltip and range menu must sample the page outside their parent controls. */
+.sidebar-dock::after,
+.browser-pagination:has(.browser-pagination-range-picker.is-open)::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    border-radius: inherit;
+    background: var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
+    pointer-events: none;
 }
 
 .sidebar-dock::before {
@@ -6056,17 +6103,21 @@ main.agent-page[data-agent-connection-mode="tunnel"] .agent-workspace-grid {
     --motion-reveal: var(--motion-spring-080);
     --motion-overshoot: var(--motion-spring-080);
     --motion-shimmer: linear;
-    --frosted-glass-background:
-        linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(248, 249, 250, 0.18) 100%),
-        rgba(255, 255, 255, 0.08);
-    --frosted-glass-background-hover:
-        linear-gradient(180deg, rgba(255, 255, 255, 0.32) 0%, rgba(248, 249, 250, 0.24) 100%),
-        rgba(255, 255, 255, 0.12);
+    --frosted-glass-surface-opacity: 62%;
+    --frosted-glass-surface:
+        linear-gradient(
+            180deg,
+            color-mix(in srgb, var(--theme-glass-highlight) 56%, transparent) 0%,
+            color-mix(in srgb, var(--theme-glass-highlight) 16%, transparent) 100%
+        ),
+        color-mix(in srgb, var(--theme-background) var(--frosted-glass-surface-opacity), transparent);
+    --frosted-glass-background: var(--frosted-glass-surface);
+    --frosted-glass-background-hover: var(--frosted-glass-surface);
     --frosted-glass-border: 1px solid rgba(255, 255, 255, 0.30);
     --frosted-glass-shadow: 0 18px 40px rgba(10, 14, 25, 0.12), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 52%, transparent);
     --frosted-glass-shadow-hover: 0 22px 48px rgba(10, 14, 25, 0.16), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 64%, transparent);
     --frosted-glass-shadow-active: 0 12px 28px rgba(10, 14, 25, 0.14), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 48%, transparent);
-    --frosted-glass-blur: saturate(160%) blur(18px);
+    --frosted-glass-blur: blur(12px);
     /* The approved Local resources waiting card owns this notification variant. */
     --frosted-glass-notice-background:
         linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(248, 249, 250, 0.18) 100%),
@@ -6659,23 +6710,12 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
     box-shadow: var(--frosted-glass-shadow);
 }
 
-.sidebar-dock {
-    border: var(--frosted-glass-border);
-    box-shadow: var(--frosted-glass-shadow);
-    backdrop-filter: var(--frosted-glass-blur);
-    -webkit-backdrop-filter: var(--frosted-glass-blur);
-}
-
 .notice-floating {
     background: var(--notice-floating-material);
     border: var(--frosted-glass-notice-border);
     box-shadow: var(--frosted-glass-notice-shadow);
     backdrop-filter: var(--frosted-glass-notice-blur);
     -webkit-backdrop-filter: var(--frosted-glass-notice-blur);
-}
-
-.sidebar-dock {
-    background: var(--frosted-glass-background);
 }
 
 @media (max-width: 900px) {
@@ -6926,12 +6966,6 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
             rgba(10, 14, 20, 0.06);
         --sidebar-shell-border: var(--layout-glass-border-width) solid rgba(210, 224, 244, 0.225);
         --sidebar-shell-shadow: 0 18px 40px rgba(0, 0, 0, 0.22), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 36%, transparent);
-        --frosted-glass-background:
-            linear-gradient(180deg, rgba(72, 88, 112, 0.18) 0%, rgba(42, 48, 64, 0.135) 100%),
-            rgba(10, 14, 20, 0.06);
-        --frosted-glass-background-hover:
-            linear-gradient(180deg, rgba(84, 102, 130, 0.24) 0%, rgba(48, 56, 72, 0.18) 100%),
-            rgba(12, 16, 24, 0.09);
         --frosted-glass-border: 1px solid rgba(210, 224, 244, 0.225);
         --frosted-glass-shadow: 0 18px 40px rgba(0, 0, 0, 0.22), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 36%, transparent);
         --frosted-glass-shadow-hover: 0 22px 48px rgba(0, 0, 0, 0.26), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 44%, transparent);
@@ -6950,12 +6984,6 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
         rgba(10, 14, 20, 0.06);
     --sidebar-shell-border: var(--layout-glass-border-width) solid rgba(210, 224, 244, 0.225);
     --sidebar-shell-shadow: 0 18px 40px rgba(0, 0, 0, 0.22), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 36%, transparent);
-    --frosted-glass-background:
-        linear-gradient(180deg, rgba(72, 88, 112, 0.18) 0%, rgba(42, 48, 64, 0.135) 100%),
-        rgba(10, 14, 20, 0.06);
-    --frosted-glass-background-hover:
-        linear-gradient(180deg, rgba(84, 102, 130, 0.24) 0%, rgba(48, 56, 72, 0.18) 100%),
-        rgba(12, 16, 24, 0.09);
     --frosted-glass-border: 1px solid rgba(210, 224, 244, 0.225);
     --frosted-glass-shadow: 0 18px 40px rgba(0, 0, 0, 0.22), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 36%, transparent);
     --frosted-glass-shadow-hover: 0 22px 48px rgba(0, 0, 0, 0.26), inset 0 1px 0 color-mix(in srgb, var(--theme-glass-highlight) 44%, transparent);
@@ -7491,7 +7519,8 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
         transparent 100%
     );
     content: "";
-    transform: translateX(-100%);
+    background-size: 220% 100%;
+    background-position: 160% 0;
     animation: browser-navigation-skeleton-sheen 1.15s var(--motion-shimmer) infinite;
     pointer-events: none;
 }
@@ -7609,8 +7638,8 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
 }
 
 @keyframes browser-navigation-skeleton-sheen {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(100%); }
+    0% { background-position: 160% 0; }
+    100% { background-position: -60% 0; }
 }
 
 .browser-workspace {
@@ -9157,6 +9186,8 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     box-sizing: border-box;
     max-width: 100%;
     background: var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
     color: var(--theme-text);
     font-size: var(--font-size-3);
 }
@@ -9981,7 +10012,8 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
 .browser-media-remove:hover,
 .browser-media-remove:focus-visible {
     color: var(--theme-error-strong);
-    background: color-mix(in srgb, var(--theme-error-translucent) 72%, var(--frosted-glass-background));
+    --remove-tint: color-mix(in srgb, var(--theme-error-translucent) 72%, transparent);
+    background: linear-gradient(var(--remove-tint), var(--remove-tint)), var(--frosted-glass-background);
     box-shadow: var(--frosted-glass-shadow-hover), 0 0 0 2px color-mix(in srgb, var(--theme-error) 18%, transparent);
 }
 
@@ -9990,7 +10022,10 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
 }
 
 .browser-media-card.is-deleted {
-    background: color-mix(in srgb, var(--frosted-glass-background) 78%, var(--theme-muted));
+    --deleted-tint: color-mix(in srgb, var(--theme-muted) 22%, transparent);
+    background: linear-gradient(var(--deleted-tint), var(--deleted-tint)), var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
 }
 
 .browser-media-card.is-deleted .browser-media-open {
@@ -10415,6 +10450,8 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     border: 1px solid transparent;
     border-radius: var(--radius-pill);
     background: var(--glass-chip-background);
+    backdrop-filter: var(--glass-chip-blur);
+    -webkit-backdrop-filter: var(--glass-chip-blur);
     color: var(--muted);
     font-size: var(--font-size-3);
     font-weight: var(--font-weight-medium);
@@ -10811,7 +10848,10 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
 }
 
 .browser-session-card.is-deleted {
-    background: color-mix(in srgb, var(--frosted-glass-background) 78%, var(--theme-muted));
+    --deleted-tint: color-mix(in srgb, var(--theme-muted) 22%, transparent);
+    background: linear-gradient(var(--deleted-tint), var(--deleted-tint)), var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
 }
 
 .browser-session-card.is-deleted .browser-session-open {
@@ -11015,6 +11055,8 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     border-radius: var(--radius-panel);
     corner-shape: var(--corner-shape-continuous);
     background: var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
     box-shadow: var(--frosted-glass-shadow);
     color: var(--theme-muted);
     text-align: center;
@@ -11083,6 +11125,12 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     box-shadow: var(--frosted-glass-shadow);
     backdrop-filter: var(--frosted-glass-blur);
     -webkit-backdrop-filter: var(--frosted-glass-blur);
+}
+
+.browser-pagination:has(.browser-pagination-range-picker.is-open) {
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
 }
 
 .browser-pagination .local-store-pagination-indicator {
@@ -11281,7 +11329,7 @@ html.sidebar-memory-collapsed .app-shell .workspace > .workspace-header:first-ch
     border: var(--frosted-glass-border);
     border-radius: var(--radius-soft);
     corner-shape: var(--corner-shape-continuous);
-    background: var(--frosted-glass-opaque-background, var(--frosted-glass-background));
+    background: var(--frosted-glass-background);
     background-clip: padding-box;
     box-shadow: var(--frosted-glass-shadow);
     backdrop-filter: var(--frosted-glass-blur);
@@ -13437,6 +13485,13 @@ dialog.browser-dialog:not([open]) {
     transition: opacity 160ms var(--motion-standard);
 }
 
+/* The narrow Type column cannot fit both the checkmark and an option label. */
+.style-token-table-filter-field > [data-style-token-table-filter-menu] {
+    inset-inline-end: auto;
+    inline-size: max-content;
+    min-inline-size: max(100%, 6.5rem);
+}
+
 .style-token-table-filter-header:hover .style-token-table-filter-field,
 .style-token-table-filter-header:focus-within .style-token-table-filter-field,
 .style-token-table-filter-header:has(.style-token-table-filter-field.is-open) .style-token-table-filter-field {
@@ -14024,19 +14079,10 @@ dialog.browser-dialog:not([open]) {
     --theme-shadow-ambient: rgba(17, 24, 39, 0.12);
     --theme-glass-border: rgba(148, 163, 184, 0.22);
     --font-family-base: var(--font-family-brand), var(--font-family-cjk);
-    --frosted-glass-background:
-        linear-gradient(
-            180deg,
-            color-mix(in srgb, rgba(255, 255, 255, 0.02) 56%, transparent) 0%,
-            color-mix(in srgb, rgba(255, 255, 255, 0.02) 16%, transparent) 100%
-        ),
-        color-mix(in srgb, #0b0c0c 62%, transparent);
-    --frosted-glass-background-hover: var(--frosted-glass-background);
     --frosted-glass-border: 1px solid rgba(210, 224, 244, 0.125);
     --frosted-glass-shadow: 0 18px 40px rgba(0, 0, 0, 0.20), inset 0 1px 0 color-mix(in srgb, rgba(255, 255, 255, 0.02) 36%, transparent);
     --frosted-glass-shadow-hover: 0 22px 48px rgba(0, 0, 0, 0.26), inset 0 1px 0 color-mix(in srgb, rgba(255, 255, 255, 0.02) 44%, transparent);
     --frosted-glass-shadow-active: 0 12px 28px rgba(0, 0, 0, 0.24), inset 0 1px 0 color-mix(in srgb, rgba(255, 255, 255, 0.02) 32%, transparent);
-    --frosted-glass-blur: blur(12px);
     --workspace-article-background: rgba(255, 255, 255, 0.08);
     --workspace-article-shadow: none;
     --workspace-article-blur: blur(12px);

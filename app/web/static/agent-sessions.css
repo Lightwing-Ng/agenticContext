@@ -1,4 +1,4 @@
-/* Code version: v1.9.0-codex.0 */
+/* Code version: v1.9.1-codex.0 */
 .agent-sidebar {
     --agent-sidebar-inline-padding-end: var(--layout-edge-gap);
     --agent-sidebar-border-inline-width: 1px;
@@ -99,6 +99,8 @@
     border-radius: var(--radius-pill);
     color: var(--theme-error-strong);
     background: var(--frosted-glass-background);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
     box-shadow: none;
     opacity: 0;
     pointer-events: none;

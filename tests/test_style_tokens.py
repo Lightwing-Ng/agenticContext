@@ -1,6 +1,6 @@
 """Regression tests for synchronized sibling-project color tokens.
 
-Code version: v1.90.3-codex.0
+Code version: v1.90.4-codex.0
 """
 
 import hashlib
@@ -1780,9 +1780,12 @@ def test_browser_pagination_range_menu_uses_glass_and_gel_motion_tokens() -> Non
     """Keep range expansion aligned with the sibling popover motion language."""
     stylesheet = _stylesheet()
 
+    menu = stylesheet.split(".browser-pagination-range-menu {", 1)[1].split("}", 1)[0]
+    assert "background: var(--frosted-glass-background);" in menu
+    assert "backdrop-filter: var(--frosted-glass-blur);" in menu
+    assert "opaque-background" not in menu
     for token in (
         ".browser-pagination-range-menu {",
-        "background: var(--frosted-glass-opaque-background, var(--frosted-glass-background));",
         "background-clip: padding-box;",
         "backdrop-filter: var(--frosted-glass-blur);",
         "overflow-y: auto;",

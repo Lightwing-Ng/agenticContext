@@ -1,6 +1,6 @@
 """Production waiting-notice and catalog reference parity.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from PIL import Image
 from playwright.sync_api import Browser, Locator, Page, Route, expect
 
 from tests import test_sidebar_e2e
+from tests.test_wechat_refresh_e2e import _dismiss_key_guide
 
 
 disposable_browser = test_sidebar_e2e.disposable_browser
@@ -164,6 +165,7 @@ def test_wechat_filter_wait_spinner_paints_without_an_external_mask(
             sidebar_server_url + "/browser?view=text&source=wechat",
             wait_until="networkidle",
         )
+        _dismiss_key_guide(page)
         page.evaluate("""() => {
             window.waitSpinnerSubmissions = [];
             window.addEventListener('submit', event => {

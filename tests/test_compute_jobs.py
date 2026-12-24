@@ -1,13 +1,13 @@
 """Durable compute-job lifecycle and safety contract tests.
 
-Code version: v1.6.10-codex.0
+Code version: v1.6.11-codex.0
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
@@ -19,7 +19,7 @@ import sys
 from threading import Barrier, Event, Lock, get_ident
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -630,11 +630,22 @@ runpy.run_module('app.core.agent.compute_jobs', run_name='__main__')
     assert native.returncode == 64
 
 
+def _freeze_launch_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Control job timestamps while keeping real lock and barrier deadlines."""
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.now(timezone.utc)
+    monkeypatch.setattr(compute_jobs, "datetime", clock)
+    return clock
+
+
 def _install_concurrent_start_harness(
     monkeypatch: pytest.MonkeyPatch,
     manager: ComputeJobManager,
 ) -> tuple[list[list[str]], list[Path]]:
     """Force two callers past input validation before the first staging publish."""
+    # Both requests arrive within the launch grace period. Slow staging I/O
+    # must not turn this concurrency case into the stale ownership case below.
+    _freeze_launch_clock(monkeypatch)
     approval_barrier = Barrier(2)
     original_approved_entrypoint = ComputeJobManager._approved_entrypoint
 
@@ -1132,7 +1143,10 @@ def test_restart_reconciles_live_and_missing_worker_identity(tmp_path: Path, mon
 
 def test_stale_starting_job_without_worker_identity_remains_fail_closed(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock = _freeze_launch_clock(monkeypatch)
+    published = clock.now(timezone.utc)
     workspace, _config = _prepare_workspace(tmp_path, script_body=SUCCESS_SCRIPT)
     manager = ComputeJobManager(workspace, tmp_path / "runtime")
     job_id = "9" * 32
@@ -1148,10 +1162,15 @@ def test_stale_starting_job_without_worker_identity_remains_fail_closed(
             "state": "starting",
             "pid": 0,
             "process_identity": "",
-            "updated_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": published.isoformat(),
         },
     )
 
+    clock.now.return_value = published + timedelta(microseconds=1_999_999)
+    manager.reconcile()
+    assert manager._load_metadata(job_id)["state"] == "starting"
+
+    clock.now.return_value = published + timedelta(seconds=2)
     with pytest.raises(ComputeJobError, match="launch ownership is unresolved"):
         manager.reconcile()
 
