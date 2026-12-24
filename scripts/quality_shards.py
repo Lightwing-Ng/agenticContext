@@ -1,6 +1,6 @@
 """Partition offline tests and verify complete, fresh branch-coverage artifacts.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,9 @@ SHARD_COUNT = 8
 # balancing only source bytes concentrated 28 such files in one timed-out shard.
 # This fixed planning allowance represents setup work, not bytes read or runtime.
 BROWSER_SETUP_BYTES = 64 * 1024
+# Mixed modules can request the shared browser fixture without an _e2e suffix.
+# This hint affects scheduling only. Never import a test to classify it.
+BROWSER_FIXTURE = re.compile(rb"\bdisposable_browser\s*[,):=]")
 SHARD_ENV = "AGENTIC_CONTEXT_TEST_SHARD"
 COUNT_ENV = "AGENTIC_CONTEXT_TEST_SHARD_COUNT"
 CONTEXT_KEYS = ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_OS")
@@ -104,7 +108,14 @@ def test_inventory(root: Path) -> list[dict[str, object]]:
             raise ValueError("Test discovery must not follow symbolic links or hidden directories.")
         if any(path.match(pattern) for pattern in ignores):
             continue
-        inventory.append({"path": relative, "bytes": path.stat().st_size, "sha256": _digest(path)})
+        source = path.read_bytes()
+        inventory.append({
+            "path": relative,
+            # Keep planning stable across checkouts while hashing the exact bytes.
+            "bytes": len(source) - source.count(b"\r\n"),
+            "sha256": hashlib.sha256(source).hexdigest(),
+            "browser_fixture": BROWSER_FIXTURE.search(source) is not None,
+        })
     if not inventory:
         raise ValueError("The offline test inventory is empty.")
     return inventory
@@ -115,8 +126,14 @@ def partition(inventory: list[dict[str, object]]) -> list[list[str]]:
     shards: list[list[str]] = [[] for _ in range(SHARD_COUNT)]
     for browser in (True, False):
         weights = [0] * SHARD_COUNT
-        group = [item for item in inventory if ("_e2e" in str(item["path"])) == browser]
-        for item in sorted(group, key=lambda row: (-int(row["bytes"]), str(row["path"]))):
+        group = [
+            item for item in inventory
+            if ("_e2e" in str(item["path"]) or item.get("browser_fixture", False)) == browser
+        ]
+        # Place dedicated browser suites first, then fill spare capacity with mixed modules.
+        for item in sorted(group, key=lambda row: (
+            "_e2e" not in str(row["path"]), -int(row["bytes"]), str(row["path"]),
+        )):
             target = min(range(SHARD_COUNT), key=lambda index: (weights[index], len(shards[index]), index))
             shards[target].append(str(item["path"]))
             weights[target] += int(item["bytes"]) + (BROWSER_SETUP_BYTES if browser else 0)

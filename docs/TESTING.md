@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.51.5-codex.0`
+Documentation version: `v1.52.1-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -270,11 +270,12 @@ TZ=UTC ./scripts/test.sh tests/test_wechat_browser_e2e.py \
 ```
 
 CI runs eight deterministic file shards on each existing Linux and Windows platform.
-The partition balances end-to-end browser files and other files separately by source
-size, adding a fixed 64 KiB planning allowance per browser file for its disposable
-browser/server fixture setup. Source size alone put one browser file in one shard
-and 28 in another; remote Linux and Windows jobs reached their existing time limits.
-The allowance accounts for repeated setup work rather than estimating seconds.
+The partition places dedicated `_e2e` modules first, then assigns mixed modules that
+use `disposable_browser` to the lightest browser groups. The original inventory
+contained 15 such mixed modules. Each browser file receives one 64 KiB planning
+allowance for browser and server setup. Remaining files balance separately.
+Planning treats CRLF and LF as equal in size. Coverage receipts still hash the
+exact source bytes. These weights estimate relative work, not elapsed time.
 Every discovered test file belongs to exactly one shard. Each shard retains the
 ordinary static checks, default `not live` marker, and browser setup. The paired
 `AGENTIC_CONTEXT_TEST_SHARD` (1 through 8) and
@@ -293,6 +294,16 @@ platform coverage, and coverage requirements are unchanged. One unusually large 
 module remains indivisible, so capacity improvements still require live CI evidence.
 Re-run the complete workflow when retrying: artifacts are named by run attempt, and
 successful shards from an earlier attempt cannot fill gaps in a newer attempt.
+
+Windows lock tests exercise a modeled kernel call and native contention with a
+separately opened file. The Safari lease test confirms contention before releasing
+the first owner and checks prompt transfer. Shared readers must exclude writers
+through the last release. These tests use temporary lock files.
+
+The popover pixel tests finish screenshot transitions before comparing the visible
+and hidden text. The archive navigation tests use a synthetic pending read to
+verify that the first request can be held while the subsequent same-URL reload
+completes. They wait for sidebar initialization before changing its restored state.
 
 
 
@@ -1005,6 +1016,12 @@ menus, and touch drawer hit testing at desktop, tablet, and phone sizes. Chromiu
 full-suite browser. Both browser profiles set `PLAYWRIGHT_BROWSERS_PATH` explicitly so the
 temporary pytest `HOME` cannot hide installed binaries. Compatibility profiles are required by
 the Linux aggregate gate.
+
+The required macOS job uses GitHub's standard `macos-26-intel` runner. The
+`macos-latest` label selected the arm64 pool, where repeated capacity failures
+prevented jobs from starting. This job checks native macOS and WebKit behavior on
+Intel. It does not establish arm64 compatibility. When investigating a canceled
+job, check its runner annotations before changing a test or its timeout.
 
 Run the additional browser profile locally after installing its binary:
 

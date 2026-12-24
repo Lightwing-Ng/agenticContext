@@ -1,4 +1,4 @@
-# Code version: v1.8.3-codex.0
+# Code version: v1.8.4-codex.0
 name: Quality gate
 
 on:
@@ -200,7 +200,8 @@ jobs:
 
   check-macos:
     name: macOS native boundaries and WebKit smoke
-    runs-on: macos-latest
+    # Use the standard Intel pool while hosted arm64 jobs fail before assignment.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     env:
       TZ: UTC

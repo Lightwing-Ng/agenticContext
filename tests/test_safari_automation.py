@@ -1,6 +1,6 @@
 """Unit tests for the Safari-backed browser automation surface."""
 
-# Code version: v2.18.0-codex.0
+# Code version: v2.18.1-codex.0
 
 from __future__ import annotations
 
@@ -2008,28 +2008,35 @@ def test_safari_context_serializes_concurrent_window_creation() -> None:
 
 
 def test_safari_context_holds_one_cross_process_lease_for_its_lifetime(tmp_path: Path) -> None:
+    from app.core.platform_lock import lock_file
+
     lock_path = tmp_path / "safari-context.lock"
     first_context = SafariContext("https://gemini.google.com/app")
     second_context = SafariContext("https://grok.com/files")
-    second_entered = False
+    contended = Event()
 
-    def enter_second_context() -> None:
-        nonlocal second_entered
-        second_context._acquire_context_lock()
-        second_entered = True
+    def acquire_after_probe(handle, *, blocking):
+        assert blocking
+        with pytest.raises(BlockingIOError):
+            lock_file(handle, blocking=False)
+        contended.set()
+        lock_file(handle)
 
     with patch("app.core.safari_automation.SAFARI_CONTEXT_LOCK_PATH", lock_path):
         first_context._acquire_context_lock()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pending = executor.submit(enter_second_context)
-            time.sleep(0.05)
-            assert second_entered is False
-
+        try:
+            with patch("app.core.safari_automation.lock_file", acquire_after_probe), ThreadPoolExecutor(1) as executor:
+                pending = executor.submit(second_context._acquire_context_lock)
+                try:
+                    assert contended.wait(5)
+                    assert not pending.done()
+                finally:
+                    first_context._release_context_lock()
+                pending.result(timeout=1)
+                assert second_context._context_lock_handle is not None
+        finally:
             first_context._release_context_lock()
-            pending.result(timeout=1)
-
-        assert second_entered is True
-        second_context._release_context_lock()
+            second_context._release_context_lock()
 
 
 def test_safari_context_can_fail_fast_when_another_task_owns_the_lease(
