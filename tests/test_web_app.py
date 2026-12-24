@@ -1,6 +1,6 @@
 """Focused regression tests for the local web console."""
 
-# Code version: v1.156.16-codex.0
+# Code version: v1.156.17-codex.0
 
 from __future__ import annotations
 
@@ -1398,7 +1398,7 @@ class WebAppTests(unittest.TestCase):
         self.assertIn(_asset_version_key("style.css"), local_body)
         self.assertIn('vendor/katex/katex.min.js?v=katex-v0.18.7', local_body)
         self.assertIn('vendor/katex/contrib/auto-render.min.js?v=katex-v0.18.7', local_body)
-        self.assertIn('agent-sessions.css?v=1.9.0', local_body)
+        self.assertIn('agent-sessions.css?v=1.9.1', local_body)
         self.assertIn('data-agent-new-session', local_body)
         self.assertIn('class="agent-new-session-icon" aria-hidden="true"', local_body)
         self.assertIn('agent-sidebar-trailing-control', local_body)
@@ -5749,7 +5749,7 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('id="browser_filter_form"', body)
         self.assertIn('form="browser_filter_form"', body)
         self.assertGreater(body.index("data-browser-search"), body.index("</aside>"))
-        self.assertIn("browser-search.css?v=browser-search-v1.4.6-codex.0", body)
+        self.assertIn("browser-search.css?v=browser-search-v1.4.7-codex.0", body)
         self.assertIn('type="module"', body)
         self.assertIn("browser-search.js?v=browser-search-v2.2.2-codex.0", body)
         self.assertIn("browser-session-messages.js?v=browser-session-messages-v1.0.1-codex.1", body)
@@ -5850,7 +5850,7 @@ class WebAppTests(unittest.TestCase):
             "width: min(322px, 34vw);",
             "border: 1px solid var(--theme-glass-border);",
             "background: var(--liquid-glass-background);",
-            "background: var(--frosted-glass-opaque-background, var(--glass-popover-background));",
+            "background: var(--frosted-glass-background);",
             "background-clip: padding-box;",
             ".browser-search-control:focus-within {",
             "box-shadow: var(--glass-chip-shadow-hover);",

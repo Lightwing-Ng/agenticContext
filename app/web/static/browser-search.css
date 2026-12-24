@@ -1,4 +1,4 @@
-/* Code version: v1.4.6-codex.0 */
+/* Code version: v1.4.7-codex.0 */
 
 .browser-heading-copy {
     display: flex;
@@ -67,19 +67,34 @@
     width: 100%;
     min-height: 32px;
     position: relative;
+    isolation: isolate;
     border: 1px solid var(--theme-glass-border);
     border-radius: var(--radius-control);
-    background: var(--liquid-glass-background);
     box-shadow: var(--liquid-glass-shadow);
+    transition: border-color 180ms var(--motion-standard), box-shadow 180ms var(--motion-standard);
+}
+
+/* Only the field needs a filtered layer. The suggestions sample the page below it. */
+.browser-search-control::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: var(--liquid-glass-background);
     backdrop-filter: var(--liquid-glass-blur);
     -webkit-backdrop-filter: var(--liquid-glass-blur);
-    transition: background 180ms var(--motion-standard), border-color 180ms var(--motion-standard), box-shadow 180ms var(--motion-standard);
+    transition: background 180ms var(--motion-standard);
+}
+
+.browser-search-control:is(:hover, :focus-within)::before {
+    background: var(--glass-chip-background-hover);
 }
 
 .browser-search-control:hover,
 .browser-search-control:focus-within {
     border-color: var(--accent-border-medium);
-    background: var(--glass-chip-background-hover);
     box-shadow: var(--glass-chip-shadow-hover);
 }
 
@@ -142,11 +157,11 @@
     border: var(--glass-popover-border);
     border-radius: var(--radius-soft);
     corner-shape: var(--corner-shape-continuous);
-    background: var(--frosted-glass-opaque-background, var(--glass-popover-background));
+    background: var(--frosted-glass-background);
     background-clip: padding-box;
     box-shadow: var(--glass-popover-shadow), 0 12px 24px var(--theme-shadow-ambient);
-    backdrop-filter: var(--glass-popover-blur);
-    -webkit-backdrop-filter: var(--glass-popover-blur);
+    backdrop-filter: var(--frosted-glass-blur);
+    -webkit-backdrop-filter: var(--frosted-glass-blur);
     isolation: isolate;
     animation: browserSearchMenuIn 140ms var(--motion-emphasized) both;
 }

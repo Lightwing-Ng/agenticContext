@@ -1,4 +1,4 @@
-/* Code version: v1.3.1-codex.0 */
+/* Code version: v1.3.2-codex.0 */
 
 (() => {
     "use strict";
@@ -161,12 +161,14 @@
         const edge = Number.parseFloat(getComputedStyle(container).getPropertyValue("--page-edge-pad")) || 10;
         const gap = 4;
         const triggerRect = trigger.getBoundingClientRect();
+        const table = trigger.closest(".style-token-table-demo-surface");
         // Measure the existing shared height limit before applying the available viewport space.
         menu.style.removeProperty("max-height");
         const naturalHeight = menu.offsetHeight;
         const below = Math.max(0, viewportBottom - edge - triggerRect.bottom - gap);
         const above = Math.max(0, triggerRect.top - viewportTop - edge - gap);
-        const opensAbove = naturalHeight > below && above > below;
+        // The pinned table header clips everything above its top edge.
+        const opensAbove = !table && naturalHeight > below && above > below;
         const available = opensAbove ? above : below;
         menu.style.maxHeight = `min(var(--shared-select-dropdown-max-height), ${available}px)`;
         const height = menu.offsetHeight;
@@ -174,6 +176,12 @@
             ? Math.max(viewportTop + edge, triggerRect.top - gap - height)
             : Math.min(viewportBottom - edge - height, triggerRect.bottom + gap);
         const owner = menu.offsetParent || container;
+        if (table) {
+            const frame = table.getBoundingClientRect();
+            const centered = triggerRect.left + (triggerRect.width - menu.offsetWidth) / 2;
+            const left = Math.max(frame.left + gap, Math.min(centered, frame.right - gap - menu.offsetWidth));
+            menu.style.left = `${left - owner.getBoundingClientRect().left - owner.clientLeft}px`;
+        }
         menu.style.top = `${top - owner.getBoundingClientRect().top - owner.clientTop + owner.scrollTop}px`;
         menu.style.transformOrigin = opensAbove ? "bottom center" : "top center";
     };
@@ -184,9 +192,12 @@
         menu.hidden = !isOpen;
         menu.setAttribute("aria-hidden", String(!isOpen));
         if (isOpen) {
+            trigger.closest(".style-token-table-demo-surface")?.scrollIntoView({
+                block: "nearest", inline: "nearest", behavior: "instant",
+            });
             positionStyleTokenMenu(container, trigger, menu);
         } else {
-            ["top", "max-height", "transform-origin"].forEach((name) => menu.style.removeProperty(name));
+            ["left", "top", "max-height", "transform-origin"].forEach((name) => menu.style.removeProperty(name));
         }
     };
 
