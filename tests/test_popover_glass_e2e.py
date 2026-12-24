@@ -1,6 +1,6 @@
 """Verify that nested controls blur the live page outside their parent.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from io import BytesIO
@@ -25,9 +25,10 @@ def _covered_text_edges(page, clip, covered, *, blur):
     style = "" if blur else """
         [role=listbox] { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
     """
-    visible = page.screenshot(clip=clip, style=style)
+    # Each override starts a new transition even under the 1 ms reduced-motion rule.
+    visible = page.screenshot(clip=clip, style=style, animations="disabled")
     style += f":is({covered}) {{ -webkit-text-fill-color: transparent !important; }}"
-    hidden = page.screenshot(clip=clip, style=style)
+    hidden = page.screenshot(clip=clip, style=style, animations="disabled")
     text = ImageChops.difference(
         Image.open(BytesIO(visible)).convert("RGB"), Image.open(BytesIO(hidden)).convert("RGB")
     ).convert("L")
@@ -35,6 +36,29 @@ def _covered_text_edges(page, clip, covered, *, blur):
         text.crop((0, 0, text.width - 1, text.height)), text.crop((1, 0, text.width, text.height))
     )
     return sum(edges.histogram()[8:])
+
+
+@pytest.mark.parametrize("property_name", ["backdrop-filter", "-webkit-text-fill-color"])
+def test_glass_probe_samples_completed_transitions(disposable_browser, property_name):
+    """Make the temporary screenshot styles transition for longer than a frame."""
+    page = disposable_browser.new_page()
+    try:
+        page.set_content(f"""
+            <style>
+                section {{ position: absolute; inset: 0 auto auto 0; width: 240px; height: 80px; }}
+                section, span {{ transition: {property_name} 10s linear; }}
+                [role=listbox] {{ backdrop-filter: blur(12px); }}
+            </style>
+            <section id="covered"><span>Account details for the selected browser.</span></section>
+            <section role="listbox"></section>
+        """)
+        clip = page.get_by_role("listbox").bounding_box()
+        blurred = _covered_text_edges(page, clip, "#covered", blur=True)
+        sharp = _covered_text_edges(page, clip, "#covered", blur=False)
+        assert sharp > 100, (blurred, sharp)
+        assert blurred < sharp / 4, (blurred, sharp)
+    finally:
+        page.close()
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -57,6 +81,8 @@ def test_select_blurs_the_form_text_it_covers(
     try:
         page = context.new_page()
         page.goto(sidebar_server_url + path)
+        if covered == ".browser-session-status-card":
+            expect(page.locator(f'{covered}:visible:not([aria-busy="true"])')).to_be_visible()
         page.evaluate("document.fonts.ready")
         if covered == ".agent-prompt-input":
             page.locator(covered).fill("Account details for the selected browser. " * 15)

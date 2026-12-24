@@ -1,6 +1,6 @@
 """Account and conversation-type filters share desktop and narrow UI contracts.
 
-Code version: v1.9.6-codex.0
+Code version: v1.9.7-codex.0
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from werkzeug.serving import make_server
 from app.core.config import CrawlConfig
 from app.core.wechat_archive import import_wechat_archive, wechat_archive_path
 from app.core.wechat_history_browser import query_wechat_history
+from app.web import local_resource_routes
 from app.web.app import create_app
 from app.web.config_store import SavedConfigStore
 from app.web.date_display import DateDisplayStore
@@ -36,6 +37,7 @@ from tests.test_browser_chat_effects_e2e import (
     _wait_for_effect_sync,
 )
 from tests.test_wechat_archive import make_archive
+from tests.test_wechat_browser_read_e2e import ControlledRead
 from tests.test_wechat_reconcile import merge, record, source
 
 
@@ -325,6 +327,22 @@ def _dismiss_first_use_guide(page):
         expect(guide).to_be_hidden()
 
 
+def _set_list_sidebar(page, *, expanded):
+    """Wait for the verified list and the sidebar's restored state before toggling."""
+    expect(page.locator("tr[data-chat-session-id]").first).to_be_visible()
+    expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+    toggle = page.locator("#sidebar_toggle")
+    # The template always starts collapsed. sidebar.js sets aria-hidden when it binds.
+    expect(toggle).to_have_attribute("aria-hidden", "false")
+    desired = "true" if expanded else "false"
+    if toggle.get_attribute("aria-expanded") != desired:
+        toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", desired)
+    expect(page.locator("#browser_sidebar")).to_have_attribute(
+        "aria-hidden", "false" if expanded else "true"
+    )
+
+
 @pytest.fixture(scope="module")
 def wechat_server(tmp_path_factory):
     sandbox = tmp_path_factory.mktemp("wechat-browser")
@@ -523,16 +541,7 @@ def test_filters_pagination_and_human_message_variants(
         page.wait_for_load_state("domcontentloaded")
         _dismiss_first_use_guide(page)
         page.get_by_role("link", name="All conversations", exact=True).click()
-        if page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true":
-            page.locator("#sidebar_toggle").click()
-        if (
-            width < 600
-            and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true"
-        ):
-            page.locator("#sidebar_toggle").click()
-            expect(page.locator("#sidebar_toggle")).to_have_attribute(
-                "aria-expanded", "true"
-            )
+        _set_list_sidebar(page, expanded=True)
         page.get_by_role(
             "button", name=re.compile(r"^Filter by WeChat account:")
         ).click()
@@ -542,14 +551,7 @@ def test_filters_pagination_and_human_message_variants(
         )
         page.wait_for_load_state("networkidle")
         _dismiss_first_use_guide(page)
-        if (
-            width < 600
-            and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true"
-        ):
-            page.locator("#sidebar_toggle").click()
-            expect(page.locator("#sidebar_toggle")).to_have_attribute(
-                "aria-expanded", "true"
-            )
+        _set_list_sidebar(page, expanded=True)
         page.get_by_role(
             "button", name=re.compile(r"^Filter by conversation type:")
         ).click()
@@ -558,14 +560,8 @@ def test_filters_pagination_and_human_message_variants(
         expect(page.locator("tr[data-chat-session-id]")).to_have_attribute(
             "data-wechat-conversation-kind", "group"
         )
-        if (
-            width < 600
-            and page.locator("#sidebar_toggle").get_attribute("aria-expanded") == "true"
-        ):
-            page.locator("#sidebar_toggle").click()
-            expect(page.locator("#sidebar_toggle")).to_have_attribute(
-                "aria-expanded", "false"
-            )
+        if width < 600:
+            _set_list_sidebar(page, expanded=False)
         page.get_by_role("link", name="Same title", exact=True).click()
         expect(page.locator(".wechat-chat--group")).to_be_visible()
         # The final transcript can paint before the deferred export menu binds focusin.
@@ -863,7 +859,8 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
         original_pixels = Image.open(
             BytesIO(b64decode(cdp.send("Page.captureScreenshot", screenshot_options)["data"]))
         ).convert("RGB")
-        page.route(destination, lambda route: pending.append(route))
+        # Only hold the outgoing navigation. A cold list can reload the same URL.
+        page.route(destination, pending.append, times=1)
         with page.expect_request(destination, timeout=5_000):
             if activation == "enter":
                 back.press("Enter", no_wait_after=True)
@@ -990,7 +987,7 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
             toggle.click()
         probes = _install_conversation_back_probe(page, ["pageshow"])
         cdp = context.new_cdp_session(page)
-        page.route(re.compile(r"/browser\?"), lambda route: pending.append(route))
+        page.route(re.compile(r"/browser\?"), pending.append, times=1)
         with page.expect_request(
             lambda request: request.is_navigation_request()
             and parse_qs(urlsplit(request.url).query).get("view") == [mode]
@@ -1045,6 +1042,7 @@ def test_conversation_back_restores_scroll_before_contact_return_checkpoint(
         disposable_browser, wechat_server, width=width, message_page=1
     )
     pending = []
+    delayed_list = ControlledRead(local_resource_routes.query_chat_history)
     try:
         checkpoint = page.locator("[data-chat-scrollport]").evaluate("""async scrollport => {
             scrollport.scrollTop = Math.min(850, scrollport.scrollHeight - scrollport.clientHeight);
@@ -1072,7 +1070,7 @@ def test_conversation_back_restores_scroll_before_contact_return_checkpoint(
         destination = back.evaluate("link => link.href")
         probes = _install_conversation_back_probe(page, ["pagehide", "pageshow"])
         cdp = context.new_cdp_session(page)
-        page.route(destination, lambda route: pending.append(route))
+        page.route(destination, pending.append, times=1)
         with page.expect_request(destination, timeout=5_000):
             back.click(no_wait_after=True)
         screenshot = cdp.send("Page.captureScreenshot", {"format": "png"})["data"]
@@ -1093,11 +1091,20 @@ def test_conversation_back_restores_scroll_before_contact_return_checkpoint(
             assert state["skeleton"] is False and state["waiting"] is False, state
             assert state["workspaceBusy"] is state["documentBusy"] is None, state
             assert not state["navigating"] and not state["target"], state
-        pending.pop().continue_()
-        page.wait_for_url(destination)
+        # Force a real pending view, then let the verified document reload the same URL.
+        with patch.object(local_resource_routes, "query_chat_history", delayed_list):
+            pending.pop().continue_()
+            page.wait_for_url(destination)
+            expect(page.locator("[data-wechat-read-pending]")).to_have_attribute("data-state", "running")
+        with page.expect_response(destination) as verified:
+            delayed_list.release_all()
+        assert verified.value.ok and verified.value.request.is_navigation_request()
+        expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
         page.wait_for_load_state("networkidle")
         expect(page.locator("tr[data-chat-session-id]")).to_have_count(1)
+        assert page.url == destination
     finally:
+        delayed_list.release_all()
         for route in pending:
             route.abort()
         context.close()
