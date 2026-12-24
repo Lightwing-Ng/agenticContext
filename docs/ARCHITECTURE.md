@@ -1,6 +1,6 @@
 # Architecture guide
 
-Documentation version: `v1.78.8-codex.0`
+Documentation version: `v1.78.9-codex.0`
 
 ## Runtime flow
 
@@ -149,7 +149,13 @@ archive. SQLite uses `DELETE` journal mode and `synchronous=FULL`, with transact
 updates to changed buckets. Snapshot callers still prepare all input rows; changed
 global ordinals can cause additional buckets to be rewritten. This design targets
 interactive local access and storage density; it does not claim optimal performance
-for every workload. The WeChat database remains separate and unchanged.
+for every workload. The LLM migration excludes both the WeChat archive
+(`messaging/wechat/history.sqlite3`) and its separate live capture store
+(`messaging/wechat_live/capture.sqlite3`).
+
+The loopback recall summary reads one account from the live store. SQLite progress checks
+and per-notice checks share a one-second budget. On timeout the route returns HTTP 503
+without partial counts. The panel clears stale values and retries while the page is visible.
 
 The offline Gemini Takeout importer uses the same typed SQLite payload and browser summaries.
 Its preview distinguishes canonical SQLite authority from a read-only Parquet baseline;
@@ -422,10 +428,11 @@ undocumented consumer callback hostname is assumed. The first approved complete 
 then pinned for that process. OAuth and MCP request streams have
 parser-enforced byte ceilings, including requests without a Content-Length header.
 
-The public catalog contains fourteen tools documented in
-[OPERATIONS.md](OPERATIONS.md): one project-less discovery tool and thirteen project-scoped
-operations, including three durable-check lifecycle tools. Runtime selection remains server-side;
-callers do not select an adaptive or full-operator runtime and no public schema contains a runtime
+Gemini and ChatGPT share the 14 project tools documented in [OPERATIONS.md](OPERATIONS.md).
+One discovers the current project and 13 require a project, including three that manage
+durable checks. ChatGPT also exposes four read-only WeChat archive tools for a default total
+of 18. Gemini cannot discover or call those four tools. Runtime selection remains server-side.
+Callers do not select an adaptive or full-operator runtime and no public schema contains a runtime
 selector. Tool names returned by `tools/list` are resolved by the same dispatcher table, so
 removed compatibility names are neither advertised nor callable. Every call is validated against
 its published closed schema before dispatch (`validate_closed_schema` in the capability
@@ -1785,6 +1792,13 @@ IDs are ignored. A typed `unknown_agent_session` status 404 resets only the curr
 `new`; transport failures retain the selected worker and never retry a mutation. Route switches
 invalidate in-flight status responses and restore only that route's remembered selection.
 Existing workers reject starts for another browser/provider so their snapshots remain attributable.
+
+When the selection is `new`, status uses `unique_active_session_id()` to show the sole running
+worker. Zero or multiple running workers leave `new` without a target. For one running worker,
+status supplies `stop_target_session_id` and `stop_target_run_id`. Stop remains available
+across workspaces while the route hides unrelated conversation details. A stale Stop target
+returns HTTP 409 with `stale_agent_stop_target`.
+
 The status catalog exposes `can_start` and `start_blocked_reason` from the pool's shared capacity
 rule, including active workers outside the current route. This is advisory capacity, not a slot
 reservation: atomic admission still validates capacity and conversation ownership at submission.

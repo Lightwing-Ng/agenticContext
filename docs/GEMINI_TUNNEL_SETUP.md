@@ -1,22 +1,19 @@
 # Gemini Tunnel setup
 
-Documentation version: `v1.4.0-codex.0`
+Documentation version: `v1.4.1-codex.0`
 
 Last verified against the linked provider documentation: 22 Sep 2026.
 
 ## What this connection is
 
-AgenticContext gives Gemini the same fourteen MCP tools used by the ChatGPT
-connection, but it does not send Gemini through OpenAI Secure MCP Tunnel. Gemini Custom Apps
-connect to a public HTTPS Streamable HTTP endpoint. AgenticContext therefore keeps the two
-transports separate:
+Gemini receives the 14 project tools it shares with ChatGPT. ChatGPT's default catalog
+contains 18 tools, including four read-only WeChat archive tools that Gemini cannot
+discover or call. The optional iPhone grant applies only to ChatGPT.
+Gemini Custom Apps connect to a separate public HTTPS Streamable HTTP endpoint.
 
 ```text
-ChatGPT -> OpenAI Secure MCP Tunnel -> loopback /mcp
-Gemini  -> dedicated public HTTPS hostname -> OAuth 2.1 -> /mcp/gemini
-                                              |
-                                              v
-                                the same fourteen-tool MCP service
+ChatGPT -> OpenAI Secure MCP Tunnel -> loopback /mcp                   (18 by default)
+Gemini  -> dedicated public HTTPS hostname -> OAuth 2.1 -> /mcp/gemini (14 project tools)
 ```
 
 The Gemini hostname exposes only OAuth discovery, authorization, token exchange, and

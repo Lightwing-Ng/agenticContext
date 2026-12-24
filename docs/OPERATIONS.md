@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.70.1-codex.0`
+Documentation version: `v1.70.2-codex.0`
 
 ## Bounded native resource details
 
@@ -1017,9 +1017,10 @@ For persistent opt-in, place an owner-only `network-access.json` beside the reso
 `settings.json`, outside the repository. On macOS the default location is
 `~/Library/Application Support/agenticContext/network-access.json`. Its JSON object contains
 `host` (`0.0.0.0` for LAN or `127.0.0.1` for loopback) and `agent_password` (a string containing
-exactly six ASCII digits). Keep POSIX permissions at `0600`, or restrict the Windows file ACL
-to its owner. The file stores the PIN as a local credential, as Worthward's configuration does;
-never add it to Git, logs, exported cache settings, or the shared synchronization ledger.
+exactly six ASCII digits). Use mode `0600` on POSIX. Any group or other permission causes
+the application to ignore both values. On Windows, restrict the file ACL to its owner.
+The file stores the PIN as a local credential, as Worthward's configuration does.
+Never add it to Git, logs, exported cache settings, or the shared synchronization ledger.
 Both values must be valid, otherwise the file contributes no bind or credential. Missing,
 malformed, oversized, unreadable, or symlinked files fail closed. Existing current and legacy
 environment overrides still take precedence. A normal service restart applies the saved bind;
@@ -1455,7 +1456,8 @@ Runtime behavior:
   written, and a save that cannot establish the boundary is refused rather than stored more
   widely. The Tunnel status line reports that refusal, and any other storage or transport save
   failure, until the next credential edit; narrow layouts show it in the sidebar with the rest of
-  the Tunnel status. A file saved before this boundary existed is narrowed when it is next read.
+  the Tunnel status. The loader tries to narrow legacy credentials before reading them.
+  If owner-only access cannot be verified, the Tunnel treats the pair as unconfigured.
 - A client left behind by a killed service is stopped before a new one starts, on macOS and Windows
   alike. Ownership requires a `tunnel-client run` command whose `--pid.file` and
   `--health.url-file` arguments are this state folder's files. Each candidate's process start time
@@ -1754,11 +1756,12 @@ and API key.
 
 ### Gemini Custom App connection
 
-Select **Gemini** in Agent → Tunnel to configure the independent Gemini transport. It reuses the
-same exact fourteen-tool catalog and project authority but does not reuse the OpenAI Tunnel ID, API key,
-control plane, local bearer, or supervised process. Gemini requires a stable public HTTPS MCP URL,
-so the operator supplies a dedicated reverse tunnel and AgenticContext supplies a static OAuth 2.1
-client with PKCE S256.
+Select Gemini in Agent → Tunnel to configure the independent Gemini transport. Gemini shares
+14 project tools and the same project authority with ChatGPT. The four read-only WeChat tools
+bring ChatGPT's default total to 18 and are unavailable to Gemini. Gemini uses its own transport
+without the OpenAI Tunnel ID, API key, control plane, local bearer, or supervised process.
+For a stable public HTTPS MCP URL, the operator supplies a dedicated reverse tunnel
+and AgenticContext supplies a static OAuth 2.1 client with PKCE S256.
 
 Follow [GEMINI_TUNNEL_SETUP.md](GEMINI_TUNNEL_SETUP.md) for the complete setup, Cloudflare named-
 tunnel example, current consumer-account prerequisites, Gemini Connected Apps steps, verification,
