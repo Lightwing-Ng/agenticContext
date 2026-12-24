@@ -1,6 +1,6 @@
 """Prove complete test partitions and fail-closed branch-coverage aggregation.
 
-Code version: v1.3.0-codex.0
+Code version: v1.4.0-codex.0
 """
 
 from __future__ import annotations
@@ -135,6 +135,38 @@ def test_browser_setup_allowance_balances_one_large_module_and_many_small_module
     assert max(map(len, partition)) <= 9
     assert max(costs) - min(costs) <= shards.BROWSER_SETUP_BYTES + 4096
     assert set(path for group in partition for path in group) == set(sizes)
+
+
+def test_browser_fixtures_in_mixed_modules_share_the_setup_budget(project):
+    """Equally sized unit files must not hide a cluster of browser sessions."""
+    mixed = set()
+    for index in range(shards.SHARD_COUNT**2):
+        path = project / "tests" / f"test_mixed_{index:02d}.py"
+        if index % shards.SHARD_COUNT == 0:
+            mixed.add(path.relative_to(project).as_posix())
+            argument = "disposable_browser"
+        else:
+            argument = "tmp_path"
+        body = f"def test_probe({argument}): pass".encode().ljust(128)
+        path.write_bytes(body + b"\n")
+
+    inventory = shards.test_inventory(project)
+    groups = shards.partition(inventory)
+    assert groups == shards.partition(list(reversed(inventory)))
+    assert all(len(mixed.intersection(group)) == 1 for group in groups)
+    assert all(sum("_e2e" in path for path in group) == 1 for group in groups)
+
+
+def test_line_endings_preserve_assignment_but_invalidate_old_receipts(project):
+    files = sorted((project / "tests").glob("test_e2e_*.py"))
+    for path in files:
+        path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+    groups = shards.partition(shards.test_inventory(project))
+    artifacts = _bundles(project)
+    files[-1].write_bytes(files[-1].read_bytes().replace(b"\n", b"\r\n"))
+    assert shards.partition(shards.test_inventory(project)) == groups
+    with pytest.raises(ValueError, match="stale"):
+        shards.verified_coverage_files(project, artifacts, CONTEXT)
 
 
 def test_an_incomplete_inventory_cannot_create_empty_quality_shards():
