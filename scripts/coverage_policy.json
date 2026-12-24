@@ -1,5 +1,5 @@
 {
-  "version": "v1.0.1-codex.0",
+  "version": "v1.1.0-codex.0",
   "groups": [
     {
       "name": "LLM SQLite persistence",
@@ -46,6 +46,48 @@
         "app/core/wechat_mac_refresh_cipher.py",
         "app/core/wechat_mac_refresh_projection.py"
       ],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "Media SQLite persistence",
+      "paths": ["app/core/media_sqlite.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "Chat history browser",
+      "paths": ["app/core/chat_history_browser.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "Local media browser and catalog loaders",
+      "paths": ["app/core/local_media_browser.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "Gemini source turns",
+      "paths": ["app/core/gemini_source_turns.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "WeChat live capture",
+      "paths": ["app/core/wechat_live_capture.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "WeChat live store",
+      "paths": ["app/core/wechat_live_store.py"],
+      "minimum_line_percent": 70,
+      "minimum_branch_percent": 50
+    },
+    {
+      "name": "YouTube cache",
+      "paths": ["app/core/youtube_cache.py"],
       "minimum_line_percent": 70,
       "minimum_branch_percent": 50
     }

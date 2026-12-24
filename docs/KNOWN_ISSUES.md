@@ -1,6 +1,14 @@
 # Known operating constraints and behavior-change history
 
-Documentation version: `v1.29.1-claude.0`
+Documentation version: `v1.30.0-codex.0`
+
+## Private configuration reads on 24 Dec 2026
+
+- On POSIX, any group or other permission on `network-access.json` disables both file-based
+  settings. Use mode `0600` to supply the LAN bind address and PIN. Environment overrides
+  still take precedence.
+- The ChatGPT Tunnel still attempts to narrow legacy credential files. If it cannot verify
+  owner-only access, it treats the pair as unconfigured until access is repaired.
 
 ## Concurrent cache tasks on 30 Sep 2026
 
@@ -211,10 +219,11 @@ Documentation version: `v1.29.1-claude.0`
   strict composer and authenticated-conversations readiness, exact Build model readback, and
   receipt-bearing turns. It uses page-local authenticated requests without exporting cookies or
   cloning an Edge profile, so choosing Safari does not enter Edge's credential-storage path.
-- Safari Gemini and Claude remain valid source-only Agent routes: they may check the account and
-  browse Recent sessions and Projects, and the selection persists without an Edge fallback. Full
-  Agent execution stays disabled; choose Edge or Chrome to start a Gemini or Claude task. Safari
-  Jury is a separate runtime: ChatGPT, Grok, and Gemini jurors can submit prompts from one owned
+- On 14 Sep 2026, Safari Gemini and Claude supported account checks, Recent sessions, and
+  Projects with persistent selection and no Edge fallback. Full Agent tasks required Edge
+  or Chrome. [Safari Claude gained execution on 30 Sep 2026](#safari-claude-agent-execution-on-30-sep-2026).
+  Safari Gemini remains source-only for Agent tasks. In the separate Safari Jury runtime,
+  ChatGPT, Grok, and Gemini jurors can submit prompts from one owned
   Safari window, while Claude is available only to an Edge- or Chrome-backed Jury.
 - Safari automation still serializes owned windows across local processes and closes only the
   task-owned window at completion. A leftover task window from a dead or same-process owner is

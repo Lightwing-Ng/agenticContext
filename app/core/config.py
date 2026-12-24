@@ -1,12 +1,13 @@
 """Configuration helpers."""
 
-# Code version: v1.26.0-codex.0
+# Code version: v1.26.1-codex.0
 
 from __future__ import annotations
 
 import json
 import math
 import os
+import stat
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -214,7 +215,10 @@ def load_network_access_config() -> dict[str, str]:
     """Fail closed unless the private launch file contains both a bind and a valid PIN."""
     path = network_access_config_path()
     try:
-        if path.is_symlink():
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            return {}
+        if os.name == "posix" and stat.S_IMODE(mode) & 0o077:
             return {}
         with path.open("r", encoding="utf-8") as config_file:
             raw = config_file.read(4_097)

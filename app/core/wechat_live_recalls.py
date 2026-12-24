@@ -1,11 +1,12 @@
 """Count account-scoped Live recall evidence without scanning the full archive.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from contextlib import closing
 import json
 import sqlite3
+from time import monotonic
 
 from .wechat_archive import wechat_archive_path
 from .wechat_live_media import _recalled_candidate, _reference
@@ -13,6 +14,9 @@ from .wechat_live_receipts import receipt_matches, retained_kind
 from .wechat_live_store import _database_generation, _path, _reader_uri, media_event
 from .wechat_recall_notices import recall_notice
 from .wechat_recall_originals import _readable
+
+
+_SUMMARY_BUDGET_SECONDS = 1.0
 
 
 def _outcome(db, root, notice, has_media, *, owner):
@@ -38,13 +42,21 @@ def _outcome(db, root, notice, has_media, *, owner):
 
 
 def live_recall_summary(local_store_root, account):
-    """Report one snapshot of observed notices, never an estimate of missed messages."""
+    """Report a complete snapshot or time out without publishing partial counts."""
+    deadline = monotonic() + _SUMMARY_BUDGET_SECONDS
+
+    def check_deadline():
+        if monotonic() >= deadline:
+            raise TimeoutError("Live recall statistics exceeded the request budget.")
+
     path = _path(wechat_archive_path(local_store_root))
     generation = _database_generation(path)
     uri = _reader_uri(path)
     if not uri:
         return None
     with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
+        # Aggregates and legacy scans can run for a long time before yielding a row.
+        db.set_progress_handler(lambda: monotonic() >= deadline, 1_000)
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         checkpoint = db.execute(
@@ -76,6 +88,7 @@ def live_recall_summary(local_store_root, account):
             f"SELECT * FROM events{indexed} WHERE account=? AND ordinal % 2 = 1",
             (account,),
         ):
+            check_deadline()
             try:
                 evidence = json.loads(notice["provenance"])
             except (TypeError, ValueError):
@@ -84,6 +97,7 @@ def live_recall_summary(local_store_root, account):
                 counts[_outcome(db, local_store_root, notice, "retained_media" in tables, owner=owner)] += 1
     if _database_generation(path) != generation:
         raise ValueError("The live capture database was replaced.")
+    check_deadline()
     total = sum(counts.values())
     return dict(
         counts, notices=total, paired=total - counts["placeholders"] - counts["unmatched"],

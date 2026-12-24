@@ -1,12 +1,14 @@
 # agenticContext
 
-Documentation version: `v1.37.1-codex.0`
+Documentation version: `v1.37.2-codex.0`
 
 agenticContext is a local Flask web console for preserving and using AI context
 across conversations, media, prompts, projects, and browser agents. It caches
 media from the currently signed-in X account's Likes timeline, Grok's Files
-library, and configured ChatGPT projects or sessions. Its formal text caches also
-cover ChatGPT Chat, Gemini, Grok, Claude Chat, and Zhihu. Separate local
+library, and configured ChatGPT projects or sessions. From the local computer,
+you can cache a single YouTube link as MP4 video or M4A audio.
+Text caches cover ChatGPT Chat, Microsoft Copilot, Gemini, Grok, Claude Chat,
+and Zhihu. Separate local
 Claude Code and Codex sources preserve app and CLI conversations through
 `Read local sessions`; source transcripts stay read only. It stores media and text
 history locally and provides a browser for reviewing, deleting, and restoring
@@ -99,12 +101,13 @@ endpoint through port forwarding, a public tunnel, or a reverse proxy.
 - macOS or Windows with a supported Python 3.13 or newer interpreter; the resolver prefers the
   host `python3` or the Windows `py -3` launcher when it is supported, then tries unversioned
   platform installations
-- A signed-in Chrome or Edge session on Windows, or Chrome, Edge, or Safari on macOS, for the
-  source you want to cache
+- A signed-in session for browser-backed sources such as Microsoft Copilot. Browser options
+  depend on the source and include Chrome and Edge on both platforms and Safari on macOS.
 - A signed-in Chrome or Edge session for the Zhihu Cache source or the optional Beta archive;
   Safari is not supported for either Zhihu workflow
 - Playwright Chromium for Chromium-backed X, Grok, and ChatGPT automation
-- `yt-dlp` for X media downloads
+- `yt-dlp` for X and YouTube media downloads. YouTube also requires FFmpeg and `ffprobe`.
+  The optional dedicated YouTube runtime requires Node.js.
 - An authenticated ChatGPT, Gemini, Grok, or Claude Web account for the optional Computer Use Agent
   workspace; macOS Safari supports ChatGPT, Grok, and Claude execution plus Gemini source-only
   browsing, while full Gemini execution requires Edge or Chrome
@@ -226,4 +229,6 @@ Start with the [documentation index](docs/README.md) to distinguish current cont
 - The default Chrome profile path follows the host platform: macOS uses
   `~/Library/Application Support/Google/Chrome`, while Windows uses
   `%LOCALAPPDATA%\Google\Chrome\User Data`.
-- Media download relies on `yt-dlp --cookies-from-browser chrome`.
+- X media downloads use `yt-dlp --cookies-from-browser` with the selected X browser and
+  profile where applicable. YouTube requests are anonymous and use no browser cookies.
+  Videos that require sign-in may be unavailable.

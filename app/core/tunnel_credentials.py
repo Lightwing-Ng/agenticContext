@@ -1,6 +1,6 @@
 """Local storage for the OpenAI Secure MCP Tunnel credential pair.
 
-Code version: v1.2.0-claude.0
+Code version: v1.2.1-codex.0
 
 The Tunnel connection lets ChatGPT reach this computer through an OpenAI
 platform Tunnel. It needs a Tunnel ID (``tunnel_...``) and an API key that is
@@ -61,27 +61,36 @@ def default_tunnel_credentials_path() -> Path:
 def load_tunnel_credentials(path: Path | None = None) -> TunnelCredentials:
     """Load the saved pair, or an empty pair when none is readable."""
     resolved_path = path if path is not None else default_tunnel_credentials_path()
+    if not _narrow_legacy_file(resolved_path):
+        return TunnelCredentials()
     try:
         payload = json.loads(resolved_path.read_text())
     except (OSError, json.JSONDecodeError):
         return TunnelCredentials()
     if not isinstance(payload, dict):
         return TunnelCredentials()
-    _narrow_legacy_file(resolved_path)
     return TunnelCredentials(
         tunnel_id=str(payload.get("tunnel_id") or "").strip(),
         api_key=str(payload.get("api_key") or "").strip(),
     )
 
 
-def _narrow_legacy_file(path: Path) -> None:
-    """Bring a file saved before the shared boundary under it, without failing a read."""
+def _narrow_legacy_file(path: Path) -> bool:
+    """Narrow legacy permissions and allow reads only after owner-only verification."""
     if not owner_only_problem(path):
-        return
+        return True
     try:
         ensure_owner_only(path)
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         LOGGER.warning("Tunnel credentials are not owner-only: %s", exc)
+        return False
+    problem = owner_only_problem(path)
+    if problem:
+        LOGGER.warning("Tunnel credentials are not owner-only: %s", problem)
+        return False
+    return True
 
 
 def save_tunnel_credentials(

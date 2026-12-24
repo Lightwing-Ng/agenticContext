@@ -1,6 +1,6 @@
 """Behavioral tests for private, persistent LAN launch settings.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ def private_network_config(
 
 def write_network_config(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
+    path.chmod(0o600)
 
 
 def assert_network_configuration_is_closed() -> None:
@@ -88,6 +89,21 @@ def test_complete_private_settings_supply_both_launch_host_and_pin(
     assert not validate_agent_access_password("135790")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes only")
+@pytest.mark.parametrize("mode", (0o640, 0o604, 0o620, 0o601))
+def test_group_or_other_permissions_disable_both_host_and_pin(
+    private_network_config: Path,
+    mode: int,
+) -> None:
+    write_network_config(
+        private_network_config,
+        {"host": "0.0.0.0", "agent_password": "246810"},
+    )
+    private_network_config.chmod(mode)
+
+    assert_network_configuration_is_closed()
+
+
 @pytest.mark.parametrize(
     "payload",
     (
@@ -121,6 +137,7 @@ def test_malformed_private_settings_fail_closed(
     raw: bytes,
 ) -> None:
     private_network_config.write_bytes(raw)
+    private_network_config.chmod(0o600)
 
     assert_network_configuration_is_closed()
 
@@ -132,6 +149,7 @@ def test_private_settings_enforce_the_read_limit(
 ) -> None:
     raw = json.dumps({"host": "0.0.0.0", "agent_password": "246810"})
     private_network_config.write_text(raw.ljust(length), encoding="utf-8")
+    private_network_config.chmod(0o600)
 
     if length == 4_096:
         assert config.resolve_listen_host() == "0.0.0.0"

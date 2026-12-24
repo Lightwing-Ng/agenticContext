@@ -1,6 +1,6 @@
 """Behavioral checks for critical coverage policy enforcement.
 
-Code version: v1.0.0-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from copy import deepcopy
@@ -47,6 +47,28 @@ def test_each_coverage_floor_can_independently_fail(report, policy, field, value
     report["files"]["app/core/storage.py"]["summary"][field] = value
     _, violations = check_coverage(report, policy)
     assert violations == ["Critical coverage floor not met: Critical storage"]
+
+
+@pytest.mark.parametrize("module", [
+    "media_sqlite", "chat_history_browser", "local_media_browser", "gemini_source_turns",
+    "wechat_live_capture", "wechat_live_store", "youtube_cache",
+])
+def test_project_policy_enforces_each_module_even_when_others_are_fully_covered(module):
+    policy_path = Path(__file__).resolve().parents[1] / "scripts/coverage_policy.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    files = {
+        path: {"summary": {
+            "num_statements": 100, "covered_lines": 100,
+            "num_branches": 100, "covered_branches": 100,
+        }}
+        for group in policy["groups"] for path in group["paths"]
+    }
+    report = {"meta": {"branch_coverage": True}, "files": files}
+    target = files[f"app/core/{module}.py"]["summary"]
+    for lines, branches, expected_failures in [(70, 50, 0), (69, 50, 1), (70, 49, 1)]:
+        target.update(covered_lines=lines, covered_branches=branches)
+        _, violations = check_coverage(report, policy)
+        assert len(violations) == expected_failures
 
 
 def test_missing_required_path_fails_even_with_another_fully_covered_module(report, policy):

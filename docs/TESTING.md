@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.52.1-codex.0`
+Documentation version: `v1.53.0-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -284,8 +284,8 @@ partial coverage below 55%; incomplete shard settings or additional test filters
 Without these variables, the launchers still run the complete suite with the existing
 55% branch-coverage threshold.
 
-The required Linux and Windows checks are the final aggregate jobs. Each requires all
-eight successful shard jobs and exactly eight artifacts bound to the current commit,
+Linux and Windows have separate aggregate jobs. Each requires all eight successful
+shards for its own platform and exactly eight artifacts bound to the current commit,
 run, attempt, platform, file inventory, selected files, and coverage hashes. Raw branch
 coverage uses relative application paths and is combined before enforcing the same
 55% global threshold. Missing, stale, duplicate, altered, or non-branch artifacts fail
@@ -754,7 +754,8 @@ The Tunnel tests also revoke ChatGPT bearer authority between HTTP authenticatio
 admission, including later calls in a batch, while preserving already admitted work and its
 uncertain-outcome reporting.
 
-The Tunnel tests pin the exact fourteen-tool public catalog, closed-schema enforcement,
+The Tunnel tests pin the 14 shared project tools and the four additional read-only WeChat
+tools in ChatGPT's default catalog of 18. They verify closed-schema enforcement,
 discovery/dispatcher agreement, rejection of removed compatibility names, direct invocation
 without runtime selectors, current-project discovery, durable compare-and-swap selection
 revisions, preferred project sets that do not narrow registry authority, explicit project
@@ -821,8 +822,9 @@ authorization-server metadata, exact
 client/resource/scope/redirect binding, mandatory PKCE S256, one-time authorization codes,
 short-lived access tokens, refresh tokens, signature and expiry failure, public-Host path
 confinement, exact pending-callback review and single-use local approval, bearer challenges, credential-
-generation-scoped Active evidence, provider-attributed activity, and identical fourteen-tool
-discovery. Rotation tests also assert the generation-scoped `recent_usage` and cumulative
+generation-scoped Active evidence, and provider-attributed activity. Gemini discovers only
+the 14 project tools and cannot invoke ChatGPT's WeChat tools. Rotation tests also assert the
+generation-scoped `recent_usage` and cumulative
 call count after the bounded history evicts older calls, reject a previously authenticated
 request if its credential rotates before tool admission, and exclude older in-flight calls.
 Batch rotation preserves completed item responses, refuses every remaining valid request ID
@@ -933,7 +935,9 @@ check, as described in [Jury](JURY.md).
 The canonical local and CI quality gate is `scripts/check.sh` on macOS/Linux and
 `scripts/check.ps1` on Windows. The gates run, in order:
 
-1. Installed requirement-version validation, `pip check`, and a local-environment `pip-audit` scan.
+1. Installed requirement-version validation, `pip check`, and one strict `pip-audit`
+   scan of the installed environment. Each Linux and Windows shard uses its platform's launcher
+   for this audit after installing `requirements.txt`.
 2. Ruff static checks over `main.py`, `app/`, `tests/`, and `scripts/`.
 3. Offline Markdown file, image, and heading links in the repository documentation.
 4. `node --check` for every first-party JavaScript file in `app/web/static/`.
@@ -945,11 +949,13 @@ The canonical local and CI quality gate is `scripts/check.sh` on macOS/Linux and
 The coverage report is written to `test-results/coverage.json`; all generated test artifacts are
 ignored by Git. The gate enforces a 55% combined statement-and-branch coverage floor and the
 independent statement and branch floors in `scripts/coverage_policy.json`. Each required group
-must have at least 70% statement coverage and 50% branch coverage. The policy names LLM SQLite,
-resource persistence, WeChat exchange and recovery, derived publication, native restoration, and
-Mac refresh. A missing required module, missing branch measurements, or missing policy fails the
-gate. Application coverage includes `app/`; maintenance scripts and `main.py` have behavioral
-tests but are not included in that percentage.
+must have at least 70% statement coverage and 50% branch coverage. The policy covers LLM
+and media SQLite, resource persistence, chat history, the local media browser including
+catalog loaders, Gemini source turns, and YouTube caching. WeChat groups
+cover exchange and recovery, derived publication, native restoration, Mac refresh, live
+capture, and the live store. A missing required module, missing branch measurements, or
+missing policy fails the gate. Application coverage includes `app/`. Maintenance scripts and
+`main.py` have behavioral tests but are outside that percentage.
 Override `AGENTIC_CONTEXT_COVERAGE_MINIMUM` only for an intentional local diagnostic, never to make a
 regression pass.
 
@@ -960,10 +966,10 @@ or lower the threshold to mask a gap.
 
 ### Temporary Pillow protection
 
-The dependency checks run `python -m scripts.audit_dependencies requirements`
-against the installation plan and `python -m scripts.audit_dependencies local`
-against installed packages. Both run strict pip-audit scans. The original JSON
-is in `test-results/pip-audit-*.json` and the hosted jobs retain these files as dependency audit artifacts.
+Both launchers run `python -m scripts.audit_dependencies local` against installed packages.
+The wrapper uses `pip-audit --local --strict` and saves the original JSON in
+`test-results/pip-audit-local.json`. The hosted jobs retain this report as an artifact.
+For a separate review of the installation plan, run `python -m scripts.audit_dependencies requirements`.
 
 Until 7 Jan 2027 at 00:00 UTC, the only permitted finding is
 [CVE-2026-137940](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
@@ -994,9 +1000,12 @@ real-account completeness.
 ## CI portability contract
 
 GitHub Actions is the canonical clean-room gate. Linux and Windows retain complete Python 3.13
-minimum-version suites, partitioned into eight deterministic shards per platform. Aggregation
-requires every successful shard, the exact test inventory, matching commit/run/attempt/platform
-identities, and verified branch-coverage artifacts before applying global and critical-path floors.
+minimum-version suites, partitioned into eight deterministic shards per platform. Linux
+`check` requires `check-shards`, `check-python314`, and `check-macos`. It does not depend on
+the Windows shards. The separate `check-windows` job requires `check-windows-shards`.
+Each aggregate requires its platform's successful shards, the exact test inventory, matching
+commit/run/attempt/platform identities, and verified branch-coverage artifacts before applying
+global and critical-path floors.
 The runners use Node.js 22 and UTC.
 
 The ordinary Linux and Windows shards also require passing rendered progress tests
