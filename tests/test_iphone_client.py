@@ -3,7 +3,7 @@
 Ported from iPhone Use 0.3.10 tests/test_client.py
 (MIT, Copyright (c) 2026 ZHONG XIN); see app/core/iphone/LICENSE-iphone-use.txt.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 """
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -160,7 +160,10 @@ class ClientTests(unittest.TestCase):
                 client.close()
 
     def test_mutation_timeout_is_uncertain_and_never_replayed(self):
+        received = threading.Event()
+
         def respond(method, path, body, requests):
+            received.set()
             return 200, {"value": None}, 0.15, False
 
         with fake_server(respond) as (url, requests, _):
@@ -172,7 +175,10 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "action_uncertain")
                 self.assertTrue(caught.exception.uncertain)
                 self.assertIsNone(client.connection)
-                self.assertEqual(len(requests), 1)
+                # The client can time out before the server thread records the tap.
+                self.assertTrue(received.wait(timeout=2))
+                self.assertEqual(requests, [("POST", "/session/existing/wda/tap", {"x": 100, "y": 200})])
+                self.assertEqual(len(client.records), 1)
                 self.assertEqual(client.records[-1]["endpoint"], "/session/:id/wda/tap")
             finally:
                 client.close()

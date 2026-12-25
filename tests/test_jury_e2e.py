@@ -1,6 +1,6 @@
 """Rendered Jury readiness, review evidence, and one-question session behavior.
 
-Code version: v1.3.12-codex.0
+Code version: v1.3.13-codex.0
 """
 
 from copy import deepcopy
@@ -16,13 +16,15 @@ from tests import test_sidebar_e2e as fixtures
 
 sidebar_server_url = fixtures.sidebar_server_url
 macos_sidebar_server_url = fixtures.macos_sidebar_server_url
+_USE_MACOS_EDGE = Path("/Applications/Microsoft Edge.app").exists()
 
 
-@pytest.fixture(scope="module")
+# A stalled Edge renderer can block navigation in subsequent fresh contexts.
+@pytest.fixture(scope="function" if _USE_MACOS_EDGE else "module")
 def jury_browser():
     """Use isolated Edge on the requested host without opening its signed-in profile."""
     with sync_playwright() as playwright:
-        if Path("/Applications/Microsoft Edge.app").exists():
+        if _USE_MACOS_EDGE:
             browser = playwright.chromium.launch(channel="msedge", headless=True)
         else:
             browser = fixtures._launch_disposable_browser(playwright)

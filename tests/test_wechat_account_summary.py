@@ -1,6 +1,6 @@
 """Account lists consume only a verified shard of the current publication.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from contextlib import closing
@@ -310,28 +310,44 @@ def test_primary_summary_rejects_unpublished_or_replaced_primary_archive(snapsho
     assert summary.read_primary_account_summary(snapshot_store.store, **parameters) is None
 
 
-def test_worker_republishes_a_verified_shard_after_archive_changes(snapshot_store):
+def test_worker_republishes_a_verified_shard_after_archive_changes(snapshot_store, monkeypatch):
     root = snapshot_store.store
     # Give the worker's own connection the real source path, without preparing a
     # snapshot in the test or invoking any browser request.
     worker = WechatSummaryWorker(root, interval_seconds=0.02)
+    updated = Event()
+    set_state = worker._set_state
+
+    def pause_after_publication(state):
+        set_state(state)
+        if state == "ready":
+            # Keep the next poll outside the fixture's uncommitted SQLite transaction.
+            updated.wait()
+
+    monkeypatch.setattr(worker, "_set_state", pause_after_publication)
 
     def wait_for_title(title):
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
+            # The manifest is readable before the worker finishes validating its source.
+            state = worker.wait_for_publication(timeout=0.03)
+            assert state in {"running", "ready"}
+            if state != "ready":
+                continue
             page = summary.read_account_summary(root, account=_ACCOUNT, sort="newest", page=1)
             if page is not None and page.sessions[0].conversation_title == title:
                 return
-            assert worker.wait_for_publication(timeout=0.03) != "failed"
         pytest.fail("The worker did not publish the expected summary.")
 
     worker.start()
     try:
         wait_for_title("Synthetic conversation")
-        with sqlite3.connect(snapshot_store.repository.path) as connection:
+        with closing(sqlite3.connect(snapshot_store.repository.path)) as connection, connection:
             connection.execute("UPDATE conversations SET title='Background replacement'")
+        updated.set()
         wait_for_title("Background replacement")
     finally:
+        updated.set()
         worker.shutdown()
 
 
