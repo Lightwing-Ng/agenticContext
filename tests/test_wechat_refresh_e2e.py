@@ -1,10 +1,12 @@
 """WeChat refresh actions retain shared geometry, scope, and honest progress.
 
-Code version: v1.13.0-codex.0
+Code version: v1.13.1-codex.0
 """
 
 from __future__ import annotations
 
+from contextlib import closing
+import sqlite3
 from threading import Thread
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -192,6 +194,38 @@ def test_refresh_is_visible_only_for_configured_private_and_group_chats(
         if expected:
             expect(refresh).to_be_visible()
         expect(page.get_by_role("link", name="Export conversation as CSV", exact=True)).to_be_visible()
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_refresh_requires_verified_identity_even_with_configured_keys(
+    disposable_browser, roster_server, roster_app, monkeypatch, width,
+):
+    service = roster_app.app.extensions["wechat_mac_refresh"]
+    monkeypatch.setattr(service, "platform", "darwin")
+    monkeypatch.setattr(service.registry, "references", lambda owner: [object()] if owner == roster_app.owner else [])
+    history = roster_fixtures.wechat_archive_path(roster_app.store)
+    address = roster_server + "/browser?" + urlencode({
+        "view": "text", "source": "wechat", "account": "account:" + roster_app.owner,
+        "chat_kind": "direct", "session": roster_app.direct,
+    })
+    context = disposable_browser.new_context(viewport={"width": width, "height": 844}, reduced_motion="reduce")
+    page = context.new_page()
+    try:
+        page.goto(address, wait_until="networkidle")
+        refresh = page.get_by_role("button", name="Refresh chat history", exact=True)
+        expect(refresh).to_have_count(1)
+        with closing(sqlite3.connect(history)) as connection, connection:
+            connection.execute("UPDATE partitions SET identity_status='Source account unconfirmed'")
+        page.goto(address, wait_until="networkidle")
+        expect(page.get_by_text("A synthetic private message", exact=True)).to_be_visible()
+        expect(page.locator("[data-wechat-conversation-refresh]")).to_have_count(0)
+        response = context.request.post(
+            roster_server + "/api/browser/wechat/refresh", data={"session_id": roster_app.direct},
+        )
+        assert response.status == 409
+        assert "verified private or group conversation" in response.json()["error"]
     finally:
         context.close()
 

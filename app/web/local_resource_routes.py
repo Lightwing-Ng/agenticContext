@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.31.1-codex.0
+# Code version: v1.31.2-codex.0
 
 from __future__ import annotations
 
@@ -869,6 +869,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                 and conversation_refresh_available(
                     app.extensions[WECHAT_REFRESH_EXTENSION],
                     text_page.current_session.messaging,
+                    text_page.current_session.stable_id,
                 )
             ),
             prompt_page=prompt_page,
