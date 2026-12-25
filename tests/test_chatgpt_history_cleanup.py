@@ -1,6 +1,6 @@
 """Regression coverage for recoverable local ChatGPT trace cleanup."""
 
-# Code version: v1.3.0-codex.0
+# Code version: v1.3.1-codex.0
 
 import hashlib
 import json
@@ -16,7 +16,12 @@ from app.core.chatgpt_history_cleanup import (
     plan_history_cleanup,
 )
 from app.core.job_lock import CacheTaskLock
-from app.core.resource_persistence import CHATGPT_HISTORY_SCHEMA, read_parquet_rows, write_parquet_rows_atomic
+from app.core.resource_persistence import (
+    CHATGPT_HISTORY_SCHEMA,
+    ResourceReadError,
+    read_parquet_rows,
+    write_parquet_rows_atomic,
+)
 
 
 def fixture_rows():
@@ -33,6 +38,28 @@ def fixture_rows():
         rows.append({"conversation_id": "fixture", "message_key": f"fixture:{index}",
                      "message_index": index, "schema_version": 2, "role": role, "content_text": text})
     return rows
+
+
+def test_cleanup_does_not_read_legacy_bytes_for_a_dangling_history_link(tmp_path, monkeypatch):
+    path = tmp_path / "llm" / "chatgpt" / "history.sqlite3"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / "missing.sqlite3")
+    legacy = path.with_suffix(".parquet")
+    legacy.write_bytes(b"legacy history")
+    read_bytes = Path.read_bytes
+
+    def guarded_read(candidate):
+        if candidate == legacy:
+            pytest.fail("Cleanup must not use superseded history bytes.")
+        return read_bytes(candidate)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read)
+    with pytest.raises(ResourceReadError):
+        clean_history(tmp_path, set(), apply=True)
+    with pytest.raises(ResourceReadError):
+        normalize_history_markdown(tmp_path, apply=True)
+    assert path.is_symlink()
+    assert not (tmp_path / "recovery").exists()
 
 
 def test_plan_preserves_prompts_final_json_and_unreviewed_prose():

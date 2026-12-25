@@ -1,6 +1,6 @@
 """Background import of local Claude Code transcripts into their own cache."""
 
-# Code version: v1.1.0-codex.0
+# Code version: v1.1.1-codex.0
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from typing import Any
 from .cache_service_support import (
     CooperativeCacheWorker,
     append_shadow_backup_completion,
+    read_snapshot_history,
     summarize_status_error,
 )
 from .cache_task_coordinator import CacheTaskCoordinator, CacheTaskIdentity
 from .claude_code_history import claude_code_history_path, import_claude_code_history
 from .config import LOCAL_STORE_ROOT, CrawlConfig
 from .job_lock import CacheTaskLock
-from .resource_persistence import read_resource_rows
 from .shadow_backup import ShadowBackupService
 from .state import TaskSnapshot, TaskState
 
@@ -39,14 +39,12 @@ def build_claude_code_initial_snapshot(
         progress_unit="sessions",
         performance_metrics={"content_mode": "text", "source_kind": "local"},
     )
-    rows = read_resource_rows(history_path)
-    if rows is None and (history_path.exists() or history_path.with_suffix(".parquet").exists()):
-        snapshot.last_error = f"Claude Code history store is unreadable: {history_path}"
-        snapshot.message = snapshot.last_error
+    rows = read_snapshot_history(snapshot, history_path)
+    if rows is None:
         return snapshot
     messages = {
         str(row["message_key"]): row
-        for row in rows or []
+        for row in rows
         if row.get("message_key") and row.get("platform") == "claude_code"
     }
     sessions = len({str(row.get("conversation_id") or "") for row in messages.values()})

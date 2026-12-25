@@ -1,6 +1,6 @@
 """Project only an authenticated requested peer into the existing Mac bank contract.
 
-Code version: v1.15.5-codex.0
+Code version: v1.15.6-codex.0
 """
 
 from __future__ import annotations
@@ -251,10 +251,14 @@ def resolve_scope(local_store_root, session_id):
     )) as history:
         history.row_factory = sqlite3.Row
         row = history.execute(
-            "SELECT c.account_key,c.peer_id,c.kind,p.account_id,p.account_key "
-            "FROM conversations c JOIN partitions p ON p.id=c.partition_id WHERE c.id=?",
+            "SELECT c.account_key,c.peer_id,c.kind,p.account_id,p.account_key,p.identity_status "
+            "FROM conversations c LEFT JOIN partitions p ON p.id=c.partition_id WHERE c.id=?",
             (session_id,),
         ).fetchone()
+        if row is not None and not bank._refresh_partition_allowed(
+            history, row["account_key"], row["account_id"], row["identity_status"]
+        ):
+            raise RefreshNotice(RefreshIssue.INVALID_CONVERSATION)
         if row is None:
             try:
                 group = bank.recovered_group_scope(history, path, session_id)
@@ -269,6 +273,7 @@ def resolve_scope(local_store_root, session_id):
         row is None
         or row[2] not in {"direct", "group"}
         or not isinstance(row[1], str)
+        or not row[1]
         or not isinstance(row[3], str)
         or row[0] != "account:" + row[3]
         or row[4] != row[0]

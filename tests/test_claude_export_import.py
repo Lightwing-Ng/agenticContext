@@ -1,14 +1,17 @@
 """Tests for importing an official Claude data export.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 """
 
 import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from app.core.claude_export_import import import_claude_export
 from app.core.claude_history import ClaudeConversationLink, ClaudeHistoryStore, claude_history_path
+from app.core.resource_persistence import ResourceReadError
 
 
 def _exported_conversation() -> dict:
@@ -48,6 +51,27 @@ def test_claude_export_dry_run_reports_without_writing(tmp_path: Path) -> None:
     assert result["applied"] is False
     assert result["after"] == {"sessions": 1, "messages": 2}
     assert not claude_history_path(tmp_path).exists()
+    assert not (tmp_path / "recovery").exists()
+
+
+def test_claude_import_never_backs_up_legacy_rows_for_a_broken_link(tmp_path, monkeypatch):
+    export = _write_export(tmp_path / "export.zip")
+    history = claude_history_path(tmp_path)
+    history.parent.mkdir(parents=True)
+    history.symlink_to(tmp_path / "missing.sqlite3")
+    legacy = history.with_suffix(".parquet")
+    legacy.write_bytes(b"stale")
+    original_open = Path.open
+
+    def guard(path, *args, **kwargs):
+        if path == legacy:
+            pytest.fail("The broken SQLite link must stop the import before reading legacy data.")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard)
+    with pytest.raises(ResourceReadError):
+        import_claude_export(tmp_path, export, apply=True)
+    assert history.is_symlink()
     assert not (tmp_path / "recovery").exists()
 
 

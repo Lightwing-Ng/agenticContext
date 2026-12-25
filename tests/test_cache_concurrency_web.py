@@ -1,6 +1,6 @@
 """Route-level coverage for Cache tasks that run together or wait in the queue.
 
-Code version: v1.0.3-codex.0
+Code version: v1.0.4-codex.0
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import pytest
 from flask import Flask
 from flask.testing import FlaskClient
 
+from app.core.chat_history_browser import chat_history_path
 from app.core.config import CrawlConfig
 from app.core.state import TaskSnapshot
 from app.web.app import create_app
@@ -95,6 +96,33 @@ def _finish(application: Flask, source: str, mode: str) -> None:
     runtime = application.extensions["cache_runtimes"][source][mode]
     runtime.state.finish_success("Finished.")
     runtime.service._release_task_lock()
+
+
+@pytest.mark.parametrize("source", ["chatgpt", "gemini"])
+def test_unreadable_history_reports_a_private_failure_without_breaking_status(cache_app, source):
+    root = cache_app.extensions["local_media_catalog"].local_store_root
+    path = chat_history_path(root, source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"invalid SQLite")
+    client = cache_app.test_client()
+    state = cache_app.extensions["cache_runtimes"][source]["text"].state
+    state.update(phase="finished", downloaded_tweets=17)
+    payload = _status(client, source, "text")
+    assert payload["phase"] == "finished" and payload["downloaded_tweets"] == 17
+    assert payload["last_error"] == payload["message"] and "unreadable" in payload["message"]
+    assert str(path) not in str(payload)
+    assert not state.snapshot()["last_error"]
+    address = f"/browser?view=text&source={source}&session_view=1"
+    page = client.get(address)
+    assert page.status_code == 503 and b"Local resources" in page.data
+    assert str(path) not in page.get_data(as_text=True)
+    failure = client.get(address, headers={"Accept": "application/json"})
+    assert failure.status_code == 503 and failure.json == {"error": page.get_data(as_text=True)}
+    if source == "chatgpt":
+        media = _status(client, source, "media")
+        assert media["last_error"] and "cached_messages" not in media
+        assert client.get("/settings").status_code == 200
+    assert path.read_bytes() == b"invalid SQLite"
 
 
 @pytest.mark.parametrize("phase", ["starting", "collecting", "downloading", "stopping"])

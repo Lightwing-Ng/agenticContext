@@ -1,6 +1,6 @@
 """Local media discovery, deletion tombstones, and pagination."""
 
-# Code version: v1.39.0-codex.0
+# Code version: v1.39.1-codex.0
 
 from __future__ import annotations
 
@@ -37,8 +37,10 @@ from .resource_persistence import (
     LEGACY_DELETED_MEDIA_FILENAME,
     LEGACY_GROK_CATALOG_FILENAME,
     MEDIA_SOURCE_DELETION_REPORTS_FILENAME,
+    X_CACHE_CATALOG_FILENAME,
     read_parquet_rows,
     retire_legacy_file,
+    sqlite_read_errors,
     write_parquet_rows_atomic,
 )
 
@@ -1209,10 +1211,7 @@ class LocalMediaCatalog:
             self._scan_claude,
             self._scan_gemini,
         ):
-            try:
-                items.extend(scanner())
-            except Exception:
-                continue
+            items.extend(scanner())
 
         items.extend(self._hydrate_chatgpt_deleted_items(self._deletion_catalog.deleted_items()))
         reports = {
@@ -1597,7 +1596,8 @@ class LocalMediaCatalog:
 
     def _scan_x(self) -> list[LocalMediaItem]:
         root = self.local_store_root / "x"
-        self._x_cache_index = LocalTweetCacheIndex.build(root)
+        with sqlite_read_errors(root / X_CACHE_CATALOG_FILENAME):
+            self._x_cache_index = LocalTweetCacheIndex.build(root)
         items: list[LocalMediaItem] = []
         metadata_by_directory: dict[Path, Mapping[str, Any]] = {}
         try:

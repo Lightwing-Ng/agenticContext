@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.8.1-codex.0
+Code version: v1.8.2-codex.0
 """
 
 from contextlib import closing
@@ -628,6 +628,23 @@ def test_unprovable_conversation_does_not_search_other_chat_bodies(
         native.close()
 
 
+@pytest.mark.parametrize("status", ["Source account unconfirmed", "Corroborated export ID"])
+def test_refresh_rejects_unverified_scope_before_checking_keys(refresh_archive, status, monkeypatch):
+    root, history, session, _records = refresh_archive
+    with closing(sqlite3.connect(history)) as connection, connection:
+        connection.execute("UPDATE partitions SET identity_status=?", (status,))
+    registry = Registry()
+    monkeypatch.setattr(registry, "references", lambda *_: pytest.fail("Unexpected key lookup"))
+    service = refresh.WechatMacRefreshService(root, key_registry=registry, platform="darwin")
+    try:
+        assert not service.available(OWNER, PEER, "direct", session)
+        with pytest.raises(RefreshNotice) as rejected:
+            service.start(session)
+        assert rejected.value.issue == RefreshIssue.INVALID_CONVERSATION
+    finally:
+        service.shutdown()
+
+
 def test_service_is_explicit_scoped_and_reports_full_canonical_total(
     refresh_archive, monkeypatch
 ):
@@ -644,10 +661,10 @@ def test_service_is_explicit_scoped_and_reports_full_canonical_total(
         return _database(scope, records)
 
     monkeypatch.setattr(refresh, "read_database", reader)
-    assert service.available(OWNER, PEER, "direct")
+    assert service.available(OWNER, PEER, "direct", session)
     assert registry.loaded_keys == 0 and reads == []
-    assert not service.available("wxid_another_owner", PEER, "direct")
-    assert not service.available(OWNER, "gh_synthetic", "direct")
+    assert not service.available("wxid_another_owner", PEER, "direct", session)
+    assert not service.available(OWNER, "gh_synthetic", "direct", session)
     original = history.read_bytes()
     state = _wait(service, service.start(session)["task_id"])
     assert state["state"] == "succeeded", state
