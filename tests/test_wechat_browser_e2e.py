@@ -14,6 +14,7 @@ import math
 import re
 import sqlite3
 from threading import Thread
+from time import monotonic
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -783,10 +784,15 @@ def _install_conversation_back_probe(page, restore_events):
                 overflow: document.documentElement.scrollWidth - innerWidth,
                 animation: getComputedStyle(spinner).animationName,
             }));
-            // Keep the immediate state probe, then measure the spinner after a paint.
-            requestAnimationFrame(() => requestAnimationFrame(() => {
-                console.debug('wechat-back-frame:' + JSON.stringify(rectangle(spinner)));
-            }));
+            // A reduced-motion transition can outlast the first frame. Do not
+            // wait on the spinner's continuous rotation in normal motion.
+            requestAnimationFrame(async () => {
+                const transitions = spinner.getAnimations().filter(a => a instanceof CSSTransition);
+                await Promise.allSettled(transitions.map(a => a.finished));
+                requestAnimationFrame(() => {
+                    console.debug('wechat-back-frame:' + JSON.stringify(rectangle(spinner)));
+                });
+            });
         };
         // These passive observers run after the production navigation listeners.
         window.addEventListener('click', event => {
@@ -827,18 +833,26 @@ def _viewport_pixels(cdp):
     return Image.open(BytesIO(b64decode(image["data"]))).convert("RGB")
 
 
-def _assert_navigation_wait_spinner_painted(pixels, frame):
-    """Verify the shared inline spinner reaches the compositor."""
+def _painted_navigation_wait_frame(cdp, frame):
+    """Observe the first composited spinner while the same request is held."""
     box = json.loads(frame.value.text.removeprefix("wechat-back-frame:"))
-    crop = pixels.crop((
+    bounds = (
         math.floor(box["left"]), math.floor(box["top"]),
         math.ceil(box["right"]), math.ceil(box["bottom"]),
-    )).tobytes()
-    assert sum(
-        blue > 120 and blue > red + 50 and blue > green + 20
-        for red, green, blue in zip(crop[::3], crop[1::3], crop[2::3], strict=True)
-    ) >= 80
-    return box
+    )
+    # The renderer can report final layout before CDP receives the new surface.
+    deadline = monotonic() + 1
+    while True:
+        pixels = _viewport_pixels(cdp)
+        crop = pixels.crop(bounds).tobytes()
+        blue_pixels = sum(
+            blue > 120 and blue > red + 50 and blue > green + 20
+            for red, green, blue in zip(crop[::3], crop[1::3], crop[2::3], strict=True)
+        )
+        if blue_pixels >= 80:
+            return pixels, box
+        if monotonic() >= deadline:
+            pytest.fail(f"Expected at least 80 blue spinner pixels in {bounds}, got {blue_pixels}")
 
 
 @pytest.mark.parametrize("width", [1280, 390])
@@ -873,9 +887,10 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
         }
         assert parse_qs(urlsplit(destination).query) == expected_scope
         if shift_spinner:
-            # Exercise a stale activation-time crop without changing the painted icon.
+            # Keep the activation-time position stale across multiple paints.
             back.evaluate("""link => link.addEventListener('click', () => {
                 const spinner = document.querySelector('#cache_wait_modal .suggestion-loading-spinner');
+                spinner.style.setProperty('transition', 'translate 200ms step-end', 'important');
                 spinner.style.translate = '-60px 0';
                 requestAnimationFrame(() => spinner.style.removeProperty('translate'));
             }, {once: true})""")
@@ -892,7 +907,7 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
                 back.press("Enter", no_wait_after=True)
             else:
                 back.click(no_wait_after=True)
-        pending_pixels = _viewport_pixels(cdp)
+        pending_pixels, painted = _painted_navigation_wait_frame(cdp, frame)
         assert len(pending) == 1
         assert pending[0].request.is_navigation_request()
         assert len(probes) == 1, probes
@@ -926,7 +941,6 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
             max(red, green, blue) >= 4
             for red, green, blue in zip(pixels[::3], pixels[1::3], pixels[2::3], strict=True)
         ) >= 1_000
-        painted = _assert_navigation_wait_spinner_painted(pending_pixels, frame)
         if shift_spinner:
             assert painted["left"] - state["spinner"]["left"] == pytest.approx(60, abs=1)
 
@@ -1019,7 +1033,7 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
             and parse_qs(urlsplit(request.url).query).get("view") == [mode]
         ):
             page.locator(f'label[for="browser_view_{mode}"]').click(no_wait_after=True)
-        pixels = _viewport_pixels(cdp)
+        _painted_navigation_wait_frame(cdp, frame)
         assert len(pending) == 1 and len(probes) == 1
         state = probes[0]
         assert state["visible"] and state["waiting"] and state["contentConnected"], state
@@ -1030,7 +1044,6 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
         assert state["workspaceBusy"] == state["documentBusy"] == "true", state
         assert state["target"] == f"browser-{mode}", state
         assert state["overflow"] <= 1, state
-        _assert_navigation_wait_spinner_painted(pixels, frame)
         destination = pending[0].request.url
         values = parse_qs(urlsplit(destination).query)
         assert values["view"] == [mode]
