@@ -1,6 +1,6 @@
 """Account and conversation-type filters share desktop and narrow UI contracts.
 
-Code version: v1.9.7-codex.0
+Code version: v1.9.8-codex.0
 """
 
 from __future__ import annotations
@@ -783,6 +783,10 @@ def _install_conversation_back_probe(page, restore_events):
                 overflow: document.documentElement.scrollWidth - innerWidth,
                 animation: getComputedStyle(spinner).animationName,
             }));
+            // Keep the immediate state probe, then measure the spinner after a paint.
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                console.debug('wechat-back-frame:' + JSON.stringify(rectangle(spinner)));
+            }));
         };
         // These passive observers run after the production navigation listeners.
         window.addEventListener('click', event => {
@@ -810,9 +814,22 @@ def _install_conversation_back_probe(page, restore_events):
     return probes
 
 
-def _assert_navigation_wait_spinner_painted(pixels, state):
+def _expect_navigation_wait_frame(page):
+    return page.expect_console_message(
+        predicate=lambda message: message.text.startswith("wechat-back-frame:"),
+        timeout=5_000,
+    )
+
+
+def _viewport_pixels(cdp):
+    """Match the viewport coordinates returned by getBoundingClientRect()."""
+    image = cdp.send("Page.captureScreenshot", {"format": "png"})
+    return Image.open(BytesIO(b64decode(image["data"]))).convert("RGB")
+
+
+def _assert_navigation_wait_spinner_painted(pixels, frame):
     """Verify the shared inline spinner reaches the compositor."""
-    box = state["spinner"]
+    box = json.loads(frame.value.text.removeprefix("wechat-back-frame:"))
     crop = pixels.crop((
         math.floor(box["left"]), math.floor(box["top"]),
         math.ceil(box["right"]), math.ceil(box["bottom"]),
@@ -821,14 +838,20 @@ def _assert_navigation_wait_spinner_painted(pixels, state):
         blue > 120 and blue > red + 50 and blue > green + 20
         for red, green, blue in zip(crop[::3], crop[1::3], crop[2::3], strict=True)
     ) >= 80
+    return box
 
 
 @pytest.mark.parametrize("width", [1280, 390])
 @pytest.mark.parametrize(
-    ("activation", "motion"), [("click", "no-preference"), ("enter", "reduce")]
+    ("activation", "motion", "shift_spinner"),
+    [
+        pytest.param("click", "no-preference", False, id="click-no-preference"),
+        pytest.param("enter", "reduce", False, id="enter-reduce"),
+        pytest.param("enter", "reduce", True, id="enter-first-frame-shift"),
+    ],
 )
 def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
-    disposable_browser, wechat_server, width, activation, motion
+    disposable_browser, wechat_server, width, activation, motion, shift_spinner
 ):
     """Paint pending feedback and recover the same conversation on history restore."""
     context, page = _open_conversation_back_fixture(
@@ -849,26 +872,27 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
             "page": ["7"],
         }
         assert parse_qs(urlsplit(destination).query) == expected_scope
+        if shift_spinner:
+            # Exercise a stale activation-time crop without changing the painted icon.
+            back.evaluate("""link => link.addEventListener('click', () => {
+                const spinner = document.querySelector('#cache_wait_modal .suggestion-loading-spinner');
+                spinner.style.translate = '-60px 0';
+                requestAnimationFrame(() => spinner.style.removeProperty('translate'));
+            }, {once: true})""")
         probes = _install_conversation_back_probe(page, ["pageshow"])
         cdp = context.new_cdp_session(page)
-        screenshot_options = {
-            "format": "png",
-            "captureBeyondViewport": True,
-            "clip": {"x": 0, "y": 0, "width": width, "height": 937, "scale": 1},
-        }
-        original_pixels = Image.open(
-            BytesIO(b64decode(cdp.send("Page.captureScreenshot", screenshot_options)["data"]))
-        ).convert("RGB")
+        original_pixels = _viewport_pixels(cdp)
         # Only hold the outgoing navigation. A cold list can reload the same URL.
         page.route(destination, pending.append, times=1)
-        with page.expect_request(destination, timeout=5_000):
+        with (
+            _expect_navigation_wait_frame(page) as frame,
+            page.expect_request(destination, timeout=5_000),
+        ):
             if activation == "enter":
                 back.press("Enter", no_wait_after=True)
             else:
                 back.click(no_wait_after=True)
-        pending_pixels = Image.open(
-            BytesIO(b64decode(cdp.send("Page.captureScreenshot", screenshot_options)["data"]))
-        ).convert("RGB")
+        pending_pixels = _viewport_pixels(cdp)
         assert len(pending) == 1
         assert pending[0].request.is_navigation_request()
         assert len(probes) == 1, probes
@@ -902,7 +926,9 @@ def test_conversation_back_paints_shared_waiting_card_before_delayed_navigation(
             max(red, green, blue) >= 4
             for red, green, blue in zip(pixels[::3], pixels[1::3], pixels[2::3], strict=True)
         ) >= 1_000
-        _assert_navigation_wait_spinner_painted(pending_pixels, state)
+        painted = _assert_navigation_wait_spinner_painted(pending_pixels, frame)
+        if shift_spinner:
+            assert painted["left"] - state["spinner"]["left"] == pytest.approx(60, abs=1)
 
         with page.expect_console_message(
             predicate=lambda message: message.text.startswith("wechat-back-dismissed:")
@@ -988,15 +1014,12 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
         probes = _install_conversation_back_probe(page, ["pageshow"])
         cdp = context.new_cdp_session(page)
         page.route(re.compile(r"/browser\?"), pending.append, times=1)
-        with page.expect_request(
+        with _expect_navigation_wait_frame(page) as frame, page.expect_request(
             lambda request: request.is_navigation_request()
             and parse_qs(urlsplit(request.url).query).get("view") == [mode]
         ):
             page.locator(f'label[for="browser_view_{mode}"]').click(no_wait_after=True)
-        pixels = Image.open(BytesIO(b64decode(cdp.send("Page.captureScreenshot", {
-            "format": "png", "captureBeyondViewport": True,
-            "clip": {"x": 0, "y": 0, "width": width, "height": 937, "scale": 1},
-        })["data"]))).convert("RGB")
+        pixels = _viewport_pixels(cdp)
         assert len(pending) == 1 and len(probes) == 1
         state = probes[0]
         assert state["visible"] and state["waiting"] and state["contentConnected"], state
@@ -1007,7 +1030,7 @@ def test_content_modes_reuse_centered_waiting_card_without_replacing_content(
         assert state["workspaceBusy"] == state["documentBusy"] == "true", state
         assert state["target"] == f"browser-{mode}", state
         assert state["overflow"] <= 1, state
-        _assert_navigation_wait_spinner_painted(pixels, state)
+        _assert_navigation_wait_spinner_painted(pixels, frame)
         destination = pending[0].request.url
         values = parse_qs(urlsplit(destination).query)
         assert values["view"] == [mode]
