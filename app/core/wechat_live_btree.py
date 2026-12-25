@@ -1,6 +1,6 @@
 """Bounded SQLite rowid-table reads for authenticated, commit-local pages.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from array import array
@@ -182,14 +182,12 @@ def _fields(sql):
     return _columns(sql[sql.index("("):])
 
 
-def _project_cell(cell, read, rowid, table, names, owner, *, since=None):
+def _project_cell(cell, read, rowid, table, names, owner):
     from .wechat_live_media import add_media_locator
 
     peer, columns = table
     kind = "group" if peer.endswith(("@chatroom", "@im.chatroom")) else "direct"
     row = dict(zip(columns, _record(_payload(cell, read))))
-    if since is not None and row.get("create_time", 0) < since:
-        return None
     row["local_id"] = rowid
     row["compression_marker"] = row.get("wcdb_ct_message_content")
     message = _project_message(row, owner, kind, names, peer_id=peer)
@@ -316,7 +314,7 @@ class TableIndex:
                     break
         raise InvalidTree("Message table route is too deep")
 
-    def changed_rows(self, read, previous, pages, page_count, owner, since, *, prior_index=None):
+    def changed_rows(self, read, previous, pages, page_count, owner, *, prior_index=None):
         self.refresh_pointers(pages, page_count)
         result = []
         gap = False
@@ -336,9 +334,7 @@ class TableIndex:
                 if cell == prior.get(rowid) and not cell[2]:
                     continue
                 try:
-                    msg = _project_cell(cell, read, rowid, table, self.names, owner, since=None if old else since)
-                    if msg is None:
-                        continue
+                    msg = _project_cell(cell, read, rowid, table, self.names, owner)
                 except SourceSnapshotChanged:
                     raise
                 except _ROW_ERRORS:

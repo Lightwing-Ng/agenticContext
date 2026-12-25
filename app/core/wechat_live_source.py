@@ -1,6 +1,6 @@
 """Read committed native WAL changes without opening WeChat's SQLite connection.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from collections import Counter
@@ -207,6 +207,8 @@ class LiveShard:
         if not same:
             self._index = None
 
+        # The first committed boundary defines the baseline. Later recalls
+        # can keep a pre-start timestamp even when a checkpoint erased the pre-image.
         if cp is None or not batch:
             for _, count, _, pages in batch:
                 self._apply(pages, count)
@@ -281,7 +283,7 @@ class LiveShard:
                 if self._index is None or self._index.metadata_pages.intersection(updates):
                     self._index = TableIndex(read, count, self.reference.account_id)
                 rows, partial = self._index.changed_rows(
-                    read, previous, pages, count, self.reference.account_id, origin,
+                    read, previous, pages, count, self.reference.account_id,
                     prior_index=prior_index if continuous else None,
                 )
             except _HistoricalPageUnavailable:
