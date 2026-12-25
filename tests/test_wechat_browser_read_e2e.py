@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.10.1-codex.0
+Code version: v1.10.2-codex.0
 """
 
 from __future__ import annotations
@@ -160,7 +160,6 @@ def test_recalled_switch_keeps_session_search_and_restores_page(disposable_brows
 
 
 def test_recall_switch_waits_for_navigation_handler(disposable_browser, read_server):
-    read_server.controlled.release_all()
     url = read_server.url + "/browser?" + urlencode({
         "view": "text", "source": "wechat", "account": "account:wxid_account_a",
         "chat_kind": "group", "session": read_server.session, "session_view": 1,
@@ -169,9 +168,13 @@ def test_recall_switch_waits_for_navigation_handler(disposable_browser, read_ser
     context = disposable_browser.new_context()
     try:
         page = context.new_page()
+        # Let the loading document finish its deferred scripts. Only the ready
+        # document has a recall switch whose navigation handler we need to hold.
+        page.goto(url, wait_until="domcontentloaded")
+        expect(page.locator("[data-wechat-read-pending]")).to_be_visible()
         pending = []
         page.route("**/static/browser-messaging.js?*", lambda route: pending.append(route))
-        page.goto(url, wait_until="commit")
+        read_server.controlled.release_all()
         switch = page.locator("[data-wechat-recalled-only]")
         expect(switch).to_be_visible()
         assert len(pending) == 1

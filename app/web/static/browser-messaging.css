@@ -1,4 +1,4 @@
-/* Code version: v1.32.2-codex.0 */
+/* Code version: v1.32.3-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -381,6 +381,11 @@
 }
 
 .wechat-message-list { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* The shadow timeline stops at the scroll limits. Keep the bubbles there too. */
+.wechat-resources > [data-chat-effects-ready] > .wechat-message-list {
+    overscroll-behavior-y: none;
+}
+
 .wechat-message-row { position: relative; min-width: 0; }
 
 .wechat-resources .wechat-message {
