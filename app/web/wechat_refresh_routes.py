@@ -1,6 +1,6 @@
 """Expose account-scoped local WeChat refresh jobs without exposing credentials.
 
-Code version: v1.8.0-codex.0
+Code version: v1.8.1-codex.0
 """
 
 from __future__ import annotations
@@ -29,19 +29,22 @@ _ACCOUNT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,151}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{24,128}")
 
 
-def conversation_refresh_available(service, messaging) -> bool:
+def conversation_refresh_available(service, messaging, session_id) -> bool:
     """Resolve eligibility from canonical archive metadata and private host state."""
     if not isinstance(messaging, dict):
         return False
     account = messaging.get("account_id")
     peer = messaging.get("peer_id")
     kind = messaging.get("kind")
-    if not account or not peer or kind not in {"direct", "group"}:
+    if (
+        not account or not peer or kind not in {"direct", "group"}
+        or messaging.get("identity_status") not in ("Verified archive ID", "Corroborated export ID")
+    ):
         return False
     if classify_wechat_identifier(peer)["kind"] == "official_account":
         return False
     try:
-        return bool(service.available(account, peer, kind))
+        return bool(service.available(account, peer, kind, session_id))
     except (OSError, ValueError, RuntimeError):
         return False
 

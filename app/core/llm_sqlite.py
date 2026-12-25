@@ -1,6 +1,6 @@
 """Transactional, indexed, compressed local history storage.
 
-Code version: v2.1.1-codex.0
+Code version: v2.1.2-codex.0
 
 Conversations map to stable compressed hash buckets, sharing compression context
 without requiring full-store reads. Typed Arrow IPC payloads avoid a full Python
@@ -37,9 +37,13 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         uri=readonly,
         timeout=30,
     )
-    connection.execute("PRAGMA busy_timeout=30000")
-    if not readonly:
-        connection.execute("PRAGMA synchronous=FULL")
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+        if not readonly:
+            connection.execute("PRAGMA synchronous=FULL")
+    except sqlite3.Error:
+        connection.close()
+        raise
     return connection
 
 
@@ -70,20 +74,24 @@ def read_sqlite_conversations(
     return _read_rows(path, set(conversation_ids))
 
 
+def _read_layout(connection: sqlite3.Connection) -> tuple[list[str], int]:
+    """Validate the store even when the summary index has no rows."""
+    metadata = dict(connection.execute(
+        "SELECT key,value FROM store_info WHERE key IN ('columns','format_version')"
+    ))
+    columns = json.loads(metadata["columns"])
+    if not isinstance(columns, list) or not all(isinstance(name, str) for name in columns):
+        raise ValueError("Invalid SQLite history columns.")
+    version = int(metadata.get("format_version", 2))
+    if version not in {2, STORE_VERSION}:
+        raise ValueError("Unsupported SQLite history payload format.")
+    return columns, version
+
+
 def _read_rows(path: Path, identities: set[str] | None) -> list[dict[str, Any]]:
     with closing(_connect(path, readonly=True)) as connection:
         connection.execute("BEGIN")
-        columns = json.loads(
-            connection.execute(
-                "SELECT value FROM store_info WHERE key='columns'"
-            ).fetchone()[0]
-        )
-        version_row = connection.execute(
-            "SELECT value FROM store_info WHERE key='format_version'"
-        ).fetchone()
-        version = int(version_row[0]) if version_row is not None else 2
-        if version not in {2, STORE_VERSION}:
-            raise ValueError("Unsupported SQLite history payload format.")
+        columns, version = _read_layout(connection)
         sql = "SELECT raw_bytes,payload FROM row_groups"
         parameters: tuple[str, ...] = ()
         if identities is not None:
@@ -134,6 +142,8 @@ def _read_rows(path: Path, identities: set[str] | None) -> list[dict[str, Any]]:
 def read_sqlite_summaries(path: Path) -> list[dict[str, Any]] | None:
     """Read compressed browser summaries without decoding transcript groups."""
     with closing(_connect(path, readonly=True)) as connection:
+        connection.execute("BEGIN")
+        _read_layout(connection)
         if "summary" not in {
             row[1] for row in connection.execute("PRAGMA table_info(row_groups)")
         }:
@@ -148,6 +158,10 @@ def read_sqlite_summaries(path: Path) -> list[dict[str, Any]] | None:
             group_summaries = json.loads(
                 _CODEC.decompress(payload[8:], decompressed_size=size).to_pybytes()
             )
+            if not isinstance(group_summaries, list) or any(
+                item is not None and not isinstance(item, dict) for item in group_summaries
+            ):
+                raise ValueError("Invalid SQLite history summaries.")
             summaries.extend(
                 summary for summary in group_summaries if summary is not None
             )

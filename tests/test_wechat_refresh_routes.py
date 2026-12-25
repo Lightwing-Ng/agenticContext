@@ -1,6 +1,6 @@
 """Keep local conversation refresh jobs scoped and credentials out of HTTP.
 
-Code version: v1.4.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from types import SimpleNamespace
@@ -348,17 +348,34 @@ def test_refresh_eligibility_uses_the_existing_conversation_classification(
 ):
     calls = []
     service = SimpleNamespace(available=lambda *scope: calls.append(scope) or True)
-    messaging = {"account_id": "wxid_owner", "peer_id": peer, "kind": kind}
-    assert conversation_refresh_available(service, messaging) is expected
-    assert calls == ([("wxid_owner", peer, kind)] if expected else [])
+    messaging = {
+        "account_id": "wxid_owner", "peer_id": peer, "kind": kind,
+        "identity_status": "Verified archive ID",
+    }
+    assert conversation_refresh_available(service, messaging, SESSION) is expected
+    assert calls == ([("wxid_owner", peer, kind, SESSION)] if expected else [])
+
+
+@pytest.mark.parametrize("status", [None, "Source account unconfirmed", "verified"])
+def test_unverified_archive_copy_never_offers_refresh(status):
+    service = SimpleNamespace(available=Mock(return_value=True))
+    messaging = {
+        "account_id": ACCOUNT, "peer_id": "wxid_peer", "kind": "direct",
+        "identity_status": status,
+    }
+    assert not conversation_refresh_available(service, messaging, SESSION)
+    service.available.assert_not_called()
 
 
 def test_refresh_eligibility_is_false_without_matching_private_host_configuration():
     service = SimpleNamespace(available=lambda *scope: False)
-    assert not conversation_refresh_available(service, None)
-    assert not conversation_refresh_available(service, {"kind": "direct"})
+    assert not conversation_refresh_available(service, None, SESSION)
+    assert not conversation_refresh_available(service, {"kind": "direct"}, SESSION)
     assert not conversation_refresh_available(
-        service, {"account_id": "wxid_owner", "peer_id": "wxid_peer", "kind": "direct"}
+        service,
+        {"account_id": ACCOUNT, "peer_id": "wxid_peer", "kind": "direct",
+         "identity_status": "Corroborated export ID"},
+        SESSION,
     )
 
 

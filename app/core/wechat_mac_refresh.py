@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.19.0-codex.0
+Code version: v1.19.1-codex.0
 """
 
 from __future__ import annotations
@@ -205,28 +205,30 @@ class WechatMacRefreshService:
             wechat_archive_path(self.root).parent / "browser_cache" / "refresh_receipts"
         ) if durable_status else None
 
-    def available(self, account_id, peer_id, kind):
-        """Inspect only configured-key metadata; never open or decrypt a database."""
-        if (
-            self.platform != "darwin"
-            or kind not in {"direct", "group"}
-            or not isinstance(account_id, str)
-            or not isinstance(peer_id, str)
-            or not peer_id
-            or peer_id.startswith("gh_")
-            or (kind == "group") != peer_id.endswith(("@chatroom", "@im.chatroom"))
-        ):
+    def available(self, account_id, peer_id, kind, session_id):
+        """Check the selected archive scope and key metadata without opening a native source."""
+        if self.platform != "darwin":
             return False
         try:
-            if self.registry.references(account_id):
+            scope = resolve_scope(self.root, session_id)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return False
+        return (
+            (scope.account_id, scope.peer_id, scope.kind) == (account_id, peer_id, kind)
+            and self._source_available(scope)
+        )
+
+    def _source_available(self, scope):
+        try:
+            if self.registry.references(scope.account_id):
                 return True
         except (OSError, ValueError, TypeError):
             pass
-        if kind != "group":
+        if scope.kind != "group":
             return False
         from .wechat_group_roster_source import roster_source_available
 
-        return roster_source_available(account_id, registry=self.registry)
+        return roster_source_available(scope.account_id, registry=self.registry)
 
     def start(self, session_id):
         """Drain committed changes and reserve a separate, durable reconciliation."""
@@ -234,7 +236,7 @@ class WechatMacRefreshService:
         scope = resolve_scope(self.root, session_id)
         if self.platform != "darwin":
             raise RefreshNotice(RefreshIssue.UNSUPPORTED_HOST)
-        if not self.available(scope.account_id, scope.peer_id, scope.kind):
+        if not self._source_available(scope):
             raise RefreshNotice(RefreshIssue.CONFIGURATION_UNAVAILABLE)
         if self._live_capture is None or scope.recovery_group:
             return self._start_scope(scope)

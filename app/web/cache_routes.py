@@ -11,7 +11,7 @@ The Safari mutual-exclusion check belongs to the Agent surface, so it arrives as
 capability instead of being reimplemented here.
 """
 
-# Code version: v1.10.4-codex.0
+# Code version: v1.10.5-codex.0
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from app.core.providers import (
     reset_grok_state,
 )
 from app.core.storage import (
+    ResourceReadError,
     local_file_manager_label,
     open_directory_path,
 )
@@ -136,8 +137,11 @@ _ZHIHU_PROFILE_PUBLIC_ERRORS = (
     "The Zhihu profile name is not valid.",
 )
 
+_UNREADABLE_CACHE = "The saved cache is unreadable. Current totals are unavailable."
+
 # These exact server-owned status messages tell the user how to resume a cache.
 _CACHE_STATUS_PUBLIC_ERRORS = _CACHE_START_PUBLIC_ERRORS + (
+    _UNREADABLE_CACHE,
     "Zhihu requires human verification. Open Zhihu in the selected browser, "
     "complete verification manually, then retry.",
     "Zhihu requires sign-in or human verification. Open the profile in the selected "
@@ -259,7 +263,12 @@ def build_reconciled_cache_snapshot(
             live["cached_sessions"] = text_snapshot["downloaded_posts"]
             live["cached_messages"] = text_snapshot["downloaded_tweets"]
         return _public_cache_snapshot(live)
-    hydrated = asdict(runtime.hydrate_snapshot())
+    try:
+        hydrated = asdict(runtime.hydrate_snapshot())
+    except ResourceReadError:
+        live = runtime.state.snapshot()
+        live["last_error"] = live["last_error"] or _UNREADABLE_CACHE
+        return _public_cache_snapshot(live)
     live = runtime.state.snapshot()
     # A mode that has not run, failed, or been reset in this process has no task status
     # of its own, so the store is the whole answer.
@@ -300,7 +309,10 @@ def build_reconciled_cache_snapshot(
             snapshot["cached_sessions"] = hydrated["downloaded_posts"]
             snapshot["cached_messages"] = hydrated["downloaded_tweets"]
         else:
-            snapshot.update(chatgpt_history_counts(context.media_catalog.local_store_root))
+            try:
+                snapshot.update(chatgpt_history_counts(context.media_catalog.local_store_root))
+            except ResourceReadError:
+                snapshot["last_error"] = snapshot["last_error"] or _UNREADABLE_CACHE
     completed_events = (
         live["recent_events"]
         if source_key == "copilot"

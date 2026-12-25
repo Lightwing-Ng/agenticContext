@@ -1,6 +1,6 @@
 """Add preserved, copied legacy Copilot messages without replacing cached history.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 
 The capture JSON is the source of truth. Cache message keys identify local ordered
 positions, not provider message IDs. Raw Markdown and unknown provider dates remain
@@ -29,7 +29,9 @@ from .job_lock import CACHE_TASK_LOCK_NAME, CacheMaintenanceLock, CacheTaskLock
 from .resource_persistence import (
     COPILOT_HISTORY_SCHEMA,
     COPILOT_HISTORY_SCHEMA_VERSION,
+    ResourceReadError,
     read_resource_rows,
+    resource_read_path,
     write_resource_rows_atomic,
 )
 
@@ -223,11 +225,14 @@ def import_copilot_legacy_capture(
     try:
         path = copilot_history_path(root)
         state_path = copilot_sync_state_path(root)
-        source_path = path if path.exists() else path.with_suffix(".parquet")
-        source_state_path = state_path if state_path.exists() else state_path.with_suffix(".parquet")
+        source_path = resource_read_path(path)
+        source_state_path = resource_read_path(state_path)
         original = _optional_bytes(source_path)
         original_state = _optional_bytes(source_state_path)
-        existing = read_resource_rows(path)
+        try:
+            existing = read_resource_rows(path)
+        except ResourceReadError as error:
+            raise ResourceReadError("Copilot history is unreadable. No changes were made.") from error
         if original is not None and existing is None:
             raise RuntimeError("Copilot history is unreadable; legacy history was not modified.")
         rows, result = plan_copilot_legacy_import(existing or [], capture)
@@ -268,8 +273,8 @@ def import_copilot_legacy_capture(
         audit_path = backup_dir / "import.json"
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
         if (
-            _optional_bytes(path if path.exists() else path.with_suffix(".parquet")) != original
-            or _optional_bytes(state_path if state_path.exists() else state_path.with_suffix(".parquet")) != original_state
+            _optional_bytes(resource_read_path(path)) != original
+            or _optional_bytes(resource_read_path(state_path)) != original_state
             or capture_path.read_bytes() != source
         ):
             raise RuntimeError("Copilot history or capture changed during review; history was not modified.")

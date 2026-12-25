@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from contextlib import closing
@@ -960,6 +960,17 @@ def test_invalid_sender_peer_or_existing_scope_proofs_refuse_staging(
         _stage(fixture, packets=[packet])
     assert not fixture.bank_path.exists()
     assert fixture.history.read_bytes() == before
+
+
+@pytest.mark.parametrize("status", ["Source account unconfirmed", "Corroborated export ID"])
+def test_exact_anchors_cannot_authorize_an_unverified_owner(bank_archive, status):
+    with closing(sqlite3.connect(bank_archive.history)) as connection, connection:
+        connection.execute("UPDATE partitions SET identity_status=?", (status,))
+    before = bank_archive.history.read_bytes()
+    with pytest.raises(ValueError, match="account/peer scope"):
+        _stage(bank_archive, packets=[bank_archive.direct])
+    assert not bank_archive.bank_path.exists()
+    assert bank_archive.history.read_bytes() == before
 
 
 def test_account_allowlist_cannot_expand_to_another_owner(bank_archive):
