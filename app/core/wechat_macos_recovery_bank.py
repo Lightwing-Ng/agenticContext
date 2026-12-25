@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.20.4-codex.0
+Code version: v1.20.5-codex.0
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.20.3-codex.0"
+CODE_VERSION = "v1.20.5-codex.0"
 WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -846,12 +846,17 @@ def _has_verified_native_partition(connection, account_key, account_id):
     """Match the iOS directory coordinate as well as the exact stored owner."""
     if not isinstance(account_id, str) or not account_id or account_key != "account:" + account_id:
         return False
-    partition = "ios-" + hashlib.md5(account_id.encode(), usedforsecurity=False).hexdigest()
-    return connection.execute(
-        "SELECT 1 FROM main.partitions WHERE id=? AND account_key=? AND account_id=? "
+    partitions = connection.execute(
+        "SELECT id,account_id FROM main.partitions WHERE account_key=? AND account_id=? "
         "AND identity_status='Verified archive ID'",
-        (partition, account_key, account_id),
-    ).fetchone() is not None
+        (account_key, account_id),
+    )
+    # The native iOS archive format names partitions using the stored owner's
+    # legacy directory coordinate. The query matches the raw account separately.
+    return any(
+        partition == "ios-" + hashlib.md5(archived_owner.encode(), usedforsecurity=False).hexdigest()
+        for partition, archived_owner in partitions
+    )
 
 
 def _refresh_partition_allowed(connection, account_key, account_id, identity_status):

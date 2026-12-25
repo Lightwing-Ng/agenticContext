@@ -1,6 +1,6 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.7.3-codex.0
+Code version: v1.7.4-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -33,6 +33,16 @@ mac_archive = refresh_fixtures.mac_archive
 refresh_archive = refresh_fixtures.refresh_archive
 group_refresh_archive = refresh_fixtures.group_refresh_archive
 OWNER = refresh_fixtures.OWNER
+
+
+def test_unknown_owner_is_rejected_before_legacy_directory_lookup(refresh_archive, monkeypatch):
+    root, *_ = refresh_archive
+
+    def reject_lookup(*args, **kwargs):
+        pytest.fail("An unknown account must not be hashed for a native directory lookup.")
+
+    monkeypatch.setattr(hashlib, "md5", reject_lookup)
+    assert not global_refresh.archived_account_refresh_available(root, "wxid_unknown")
 
 
 @pytest.mark.parametrize("partition", ("ios-" + "0" * 32, "html-synthetic-export"))
