@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.22.0-codex.0
+# Code version: v1.22.1-codex.0
 
 from __future__ import annotations
 
@@ -1943,7 +1943,10 @@ class WechatArchiveRepository:
                     if error.name != f"{__package__}.wechat_browser_snapshot":
                         raise
                 else:
-                    snapshot = load_conversation_snapshot(self, connection, history_identity)
+                    snapshot = load_conversation_snapshot(
+                        self, connection, history_identity,
+                        live_account=account if kind in {"all", "group"} else None,
+                    )
             if snapshot is not None:
                 conversation_table, resource_status, resource_accounts = snapshot
                 message_table = "main.messages"
@@ -2208,11 +2211,11 @@ class WechatArchiveRepository:
             if snapshot is None and kind in {"all", "group"}:
                 group_filter = " AND " if filters else " WHERE "
                 groups = connection.execute(
-                    "SELECT c.id,c.peer_id,c.kind" + join + filters
+                    "SELECT c.id,c.peer_id,c.kind,c.account_key" + join + filters
                     + group_filter + "c.kind='group'",
                     params,
                 )
-                titles = latest_group_titles(connection, message_table, groups)
+                titles = latest_group_titles(connection, message_table, groups, history=self.path)
                 if titles and sort == "name":
                     connection.execute(
                         "CREATE TEMP TABLE wechat_group_titles(id TEXT PRIMARY KEY,title TEXT NOT NULL)"

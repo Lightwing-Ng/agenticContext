@@ -1,6 +1,6 @@
 """Publish and read authenticated, account-scoped WeChat conversation summaries.
 
-Code version: v1.5.0-codex.0
+Code version: v1.5.1-codex.0
 """
 
 from contextlib import closing
@@ -85,6 +85,14 @@ def publish_account_summaries(repository, history_identity):
     accounts = {row[0]: [] for row in partitions}
     for row in overview["rows"]:
         accounts.setdefault(row[2], []).append(row)
+    names = overview.get("group_names", {})
+
+    def shard(account, rows):
+        return {
+            **header, "account": account, "rows": rows,
+            "group_names": {row[0]: names[row[0]] for row in rows if row[0] in names},
+        }
+
     manifest = {
         **header,
         "partitions": partitions,
@@ -94,17 +102,14 @@ def publish_account_summaries(repository, history_identity):
     }
     try:
         if _read(directory, MANIFEST, key) == manifest and all(
-            _read(directory, _account_filename(account), key)
-            == {**header, "account": account, "rows": rows}
+            _read(directory, _account_filename(account), key) == shard(account, rows)
             for account, rows in accounts.items()
         ):
             return unchanged()
     except (OSError, ValueError):
         pass
     for account, rows in accounts.items():
-        if not _write(directory, _account_filename(account), key, {
-            **header, "account": account, "rows": rows,
-        }, unchanged):
+        if not _write(directory, _account_filename(account), key, shard(account, rows), unchanged):
             return False
     return _write(directory, MANIFEST, key, manifest, unchanged) and unchanged()
 
@@ -450,6 +455,7 @@ def read_account_summary(root, *, account, sort, page, chat_kind="direct", previ
                 or shard.get("summary_version") != SUMMARY_VERSION
                 or shard.get("pin") != pin
                 or shard.get("account") != account
+                or not snapshot._valid_group_names(shard.get("group_names", {}))
                 or not isinstance(shard.get("rows"), list)
                 or len(shard["rows"]) > snapshot.MAX_ROWS
                 or any(not snapshot._valid_row(row) or row[2] != account for row in shard["rows"])
@@ -458,6 +464,10 @@ def read_account_summary(root, *, account, sort, page, chat_kind="direct", previ
             rows = shard["rows"]
             if chat_kind != "all":
                 rows = [row for row in rows if row[5] == chat_kind]
+            if chat_kind in {"all", "group"}:
+                rows = snapshot._named_rows(
+                    None if previous else repository.path, rows, shard.get("group_names", {}),
+                )
         supplements = _group_supplements(
             repository, account, rows, manifest,
         ) if chat_kind == "group" else {}

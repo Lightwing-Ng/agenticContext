@@ -1,6 +1,6 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.11.5-codex.0
+Code version: v1.11.6-codex.0
 """
 
 from collections import OrderedDict, deque
@@ -211,6 +211,12 @@ class WechatBrowserReadService:
 
     def _request_pin(self, parameters):
         pin = self._pin()
+        if not parameters.get("session") and parameters.get("chat_kind", "all") in {"all", "group"}:
+            from .wechat_archive import wechat_archive_path
+            from .wechat_live_store import live_group_rename_revision
+
+            revision = live_group_rename_revision(wechat_archive_path(self.root), parameters.get("account", ""))
+            return (pin, revision) if revision else pin
         if self._pin_override is not None or not parameters.get("session"):
             return pin
         return _ConversationPin(pin, self._live_pin(parameters["session"]))
