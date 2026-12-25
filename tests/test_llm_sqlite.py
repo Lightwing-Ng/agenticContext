@@ -1,6 +1,6 @@
 """Protect lossless SQLite histories, atomic publication, and incremental updates."""
 
-# Code version: v2.1.1-codex.0
+# Code version: v2.1.2-codex.0
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from app.core.llm_sqlite import (
     read_sqlite_schema,
     write_sqlite_rows,
 )
-from app.core.resource_persistence import read_resource_rows, write_resource_rows_atomic
+from app.core.resource_persistence import ResourceReadError, read_resource_rows, write_resource_rows_atomic
 from app.core.owner_only_files import OwnerOnlyFileError, owner_only_problem
 
 
@@ -132,7 +132,19 @@ def test_legacy_fallback_is_read_only_and_existing_sqlite_wins(tmp_path: Path):
     write_resource_rows_atomic(canonical, [], SCHEMA)
     assert read_resource_rows(canonical) == []
     canonical.write_bytes(b"corrupt")
-    assert read_resource_rows(canonical) is None
+    with pytest.raises(ResourceReadError) as failure:
+        read_resource_rows(canonical)
+    assert isinstance(failure.value.__cause__, sqlite3.DatabaseError)
+    assert canonical.read_bytes() == b"corrupt"
+
+
+def test_damaged_history_metadata_cannot_be_read_as_empty(tmp_path: Path):
+    path = tmp_path / "history.sqlite3"
+    write_sqlite_rows(path, _rows(), SCHEMA)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM store_info WHERE key='columns'")
+    with pytest.raises(ResourceReadError):
+        read_resource_rows(path)
 
 
 def test_llm_and_media_catalogs_keep_separate_sqlite_formats(tmp_path: Path):

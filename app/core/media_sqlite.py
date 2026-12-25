@@ -1,6 +1,6 @@
 """Typed, indexed media state with transactional keyed updates.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 
 Legacy Parquet is read without mutation. The first explicit write imports a
 matching legacy schema; callers repairing older schemas must explicitly replace
@@ -36,7 +36,12 @@ def _quoted(name: str) -> str:
 
 
 def _exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
+    """Only a missing directory entry permits a legacy read or new store."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -45,9 +50,13 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         uri=readonly,
         timeout=30,
     )
-    connection.execute("PRAGMA busy_timeout=30000")
-    if not readonly:
-        connection.execute("PRAGMA synchronous=FULL")
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+        if not readonly:
+            connection.execute("PRAGMA synchronous=FULL")
+    except sqlite3.Error:
+        connection.close()
+        raise
     return connection
 
 

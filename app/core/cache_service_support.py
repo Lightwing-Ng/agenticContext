@@ -1,10 +1,11 @@
 """Shared lifecycle and status helpers for background Cache services."""
 
-# Code version: v1.2.0-codex.0
+# Code version: v1.2.1-codex.0
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any
 from uuid import uuid4
@@ -13,12 +14,28 @@ from .cache_task_coordinator import CacheTaskCoordinator, CacheTaskIdentity
 from .config import CrawlConfig
 from .job_lock import CacheTaskLock, SHARED_CACHE_TASK_LOCK
 from .logging_setup import reset_job_id, set_job_id
+from .resource_persistence import ResourceReadError, read_resource_rows
 from .safari_automation import SafariCacheCancelled, safari_cache_acquisition_scope
 from .shadow_backup import ShadowBackupService
-from .state import TaskState, utc_now
+from .state import TaskSnapshot, TaskState, utc_now
 
 
 CACHE_QUEUED_PHASE = "queued"
+
+
+def read_snapshot_history(snapshot: TaskSnapshot, path: Path) -> list[dict[str, Any]] | None:
+    """Return rows for a local import or record a failed read on its status."""
+    try:
+        rows = read_resource_rows(path)
+        if rows is not None:
+            return rows
+        if not path.with_suffix(".parquet").exists():
+            return []
+    except ResourceReadError:
+        pass
+    snapshot.last_error = f"{snapshot.account_name} history store is unreadable: {path}"
+    snapshot.message = snapshot.last_error
+    return None
 
 
 class CooperativeCacheWorker:

@@ -5,7 +5,7 @@ conversation replaces the cached rows of the same session, using the same conver
 recorded-payload sync path. Sessions that are not in the export are kept.
 """
 
-# Code version: v1.1.0-codex.0
+# Code version: v1.1.1-codex.0
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from .claude_history import (
 )
 from .config import LOCAL_STORE_ROOT
 from .job_lock import CACHE_TASK_LOCK_NAME, CacheMaintenanceLock, CacheTaskLock
+from .resource_persistence import resource_read_path
 
 
 CLAUDE_EXPORT_CONVERSATIONS_FILENAME = "conversations.json"
@@ -60,7 +61,7 @@ def import_claude_export(root: Path, export_path: Path, apply: bool = False) -> 
         raise RuntimeError("A cache task is running; history was not modified.")
     try:
         path = claude_history_path(root)
-        source_path = path if path.exists() else path.with_suffix(".parquet")
+        source_path = resource_read_path(path)
         original = source_path.read_bytes() if source_path.exists() else None
         store = ClaudeHistoryStore(path)
         before = {"sessions": store.cached_conversations, "messages": store.cached_messages}
@@ -97,7 +98,7 @@ def import_claude_export(root: Path, export_path: Path, apply: bool = False) -> 
             "applied": False,
         }
         if apply:
-            current_source = path if path.exists() else path.with_suffix(".parquet")
+            current_source = resource_read_path(path)
             if (current_source.read_bytes() if current_source.exists() else None) != original:
                 raise RuntimeError("History changed during review; history was not modified.")
             backup_dir = root / "recovery" / ("claude-export-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))

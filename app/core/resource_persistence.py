@@ -1,13 +1,16 @@
 """Typed resource persistence with native media and compressed history SQLite stores."""
 
-# Code version: v2.2.0-codex.0
+# Code version: v2.2.1-codex.0
 
 from __future__ import annotations
 
 import os
-import tempfile
 import sqlite3
+import stat
+import struct
+import tempfile
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -295,24 +298,53 @@ COPILOT_HISTORY_SCHEMA = _history_schema()
 ZHIHU_HISTORY_SCHEMA = _history_schema()
 
 
-def read_parquet_rows(path: Path) -> list[dict[str, Any]] | None:
-    """Compatibility alias for format-aware resource reads."""
+class ResourceReadError(RuntimeError):
+    """A canonical resource is present or inaccessible and cannot be trusted."""
+
+
+@contextmanager
+def sqlite_read_errors(path: Path):
+    """Report the same storage failure for full and indexed reads."""
+    try:
+        yield
+    except (
+        OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+        sqlite3.Error, struct.error, pa.ArrowException,
+    ) as error:
+        raise ResourceReadError(f"SQLite store is unreadable and was not overwritten: {path}") from error
+
+
+def resource_read_path(path: Path) -> Path:
+    """Select legacy Parquet only when the canonical directory entry is absent."""
     path = Path(path)
+    if path.suffix != ".sqlite3":
+        return path
+    with sqlite_read_errors(path):
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            return path.with_suffix(".parquet")
+        if stat.S_ISLNK(entry.st_mode):
+            entry = path.stat()
+        if not stat.S_ISREG(entry.st_mode):
+            raise ResourceReadError(f"SQLite store is not a regular file: {path}")
+    return path
+
+
+def read_parquet_rows(path: Path) -> list[dict[str, Any]] | None:
+    """Read a resource without hiding a failed SQLite read behind legacy data."""
+    path = resource_read_path(path)
     if path.suffix == ".sqlite3":
         from .llm_sqlite import read_sqlite_rows
         from .media_sqlite import media_store_for, sqlite_storage_kind
 
-        if path.exists() or path.is_symlink():
-            try:
-                kind = sqlite_storage_kind(path)
-                if kind == "media":
-                    return media_store_for(path).rows()
-                if kind == "llm":
-                    return read_sqlite_rows(path)
-                return None
-            except (OSError, ValueError, sqlite3.Error, pa.ArrowException):
-                return None
-        path = path.with_suffix(".parquet")
+        with sqlite_read_errors(path):
+            kind = sqlite_storage_kind(path)
+            if kind == "media":
+                return media_store_for(path).rows()
+            if kind == "llm":
+                return read_sqlite_rows(path)
+            raise ValueError("Unrecognized existing SQLite resource format.")
     if not path.is_file():
         return None
     try:

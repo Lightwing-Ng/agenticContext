@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.31.0-codex.0
+# Code version: v1.31.2-codex.0
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from flask import (
 from app.core.agent import is_loopback_address
 from app.core.foundation import APP_VERSION
 from app.core.storage import (
+    ResourceReadError,
     attach_media_references,
     build_chat_history_markdown,
     format_captured_at_label,
@@ -256,6 +257,16 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
         query_history=lambda *args, **kwargs: query_chat_history(*args, **kwargs),
     )
     root = context.media_catalog.local_store_root
+
+    @blueprint.errorhandler(ResourceReadError)
+    def unreadable_resource(error):
+        message = public_exception_message(
+            error, fallback="Local resources could not read a saved history or media catalog.",
+            operation="read local resources",
+        )
+        if request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json":
+            return jsonify({"error": message}), 503
+        return Response(message, status=503, mimetype="text/plain")
 
     def scoped_page(parameters, *, previous=False):
         return read_account_summary(
@@ -858,6 +869,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                 and conversation_refresh_available(
                     app.extensions[WECHAT_REFRESH_EXTENSION],
                     text_page.current_session.messaging,
+                    text_page.current_session.stable_id,
                 )
             ),
             prompt_page=prompt_page,

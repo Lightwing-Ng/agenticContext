@@ -1,6 +1,6 @@
 """Exercise authenticated commit-by-commit live reads on synthetic WeChat tables.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from contextlib import closing
@@ -204,6 +204,30 @@ def test_acknowledged_baseline_body_survives_its_first_recall(native, tmp_path, 
             assert store.checkpoint(ref.account_id, ref.relative_path) == reader.checkpoint != before
             assert reader.read_changes(publish=publish)
             assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+
+
+def test_prestart_message_recall_survives_checkpoint_and_wal_rotation(native, monkeypatch):
+    monkeypatch.setattr("app.core.wechat_live_source.time", SimpleNamespace(time=lambda: 1810000001))
+    ref, wal, frames = native
+    wal.write_bytes(make_wal(frames[:1]))
+    reader = LiveShard(ref)
+    (baseline, gap, cursor), = _read(reader)
+    assert baseline == [] and not gap
+
+    # Checkpoint the send. An unrelated commit in the new WAL consumes the
+    # rotation gap before the recall changes the unobserved message page.
+    main = ref.database_path.read_bytes()[:8192] + frames[0][2]
+    ref.database_path.write_bytes(main)
+    modified = cursor["main_mtime"] + 2_000_000_000
+    os.utime(ref.database_path, ns=(modified, modified))
+    wal.write_bytes(make_wal([(2, 3, main[4096:8192]), frames[1]], salts=b"rotating"))
+    (_, rotation_gap, _), (rows, _, _) = _read(reader)
+    assert rotation_gap
+    (peer, notice), = rows
+    assert peer == "wxid_friend" and notice["server_id"] == "60011"
+    assert notice["create_time"] == 1810000000 < cursor["started"]
+    assert notice["native_text"]["system_message_subtype"] == "revokemsg"
+    assert "_previous_committed" not in notice
 
 
 @pytest.mark.parametrize("case", ["one_transaction", "rotated", "changed_main", "uncertain"])

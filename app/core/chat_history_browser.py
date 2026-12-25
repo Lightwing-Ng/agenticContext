@@ -1,6 +1,6 @@
 """Read cached text sessions for the local browser."""
 
-# Code version: v1.33.0-codex.0
+# Code version: v1.33.1-codex.0
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ from .resource_persistence import (
     X_HISTORY_FILENAME,
     ZHIHU_HISTORY_FILENAME,
     read_parquet_rows,
+    resource_read_path,
+    sqlite_read_errors,
 )
 from .zhihu_answers import normalize_zhihu_rich_text
 
@@ -352,23 +354,26 @@ def load_chat_history_messages(
     source: str = "all",
 ) -> tuple[ChatHistoryMessage, ...]:
     """Load all valid cached messages for one source without paging them."""
-    messages = tuple(
-        item
-        for row_source, path in _chat_history_source_paths(local_store_root, source)
-        for row in (read_parquet_rows(path) or [])
-        if (item := _message_from_row(row, row_source)) is not None
-    )
-    return _refresh_session_metadata(local_store_root, messages)
+    messages = []
+    for row_source, path in _chat_history_source_paths(local_store_root, source):
+        rows = read_parquet_rows(path)
+        if rows is None:
+            continue
+        messages.extend(
+            item for row in rows
+            if (item := _message_from_row(row, row_source)) is not None
+        )
+    return _refresh_session_metadata(local_store_root, tuple(messages))
 
 
 def _refresh_session_metadata(
     local_store_root: Path | str, messages: tuple[ChatHistoryMessage, ...],
 ) -> tuple[ChatHistoryMessage, ...]:
     """Overlay newer discovery metadata without fetching or duplicating message bodies."""
-    history_path = chat_history_path(local_store_root, "chatgpt")
-    if not history_path.is_file() and history_path.suffix == ".sqlite3":
-        history_path = history_path.with_suffix(".parquet")
-    if not history_path.is_file() or not any(item.source == "chatgpt" for item in messages):
+    if not any(item.source == "chatgpt" for item in messages):
+        return messages
+    history_path = resource_read_path(chat_history_path(local_store_root, "chatgpt"))
+    if not history_path.is_file():
         return messages
     history_updated = history_path.stat().st_mtime
     metadata: dict[str, tuple[float, str, str]] = {}
@@ -429,7 +434,8 @@ def find_chat_history_message(
     if history_path.suffix == ".sqlite3" and history_path.is_file():
         from .llm_sqlite import read_sqlite_rows
 
-        rows = read_sqlite_rows(history_path, conversation_id=normalized_conversation_id)
+        with sqlite_read_errors(history_path):
+            rows = read_sqlite_rows(history_path, conversation_id=normalized_conversation_id)
         messages = _refresh_session_metadata(
             local_store_root,
             tuple(
@@ -901,14 +907,16 @@ def _query_indexed_history(
     """
     from .llm_sqlite import read_sqlite_conversations, read_sqlite_summaries
 
-    summaries = []
+    all_sessions: list[ChatHistorySession] = []
+    project_messages: list[ChatHistoryMessage] = []
     paths = dict(_chat_history_source_paths(local_store_root, source))
 
     def file_identity(path: Path) -> tuple[int, int, int, int] | None:
-        try:
-            status = path.stat()
-        except FileNotFoundError:
-            return None
+        with sqlite_read_errors(path):
+            try:
+                status = path.stat()
+            except FileNotFoundError:
+                return None
         return status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
     initial_identities = {path: file_identity(path) for path in paths.values()}
@@ -922,32 +930,29 @@ def _query_indexed_history(
     for path in paths.values():
         if path.suffix != ".sqlite3":
             return None
-        if not path.is_file():
-            if path.with_suffix(".parquet").is_file():
+        source_path = resource_read_path(path)
+        if source_path != path:
+            if source_path.is_file():
                 return None
             continue
-        stored_summaries = read_sqlite_summaries(path)
-        if stored_summaries is None:
-            return None
-        summaries.extend(stored_summaries)
-    all_sessions: list[ChatHistorySession] = []
-    project_messages: list[ChatHistoryMessage] = []
-    for summary in summaries:
-        if summary is None:
-            continue
-        data = summary["session"]
-        indexed_session = ChatHistorySession(
-            **{**data, "source_links": tuple(data["source_links"]), "media_refs": ()},
-        )
-        all_sessions.append(indexed_session)
-        representative = _indexed_session_message(indexed_session)
-        for observation in summary.get("project_observations", ()):
-            project_messages.append(replace(
-                representative,
-                conversation_url=observation["url"],
-                first_seen_at=observation["first_seen_at"],
-                last_seen_at=observation["last_seen_at"],
-            ))
+        with sqlite_read_errors(path):
+            stored_summaries = read_sqlite_summaries(path)
+            if stored_summaries is None:
+                return None
+            for summary in stored_summaries:
+                data = summary["session"]
+                indexed_session = ChatHistorySession(
+                    **{**data, "source_links": tuple(data["source_links"]), "media_refs": ()},
+                )
+                all_sessions.append(indexed_session)
+                representative = _indexed_session_message(indexed_session)
+                for observation in summary.get("project_observations", ()):
+                    project_messages.append(replace(
+                        representative,
+                        conversation_url=observation["url"],
+                        first_seen_at=observation["first_seen_at"],
+                        last_seen_at=observation["last_seen_at"],
+                    ))
     refreshed = _refresh_session_metadata(
         local_store_root, tuple(_indexed_session_message(item) for item in all_sessions),
     )
@@ -1006,13 +1011,15 @@ def _query_indexed_history(
         conversations: dict[str, list[str]] = {}
         for item in sessions:
             conversations.setdefault(item.source, []).append(item.conversation_id)
-        messages = tuple(
-            message
-            for row_source, identities in conversations.items()
-            for row in read_sqlite_conversations(paths[row_source], identities)
-            if (message := _message_from_row(row, row_source)) is not None
-        )
-        return _refresh_session_metadata(local_store_root, messages)
+        messages = []
+        for row_source, identities in conversations.items():
+            with sqlite_read_errors(paths[row_source]):
+                rows = read_sqlite_conversations(paths[row_source], identities)
+            messages.extend(
+                message for row in rows
+                if (message := _message_from_row(row, row_source)) is not None
+            )
+        return _refresh_session_metadata(local_store_root, tuple(messages))
 
     def hydrate_sessions(
         sessions: tuple[ChatHistorySession, ...],

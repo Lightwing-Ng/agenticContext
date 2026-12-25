@@ -1,6 +1,6 @@
 """Durable local-resource boundary for catalogs, history, and backups."""
 
-# Code version: v1.11.0-codex.0
+# Code version: v1.11.1-codex.0
 
 from ..chat_history_browser import (
     ChatHistoryPage,
@@ -34,6 +34,7 @@ from ..prompt_store import (
     prompt_content_key,
     prompt_pointer_key,
 )
+from ..resource_persistence import ResourceReadError
 from ..shadow_backup import (
     SettingsDirectoryBrowserError,
     SettingsDirectoryListing,
@@ -106,6 +107,7 @@ __all__ = [
     "LocalMediaCatalog",
     "PromptPage",
     "PromptStore",
+    "ResourceReadError",
     "SavedPrompt",
     "SettingsDirectoryBrowserError",
     "SettingsDirectoryListing",

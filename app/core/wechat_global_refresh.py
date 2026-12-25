@@ -1,6 +1,6 @@
 """Prepare bounded global Mac refresh packets without publishing or reading new keys.
 
-Code version: v1.11.1-codex.0
+Code version: v1.11.2-codex.0
 
 Inventory reads canonical scope metadata and the existing verified-key registry. The
 iterator decrypts one configured shard at a time and retains the existing per-scope
@@ -20,6 +20,7 @@ from time import sleep
 
 from . import wechat_macos_recovery_bank as bank
 from .wechat_archive import WechatTimelineProjectionError, _identifier, wechat_archive_path
+from .wechat_macos_recovery_bank import _has_verified_native_partition
 from .wechat_mac_refresh_projection import (
     ConversationScope,
     MAX_ARCHIVE_ANCHOR_ROWS,
@@ -90,20 +91,6 @@ def _reference_identity(reference):
     )
 
 
-def _has_verified_native_partition(source, account_key, account_id):
-    partitions = source.execute(
-        "SELECT id,account_id FROM partitions WHERE account_key=? AND account_id=? "
-        "AND identity_status='Verified archive ID'",
-        (account_key, account_id),
-    )
-    # The native iOS archive format names partitions using the stored owner's
-    # legacy directory coordinate. The query matches the raw account separately.
-    return any(
-        partition == "ios-" + hashlib.md5(archived_owner.encode(), usedforsecurity=False).hexdigest()
-        for partition, archived_owner in partitions
-    )
-
-
 def _archived_scopes(local_store_root, account_id=None):
     if account_id is not None and (
         not isinstance(account_id, str) or _DIRECTORY.fullmatch(account_id) is None
@@ -112,11 +99,7 @@ def _archived_scopes(local_store_root, account_id=None):
     history = wechat_archive_path(local_store_root).resolve()
     identity = bank._identity(history)
     scopes = []
-    clause = (
-        "WHERE c.account_key=? AND p.account_id=? "
-        "AND p.identity_status IN ('Verified archive ID','Corroborated export ID') "
-        if account_id is not None else ""
-    )
+    clause = "AND c.account_key=? AND p.account_id=? " if account_id is not None else ""
     args = ("account:" + account_id, account_id) if account_id is not None else ()
     with closing(sqlite3.connect(history.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
         if account_id is not None and not _has_verified_native_partition(source, *args):
@@ -126,6 +109,7 @@ def _archived_scopes(local_store_root, account_id=None):
         rows = source.execute(
             "SELECT c.id,c.account_key,c.peer_id,c.kind,p.account_id,p.account_key "
             "FROM conversations c JOIN partitions p ON p.id=c.partition_id "
+            "WHERE p.identity_status IN ('Verified archive ID','Corroborated export ID') "
             + clause +
             # The bank keeps one owner/peer/server event across source copies.
             # Offer the native archive first when both copies can prove the event.
@@ -134,6 +118,10 @@ def _archived_scopes(local_store_root, account_id=None):
         ).fetchall()
         if len(rows) > MAX_GLOBAL_SCOPES:
             raise RefreshError("The global archive exceeds its bounded scope budget.")
+        verified_owners = {account_id} if account_id is not None else {
+            owner for owner in {row[4] for row in rows}
+            if isinstance(owner, str) and _has_verified_native_partition(source, "account:" + owner, owner)
+        }
         total_archived_accounts = (
             source.execute(
                 "SELECT COUNT(DISTINCT account_id) FROM partitions "
@@ -149,8 +137,7 @@ def _archived_scopes(local_store_root, account_id=None):
             or kind not in {"direct", "group"}
             or not isinstance(peer, str)
             or not peer
-            or not isinstance(owner, str)
-            or not owner
+            or owner not in verified_owners
             or account_key != "account:" + owner
             or partition_key != account_key
             or peer.startswith("gh_")

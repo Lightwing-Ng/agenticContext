@@ -1,6 +1,6 @@
 """Stage indexed, source-bound Mac recovery without rewriting the original archive.
 
-Code version: v1.20.3-codex.0
+Code version: v1.20.5-codex.0
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from .wechat_text import is_native_pat_projection, native_components_text
 from .windows_file_metadata import file_change_time, has_open_file_handles
 
 
-CODE_VERSION = "v1.20.3-codex.0"
+CODE_VERSION = "v1.20.5-codex.0"
 WRITER_VERSION = "v1.7.0-codex.0"
 VERSION = WRITER_VERSION
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -842,6 +842,29 @@ def _validate_packet(packet, accounts):
         raise ValueError("Mac recovery bank packet exceeds its bounded staging budget.")
 
 
+def _has_verified_native_partition(connection, account_key, account_id):
+    """Match the iOS directory coordinate as well as the exact stored owner."""
+    if not isinstance(account_id, str) or not account_id or account_key != "account:" + account_id:
+        return False
+    partitions = connection.execute(
+        "SELECT id,account_id FROM main.partitions WHERE account_key=? AND account_id=? "
+        "AND identity_status='Verified archive ID'",
+        (account_key, account_id),
+    )
+    # The native iOS archive format names partitions using the stored owner's
+    # legacy directory coordinate. The query matches the raw account separately.
+    return any(
+        partition == "ios-" + hashlib.md5(archived_owner.encode(), usedforsecurity=False).hexdigest()
+        for partition, archived_owner in partitions
+    )
+
+
+def _refresh_partition_allowed(connection, account_key, account_id, identity_status):
+    return identity_status in ("Verified archive ID", "Corroborated export ID") and (
+        _has_verified_native_partition(connection, account_key, account_id)
+    )
+
+
 def _binding(connection, packet):
     _name_proof(packet["peer_proof"], packet["peer_id"])
     source = packet["source"]
@@ -855,8 +878,8 @@ def _binding(connection, packet):
     ):
         raise ValueError("A bound Mac scope differs from its authenticated peer table.")
     row = connection.execute(
-        "SELECT c.*,p.account_id,p.account_key AS partition_account_key FROM main.conversations c "
-        "JOIN main.partitions p ON p.id=c.partition_id WHERE c.id=?",
+        "SELECT c.*,p.account_id,p.account_key AS partition_account_key,p.identity_status "
+        "FROM main.conversations c LEFT JOIN main.partitions p ON p.id=c.partition_id WHERE c.id=?",
         (packet["session_id"],),
     ).fetchone()
     new_group = _new_group_identity(packet) if "new_conversation" in packet else None
@@ -888,6 +911,9 @@ def _binding(connection, packet):
         or value["account_id"] != packet["account_id"]
         or value["account_key"] != "account:" + packet["account_id"]
         or value["partition_account_key"] != value["account_key"]
+        or not _refresh_partition_allowed(
+            connection, value["account_key"], value["account_id"], value["identity_status"]
+        )
     ):
         raise ValueError(
             "The Mac recovery target crosses its exact existing account/peer scope."

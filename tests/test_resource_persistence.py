@@ -1,6 +1,6 @@
 """Atomic Parquet publication closes every file before Windows replacement.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -27,6 +27,41 @@ NEW_ROWS = [{"key": "中文", "values": [3, None]}, {"key": "", "values": []}]
 def _seed(path):
     pq.write_table(pa.Table.from_pylist(OLD_ROWS, schema=SCHEMA), path)
     return path.read_bytes()
+
+
+@pytest.mark.parametrize("damage", ["missing-target", "corrupt-target", "denied", "directory"])
+def test_unreadable_canonical_path_never_opens_legacy_parquet(tmp_path, monkeypatch, damage):
+    path = tmp_path / "history.sqlite3"
+    legacy = path.with_suffix(".parquet")
+    _seed(legacy)
+    if damage in {"missing-target", "corrupt-target"}:
+        target = tmp_path / "target.sqlite3"
+        if damage == "corrupt-target":
+            target.write_bytes(b"corrupt")
+        path.symlink_to(target)
+    elif damage == "denied":
+        path.touch()
+        lstat = Path.lstat
+
+        def denied(candidate):
+            if candidate == path:
+                raise PermissionError("Synthetic permission failure.")
+            return lstat(candidate)
+
+        monkeypatch.setattr(Path, "lstat", denied)
+    else:
+        path.mkdir()
+
+    original_open = Path.open
+
+    def guarded_open(candidate, *args, **kwargs):
+        if candidate == legacy:
+            pytest.fail("An unreadable canonical path cannot use the old Parquet file.")
+        return original_open(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    with pytest.raises(persistence.ResourceReadError):
+        persistence.read_resource_rows(path)
 
 
 def test_atomic_parquet_releases_verification_and_writer_handles_before_replace(tmp_path, monkeypatch):

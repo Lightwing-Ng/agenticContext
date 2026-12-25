@@ -1,6 +1,6 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.7.2-codex.0
+Code version: v1.7.4-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -35,6 +35,16 @@ group_refresh_archive = refresh_fixtures.group_refresh_archive
 OWNER = refresh_fixtures.OWNER
 
 
+def test_unknown_owner_is_rejected_before_legacy_directory_lookup(refresh_archive, monkeypatch):
+    root, *_ = refresh_archive
+
+    def reject_lookup(*args, **kwargs):
+        pytest.fail("An unknown account must not be hashed for a native directory lookup.")
+
+    monkeypatch.setattr(hashlib, "md5", reject_lookup)
+    assert not global_refresh.archived_account_refresh_available(root, "wxid_unknown")
+
+
 @pytest.mark.parametrize("partition", ("ios-" + "0" * 32, "html-synthetic-export"))
 def test_account_refresh_requires_the_exact_native_partition_coordinate(refresh_archive, partition):
     root, history, session, _records = refresh_archive
@@ -48,9 +58,10 @@ def test_account_refresh_requires_the_exact_native_partition_coordinate(refresh_
         connection.execute("UPDATE conversations SET partition_id=? WHERE id=?", (partition, session))
 
     assert not global_refresh.archived_account_refresh_available(root, OWNER)
+    assert not global_refresh._archived_scopes(root)[2]
 
 
-def test_refresh_offers_native_scope_before_export_with_smaller_id(refresh_archive):
+def test_refresh_offers_native_scope_before_export_with_smaller_id(refresh_archive, tmp_path):
     root, history, native, _records = refresh_archive
     earlier = "wechat:" + "0" * 64
     export = "html-duplicate-peer"
@@ -62,8 +73,19 @@ def test_refresh_offers_native_scope_before_export_with_smaller_id(refresh_archi
         db.execute("INSERT INTO partitions VALUES(?,?,?,?,?,?,?,?)", tuple(part.values()))
         source.update(id=earlier, partition_id=export)
         db.execute("INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", tuple(source.values()))
-    scopes = global_refresh._archived_scopes(root, OWNER)[2]
-    assert [s.session_id for s in scopes if s.peer_id == source["peer_id"]] == [native, earlier]
+    registry = Registry(tmp_path)
+    for owner in (OWNER, None):
+        scopes = global_refresh.inventory_global_refresh(root, registry, account_id=owner).scopes
+        assert [s.session_id for s in scopes] == [native, earlier]
+        assert projection.resolve_scope(root, earlier) == scopes[1]
+
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("UPDATE partitions SET identity_status='Source account unconfirmed' WHERE id=?", (export,))
+    for owner in (OWNER, None):
+        scopes = global_refresh.inventory_global_refresh(root, registry, account_id=owner).scopes
+        assert [s.session_id for s in scopes] == [native]
+    with pytest.raises(projection.RefreshNotice):
+        projection.resolve_scope(root, earlier)
 
 
 class Registry:
@@ -613,6 +635,10 @@ def test_matching_account_string_without_verified_archive_partition_is_unavailab
     service = refresh_service.WechatMacRefreshService(root, key_registry=registry, platform="darwin")
     with sqlite3.connect(history) as connection:
         connection.execute("UPDATE partitions SET identity_status='Corroborated export ID'")
+    inventory = global_refresh.inventory_global_refresh(root, registry)
+    assert inventory.scopes == inventory.account_ids == ()
+    assert inventory.summary["total_archived_accounts"] == 1
+    assert inventory.summary["eligible_scopes"] == 0
     assert not service.account_available(OWNER)
     with pytest.raises(RefreshError, match="This account cannot be refreshed"):
         service.start_account(OWNER)

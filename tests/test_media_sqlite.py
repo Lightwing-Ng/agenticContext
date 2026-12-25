@@ -1,6 +1,6 @@
 """Verify native media queries, transactional deltas, and nonmutating fallback."""
 
-# Code version: v1.0.1-codex.0
+# Code version: v1.0.2-codex.0
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import math
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
@@ -25,6 +26,7 @@ from app.core.media_sqlite import (
 )
 from app.core.resource_persistence import (
     MEDIA_SQLITE_SPECS,
+    ResourceReadError,
     X_CACHE_CATALOG_FILENAME,
     read_resource_rows,
     write_resource_rows_atomic,
@@ -71,7 +73,7 @@ def test_exact_types_metadata_null_lists_and_insertion_order(tmp_path):
     assert store.find("status", "pending") == rows
     assert read_media_sqlite_schema(path).equals(SCHEMA, check_metadata=True)
     assert sqlite_storage_kind(path) == "media"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         plan = connection.execute(
@@ -91,7 +93,7 @@ def test_delta_changes_only_touched_rows_and_retains_order(tmp_path):
     path = tmp_path / "media.sqlite3"
     store = _store(path)
     store.replace_rows([_row("a"), _row("b"), _row("c")])
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.executescript(
             "CREATE TABLE audit(identity TEXT);"
             "CREATE TRIGGER updates AFTER UPDATE ON media_rows "
@@ -102,7 +104,7 @@ def test_delta_changes_only_touched_rows_and_retains_order(tmp_path):
         delete_keys=["c"],
     )
     assert store.rows() == [_row("a"), _row("b", status="complete"), _row("d")]
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT * FROM audit").fetchall() == [("b",)]
     store.delete_keys(["a", "missing"])
     assert [row["identity"] for row in store.rows()] == ["b", "d"]
@@ -113,7 +115,7 @@ def test_mixed_upsert_delete_rolls_back_as_one_transaction(tmp_path):
     store = _store(path)
     original = [_row("a"), _row("b")]
     store.replace_rows(original)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
             "CREATE TRIGGER rejected BEFORE INSERT ON media_rows "
             "WHEN NEW.identity='reject' BEGIN SELECT RAISE(ABORT,'injected failure'); END"
@@ -179,6 +181,26 @@ def test_invalid_rows_and_duplicate_keys_preserve_existing_snapshot(tmp_path):
         store.upsert_rows([_row("b"), _row("b")])
 
 
+def test_inaccessible_media_store_never_uses_legacy_rows(tmp_path, monkeypatch):
+    path = tmp_path / "media.sqlite3"
+    store = _store(path)
+    store.replace_rows([_row("current")])
+    pq.write_table(
+        pa.Table.from_pylist([_row("legacy")], schema=SCHEMA),
+        path.with_suffix(".parquet"),
+    )
+    original_lstat = Path.lstat
+
+    def denied(candidate):
+        if candidate == path:
+            raise PermissionError("Synthetic inaccessible catalog.")
+        return original_lstat(candidate)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(PermissionError):
+        store.rows()
+
+
 def test_schema_version_metadata_and_corruption_fail_closed(tmp_path):
     path = tmp_path / "media.sqlite3"
     pq.write_table(
@@ -189,7 +211,7 @@ def test_schema_version_metadata_and_corruption_fail_closed(tmp_path):
     store.replace_rows([_row("canonical")])
     with pytest.raises(ValueError, match="schema"):
         _store(path, SCHEMA.with_metadata({b"different": b"metadata"}))
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
             "UPDATE media_info SET value='999' WHERE key='format_version'"
         )
@@ -200,7 +222,8 @@ def test_schema_version_metadata_and_corruption_fail_closed(tmp_path):
         store.rows()
     with pytest.raises(sqlite3.DatabaseError):
         store.upsert_rows([_row("new")])
-    assert read_resource_rows(path) is None
+    with pytest.raises(ResourceReadError):
+        read_resource_rows(path)
     assert path.read_bytes() == b"not a SQLite database"
 
 
@@ -333,13 +356,40 @@ def test_llm_cache_catalog_same_basename_keeps_original_format(tmp_path):
 
 def test_unknown_existing_sqlite_is_not_replaced_by_dispatch(tmp_path):
     path = tmp_path / X_CACHE_CATALOG_FILENAME
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE unrelated(value TEXT)")
     before = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert read_resource_rows(path) is None
+    with pytest.raises(ResourceReadError) as failure:
+        read_resource_rows(path)
+    assert "Unrecognized" in str(failure.value.__cause__)
     with pytest.raises(ValueError, match="Unrecognized"):
         write_resource_rows_atomic(path, [], MEDIA_SQLITE_SPECS[path.name][0])
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize("kind", ["media", "history"])
+def test_corrupt_write_releases_database_handle(tmp_path, monkeypatch, kind):
+    path = tmp_path / "corrupt.sqlite3"
+    store = _store(path)
+    path.write_bytes(b"not a SQLite database")
+    opened = []
+    connect = sqlite3.connect
+
+    def track_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", track_connection)
+    with pytest.raises(sqlite3.DatabaseError):
+        if kind == "media":
+            store.upsert_rows([_row("new")])
+        else:
+            write_sqlite_rows(path, [], SCHEMA)
+    assert opened
+    for connection in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
 
 
 def test_factory_preserves_original_parquet_provenance_through_runtime_updates(

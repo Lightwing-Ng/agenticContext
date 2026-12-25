@@ -1,6 +1,6 @@
 """Verify keyed media catalog updates retain evidence and the separate LLM format."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 from __future__ import annotations
 
@@ -19,11 +19,14 @@ from app.core.chatgpt_downloader import (
     ChatGPTImageCatalog,
 )
 from app.core.llm_sqlite import read_sqlite_rows, write_sqlite_rows
+from app.core.local_media_browser import LocalMediaCatalog
 from app.core.media_sqlite import MediaSQLiteStore, read_media_sqlite_schema
 from app.core.resource_persistence import (
     CHATGPT_CATALOG_FILENAME,
     CHATGPT_CATALOG_SCHEMA,
     CHATGPT_CATALOG_SCHEMA_VERSION,
+    GROK_CATALOG_FILENAME,
+    ResourceReadError,
     X_CACHE_CATALOG_SCHEMA,
     X_CACHE_CATALOG_SCHEMA_VERSION,
     write_resource_rows_atomic,
@@ -311,3 +314,43 @@ def test_missing_catalog_read_does_not_create_a_database(tmp_path: Path) -> None
     assert store.get("missing") is None
     assert store.rows() == []
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("folder", "filename"),
+    [("media/chatgpt/project", CHATGPT_CATALOG_FILENAME), ("media/grok", GROK_CATALOG_FILENAME)],
+)
+def test_snapshot_refuses_corrupt_catalog_before_legacy_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, filename: str,
+) -> None:
+    directory = tmp_path / folder
+    directory.mkdir(parents=True)
+    (directory / "asset.jpg").write_bytes(b"image")
+    canonical = directory / filename
+    legacy = canonical.with_suffix(".json")
+    legacy.write_text('{"entries": {}}', encoding="utf-8")
+    canonical.write_bytes(b"broken sqlite")
+    catalog = LocalMediaCatalog(tmp_path)
+    original_open = Path.open
+
+    def guard(candidate, *args, **kwargs):
+        if candidate == legacy:
+            pytest.fail("Broken SQLite cannot fall back to JSON.")
+        return original_open(candidate, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "open", guard)
+        with pytest.raises(ResourceReadError, match=filename):
+            catalog.snapshot()
+    assert canonical.read_bytes() == b"broken sqlite"
+    canonical.unlink()
+    assert [item.filename for item in catalog.snapshot()] == ["asset.jpg"]
+
+
+def test_snapshot_does_not_hide_a_failed_x_catalog(tmp_path: Path) -> None:
+    path = tmp_path / "x" / CATALOG_FILENAME
+    path.parent.mkdir()
+    path.write_bytes(b"broken sqlite")
+    with pytest.raises(ResourceReadError, match=CATALOG_FILENAME) as failure:
+        LocalMediaCatalog(tmp_path).snapshot()
+    assert isinstance(failure.value.__cause__, sqlite3.DatabaseError)

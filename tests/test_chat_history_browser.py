@@ -1,19 +1,24 @@
 """Focused tests for the local text-history browser."""
 
-# Code version: v1.11.1-codex.0
+# Code version: v1.11.2-codex.0
 
+from contextlib import closing
 from datetime import datetime
 import hashlib
 from pathlib import Path
+import sqlite3
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
 import pytest
 
 from app.core.chat_history_browser import (
     _provider_revision_timestamp,
     attach_media_references,
     build_chat_history_markdown,
+    chat_history_path,
     format_chat_message_timestamp_label,
+    load_chat_history_messages,
     query_chat_history,
 )
 from app.core.local_media_browser import LocalMediaItem
@@ -21,6 +26,7 @@ from app.core.resource_persistence import (
     CHATGPT_HISTORY_SCHEMA,
     CLAUDE_HISTORY_SCHEMA,
     GEMINI_HISTORY_SCHEMA,
+    ResourceReadError,
     ZHIHU_HISTORY_SCHEMA,
     write_parquet_rows_atomic,
 )
@@ -57,6 +63,49 @@ def _history_row(
         "first_seen_at": first_seen_at,
         "last_seen_at": last_seen_at,
     }
+
+
+def test_history_falls_back_only_for_missing_sqlite(tmp_path: Path) -> None:
+    path = chat_history_path(tmp_path, "gemini")
+    assert load_chat_history_messages(tmp_path) == ()
+    write_parquet_rows_atomic(
+        path.with_suffix(".parquet"), [_history_row("old", "key", "Legacy")], GEMINI_HISTORY_SCHEMA,
+    )
+    assert [row.content_text for row in load_chat_history_messages(tmp_path)] == ["Legacy"]
+    path.write_bytes(b"invalid SQLite")
+    for source in ("gemini", "all"):
+        with pytest.raises(ResourceReadError):
+            load_chat_history_messages(tmp_path, source)
+
+
+@pytest.mark.parametrize("damage", ["dangling", "corrupt", "unknown", "missing-columns"])
+def test_indexed_history_rejects_unreadable_canonical_data(tmp_path: Path, damage: str) -> None:
+    path = chat_history_path(tmp_path, "gemini")
+    path.parent.mkdir(parents=True)
+    if damage == "dangling":
+        path.symlink_to(tmp_path / "unavailable.sqlite3")
+    elif damage == "corrupt":
+        path.write_bytes(b"corrupt")
+    elif damage == "unknown":
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE row_groups(summary BLOB, first_ordinal INTEGER)")
+    else:
+        write_parquet_rows_atomic(path, [], GEMINI_HISTORY_SCHEMA)
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("DELETE FROM store_info WHERE key='columns'")
+    with pytest.raises(ResourceReadError):
+        query_chat_history(tmp_path, source="gemini", session_view=True)
+
+
+@pytest.mark.parametrize("encoded", [b"{}", b"[{}]"])
+def test_indexed_history_rejects_malformed_summaries(tmp_path: Path, encoded: bytes) -> None:
+    path = chat_history_path(tmp_path, "gemini")
+    write_parquet_rows_atomic(path, [_history_row("id", "key", "Saved")], GEMINI_HISTORY_SCHEMA)
+    payload = len(encoded).to_bytes(8, "big") + pa.compress(encoded, codec="zstd").to_pybytes()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE row_groups SET summary=?", (payload,))
+    with pytest.raises(ResourceReadError):
+        query_chat_history(tmp_path, source="gemini", session_view=True)
 
 
 def test_query_x_text_posts_without_media(tmp_path: Path) -> None:
