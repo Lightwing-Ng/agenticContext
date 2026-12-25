@@ -1,6 +1,6 @@
 """Verified native HTTP catalogs remain durable, lossless, and incomplete evidence."""
 
-# Code version: v1.1.0-codex.0
+# Code version: v1.1.1-codex.0
 
 import copy
 import gzip
@@ -138,7 +138,9 @@ def test_legacy_parquet_catalog_remains_readable_without_creating_sqlite(tmp_pat
 
 
 @pytest.mark.parametrize("kind", ["empty", "wrong-schema", "bad-bytes", "broken-symlink", "duplicate-id", "bad-observations", "deep-observations", "claims-complete", "wrong-source-id"])
-def test_present_invalid_catalog_never_becomes_an_empty_valid_directory(tmp_path: Path, kind: str) -> None:
+def test_present_invalid_catalog_never_becomes_an_empty_valid_directory(
+    tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = tmp_path / "runtime"
     catalog = _build(tmp_path / "evidence")
     rows = copy.deepcopy(catalog["conversations"])
@@ -146,6 +148,10 @@ def test_present_invalid_catalog_never_becomes_an_empty_valid_directory(tmp_path
     path.parent.mkdir(parents=True)
     if kind == "broken-symlink":
         path.symlink_to(path.parent / "missing.sqlite3")
+        monkeypatch.setattr(
+            "app.core.copilot_legacy_catalog.pq.read_schema",
+            lambda _path: pytest.fail("A dangling SQLite link cannot use the legacy schema."),
+        )
     elif kind == "bad-bytes":
         path.write_bytes(b"Synthetic damaged database.")
     elif kind == "wrong-schema":

@@ -1,6 +1,6 @@
 """Persist Copilot history coverage independently of cached conversation content."""
 
-# Code version: v1.1.0-codex.0
+# Code version: v1.1.1-codex.0
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 import pyarrow as pa
 
 from .config import LOCAL_STORE_ROOT
-from .resource_persistence import read_resource_rows, write_resource_rows_atomic
+from .resource_persistence import ResourceReadError, read_resource_rows, write_resource_rows_atomic
 
 
 COPILOT_SYNC_STATE_SCHEMA_VERSION = 1
@@ -106,14 +106,14 @@ def read_copilot_sync_state(local_store_root: Path | str = LOCAL_STORE_ROOT) -> 
     """Read coverage conservatively without creating or repairing any local files."""
 
     path = copilot_sync_state_path(local_store_root)
-    if not path.exists() and not path.with_suffix(".parquet").exists():
-        return _unverified_state("History completeness has not been verified.")
-    rows = read_resource_rows(path)
-    if rows is None or len(rows) != 1 or set(rows[0]) != set(COPILOT_SYNC_STATE_SCHEMA.names):
-        return _unverified_state("The saved history coverage state is unreadable or invalid.", status="invalid")
     try:
+        rows = read_resource_rows(path)
+        if rows is None and not path.with_suffix(".parquet").exists():
+            return _unverified_state("History completeness has not been verified.")
+        if rows is None or len(rows) != 1 or set(rows[0]) != set(COPILOT_SYNC_STATE_SCHEMA.names):
+            raise ValueError("Invalid coverage rows.")
         return _validated_state(rows[0])
-    except (TypeError, ValueError):
+    except (ResourceReadError, TypeError, ValueError):
         return _unverified_state("The saved history coverage state is unreadable or invalid.", status="invalid")
 
 

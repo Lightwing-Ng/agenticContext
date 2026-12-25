@@ -1,6 +1,6 @@
 """Preserve verified legacy HTTP catalogs without claiming transcript completeness.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 
 HTTP catalog IDs are source identities. Conversation URLs are explicitly derived
 from the observed native legacy route. updatedAt describes conversation metadata,
@@ -24,7 +24,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .llm_sqlite import read_sqlite_schema
-from .resource_persistence import read_resource_rows, write_resource_rows_atomic
+from .resource_persistence import (
+    ResourceReadError,
+    read_resource_rows,
+    resource_read_path,
+    write_resource_rows_atomic,
+)
 
 
 COPILOT_LEGACY_CATALOG_SCHEMA_VERSION = 1
@@ -315,7 +320,7 @@ def read_copilot_legacy_catalog(root: Path | str) -> dict[str, Any]:
     try:
         actual_schema = (
             read_sqlite_schema(path)
-            if path.is_file()
+            if resource_read_path(path) == path
             else pq.read_schema(legacy_path)
         )
         if not actual_schema.equals(COPILOT_LEGACY_CATALOG_SCHEMA):
@@ -324,7 +329,7 @@ def read_copilot_legacy_catalog(root: Path | str) -> dict[str, Any]:
         typed_rows = pa.Table.from_pylist(rows, schema=COPILOT_LEGACY_CATALOG_SCHEMA).to_pylist()
         if typed_rows != rows:
             raise ValueError("Legacy catalog field types are invalid.")
-    except (OSError, TypeError, ValueError, KeyError, RecursionError, sqlite3.Error, pa.ArrowException):
+    except (ResourceReadError, OSError, TypeError, ValueError, KeyError, RecursionError, sqlite3.Error, pa.ArrowException):
         return {**result, "status": "invalid", "reason": "Retained legacy catalog is unreadable or invalid; coverage remains unverified."}
     return {
         **result, "status": "valid", "conversation_ids": [row["conversation_id"] for row in rows],

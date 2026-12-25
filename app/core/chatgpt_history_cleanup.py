@@ -4,7 +4,7 @@ Repairs also render stored interactive-message tokens as Markdown, using the sam
 as the synchronization path, so existing rows match newly cached rows.
 """
 
-# Code version: v1.4.0-codex.0
+# Code version: v1.4.1-codex.0
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from .resource_persistence import (
     CHATGPT_HISTORY_FILENAME,
     CHATGPT_HISTORY_SCHEMA,
     read_resource_rows,
+    resource_read_path,
     write_resource_rows_atomic,
 )
 
@@ -123,7 +124,7 @@ def clean_history(root: Path, reviewed_ids: set[str], apply: bool = False) -> di
         raise RuntimeError("A cache task is running; history was not modified.")
     try:
         path = root / "llm" / "chatgpt" / CHATGPT_HISTORY_FILENAME
-        source_path = path if path.exists() else path.with_suffix(".parquet")
+        source_path = resource_read_path(path)
         original = source_path.read_bytes()
         rows = read_resource_rows(path)
         if rows is None:
@@ -131,7 +132,7 @@ def clean_history(root: Path, reviewed_ids: set[str], apply: bool = False) -> di
         kept, removed = plan_history_cleanup(rows, reviewed_ids)
         result = {"before": len(rows), "after": len(kept), "removed": len(removed), "applied": False}
         if apply and removed:
-            if (path if path.exists() else path.with_suffix(".parquet")).read_bytes() != original:
+            if resource_read_path(path).read_bytes() != original:
                 raise RuntimeError("History changed during review; history was not modified.")
             backup_dir = root / "recovery" / ("chatgpt-history-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
             backup_dir.mkdir(parents=True, exist_ok=False)
@@ -178,7 +179,7 @@ def normalize_history_markdown(root: Path, apply: bool = False) -> dict:
         raise RuntimeError("A cache task is running; history was not modified.")
     try:
         path = root / "llm" / "chatgpt" / CHATGPT_HISTORY_FILENAME
-        source_path = path if path.exists() else path.with_suffix(".parquet")
+        source_path = resource_read_path(path)
         original = source_path.read_bytes()
         rows = read_resource_rows(path)
         if rows is None:
@@ -186,7 +187,7 @@ def normalize_history_markdown(root: Path, apply: bool = False) -> dict:
         normalized, changed = plan_markdown_normalization(rows)
         result = {"before": len(rows), "after": len(normalized), "changed": len(changed), "applied": False}
         if apply and changed:
-            if (path if path.exists() else path.with_suffix(".parquet")).read_bytes() != original:
+            if resource_read_path(path).read_bytes() != original:
                 raise RuntimeError("History changed during review; history was not modified.")
             backup_dir = root / "recovery" / ("chatgpt-markdown-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
             backup_dir.mkdir(parents=True, exist_ok=False)
