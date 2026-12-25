@@ -1,18 +1,20 @@
 """Known system clocks keep their rail; untimed HTML notices stay compact.
 
-Code version: v1.1.3-codex.0
+Code version: v1.1.4-codex.0
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from io import BytesIO
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 
 import pytest
+from PIL import Image, ImageChops
 from playwright.sync_api import expect
 from werkzeug.serving import make_server
 
@@ -371,6 +373,64 @@ def _assert_bubble_effects(page):
         });
     }"""
     )
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_wechat_glass_stays_still_at_scroll_limits(
+    disposable_browser, native_notice_server, scheme
+):
+    fixture = native_notice_server
+    page = disposable_browser.new_page(
+        viewport={"width": 660, "height": 1114}, color_scheme=scheme
+    )
+    try:
+        query = urlencode(
+            {
+                "view": "text",
+                "source": "wechat",
+                "account": "account:wxid_account_a",
+                "session": fixture.session,
+            }
+        )
+        page.goto(f"{fixture.url}/browser?{query}", wait_until="networkidle")
+        toggle = page.locator("#sidebar_toggle")
+        if toggle.get_attribute("aria-expanded") == "true":
+            toggle.click()
+        page.evaluate("document.fonts.ready")
+        pane = page.locator("[data-browser-chat-pane]")
+        # Give the six-row fixture real scroll limits at the reported window size.
+        pane.evaluate("el => el.style.maxHeight = '345px'")
+        port = pane.locator("[data-chat-scrollport]")
+        _assert_bubble_effects(page)
+        assert port.evaluate("el => el.scrollHeight > el.clientHeight")
+        assert (
+            pane.evaluate("el => getComputedStyle(el, '::before').backdropFilter")
+            == "blur(12px)"
+        )
+        port.get_by_role("note", name="System message").first.hover()
+        clip = port.bounding_box()
+        clip["width"] -= 20  # Exclude the native scrollbar.
+
+        def frame():
+            return Image.open(BytesIO(page.screenshot(clip=clip))).convert("RGB")
+
+        # Elastic scrolling can move pixels without changing scrollTop or DOM bounds.
+        for delta in (-100, 100):
+            if delta > 0:
+                page.mouse.wheel(0, 900)
+                page.wait_for_function("""() => {
+                    const el = document.querySelector('[data-chat-scrollport]');
+                    return el.scrollTop === el.scrollHeight - el.clientHeight;
+                }""")
+                _assert_bubble_effects(page)
+            resting = frame()
+            for _ in range(3):
+                page.mouse.wheel(0, delta)
+                assert ImageChops.difference(resting, frame()).getbbox() is None
+        # Some CI platforms do not implement elastic wheel feedback.
+        expect(port).to_have_css("overscroll-behavior-y", "none")
+    finally:
+        page.close()
 
 
 @pytest.mark.parametrize("width", [1280, 710, 390])

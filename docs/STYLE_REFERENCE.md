@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.23-codex.0`
+Documentation version: `v1.38.24-codex.0`
 
 ## Authority
 
@@ -577,6 +577,12 @@ while retaining their directional widths, alignment, human-message padding, and 
 controls. No separate shadow implementation or navigation ruler is introduced. Effect geometry
 uses fractional computed CSS dimensions rather than rounded client dimensions when deriving
 ancestor scale, preventing deep-scroll drift on wrapped or fractional-height layouts.
+
+WeChat transcripts share one stationary 12px backdrop blur behind the shadows
+and scrolling messages. When the separate shadow track is active, the message
+list suppresses vertical elastic overscroll. The track stops at each scroll
+limit, so the messages must stop there too. Native scrolling within the list
+is unchanged.
 
 WeChat source disclosures share the message's author/timestamp header row without a trailing
 chevron; a closed card has no separate disclosure or footer row. Native summaries keep the
