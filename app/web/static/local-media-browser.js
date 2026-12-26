@@ -1,4 +1,4 @@
-/* Code version: v1.45.2-codex.0 */
+/* Code version: v1.45.3-codex.0 */
 
 (function initializeLocalMediaBrowser() {
     "use strict";
@@ -40,10 +40,6 @@
     const promptRemarkRemoveButtons = Array.from(document.querySelectorAll("[data-prompt-remark-remove]"));
     const mediaViewStorageKey = "cachelikes.browser.mediaView";
     const paginationMotion = window.CACHELIKES_PAGINATION_MOTION;
-
-    const wait = (milliseconds) => new Promise((resolve) => {
-        window.setTimeout(resolve, milliseconds);
-    });
 
     const setSessionRefreshTooltip = (title, copy) => {
         if (sessionRefreshTooltipTitle) sessionRefreshTooltipTitle.textContent = title;
@@ -114,11 +110,25 @@
 
     async function refreshCurrentChatGPTSession(button) {
         const conversationUrl = button.dataset.chatgptSessionUrl || "";
-        if (!conversationUrl) return;
+        if (!conversationUrl || button.disabled) return;
 
+        const controller = new AbortController();
+        const { signal } = controller;
+        function reset() {
+            button.disabled = false;
+            setSessionRefreshTooltip(
+                "Refresh this session",
+                "Check this ChatGPT session for newly generated images.",
+            );
+            button.setAttribute("aria-label", "Refresh this session");
+        }
         const waitNotice = window.CacheWaitModal?.show({
             title: "Refreshing ChatGPT session",
             copy: "Scanning only this session for newly generated images. The browser stays in the background.",
+            onDismiss() {
+                controller.abort();
+                reset();
+            },
         });
         button.disabled = true;
         setSessionRefreshTooltip(
@@ -130,6 +140,7 @@
         try {
             const startResponse = await fetch("/api/browser/chatgpt/session/refresh", {
                 method: "POST",
+                signal,
                 cache: "no-store",
                 headers: {
                     Accept: "application/json",
@@ -144,37 +155,18 @@
 
             const statusUrl = startPayload.status_url || "/api/chatgpt/status";
             const initialResourceCount = Number(startPayload.resource_count) || 0;
-            let updatedCount = 0;
-            let refreshSummary = {
-                discoveredImages: null,
-                cachedImages: null,
-                skippedImages: null,
-                failedImages: null,
+            const snapshot = await window.waitForSessionRefresh(statusUrl, signal, "ChatGPT session refresh");
+            signal.throwIfAborted();
+            const updatedCount = Math.max(
+                0,
+                (Number(snapshot.downloaded_images) || 0) - initialResourceCount,
+            );
+            const refreshSummary = {
+                discoveredImages: Math.max(0, Number(snapshot.discovered_images) || 0),
+                cachedImages: Math.max(0, Number(snapshot.downloaded_images) || 0),
+                skippedImages: Math.max(0, Number(snapshot.skipped_tweets) || 0),
+                failedImages: Math.max(0, Number(snapshot.failed_tweets) || 0),
             };
-            while (true) {
-                await wait(1_000);
-                const statusResponse = await fetch(statusUrl, {
-                    cache: "no-store",
-                    headers: { Accept: "application/json" },
-                });
-                if (!statusResponse.ok) continue;
-                const snapshot = await statusResponse.json();
-                if (snapshot.running) continue;
-                if (snapshot.last_error || snapshot.phase === "failed") {
-                    throw new Error(snapshot.last_error || "The ChatGPT session refresh failed.");
-                }
-                updatedCount = Math.max(
-                    0,
-                    (Number(snapshot.downloaded_images) || 0) - initialResourceCount,
-                );
-                refreshSummary = {
-                    discoveredImages: Math.max(0, Number(snapshot.discovered_images) || 0),
-                    cachedImages: Math.max(0, Number(snapshot.downloaded_images) || 0),
-                    skippedImages: Math.max(0, Number(snapshot.skipped_tweets) || 0),
-                    failedImages: Math.max(0, Number(snapshot.failed_tweets) || 0),
-                };
-                break;
-            }
 
             const refreshedUrl = new URL(window.location.href);
             refreshedUrl.searchParams.set("source", "chatgpt");
@@ -194,13 +186,9 @@
             });
             window.location.assign(refreshedUrl.toString());
         } catch (error) {
+            if (signal.aborted) return;
             waitNotice?.finish();
-            button.disabled = false;
-            setSessionRefreshTooltip(
-                "Refresh this session",
-                "Check this ChatGPT session for newly generated images.",
-            );
-            button.setAttribute("aria-label", "Refresh this session");
+            reset();
             window.alert(error instanceof Error ? error.message : "Unable to refresh this ChatGPT session.");
         }
     }

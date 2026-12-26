@@ -3,7 +3,7 @@
 The real service, task state, collector, and Parquet merge run against injected
 Zhihu API pages, so no test contacts Zhihu or opens a signed-in browser profile.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -200,7 +200,11 @@ def test_answerer_update_pulls_new_answers_and_reports_the_result(
         assert zhihu_update_server.cached_answers() == 2
 
         button.click()
-        expect(page.locator("#cache_wait_modal")).to_be_visible()
+        modal = page.locator("#cache_wait_modal")
+        expect(modal).to_be_visible()
+        expect(modal).to_have_attribute("aria-busy", "true")
+        expect(modal.get_by_role("progressbar")).to_have_count(0)
+        expect(button).to_have_attribute("aria-busy", "true")
         expect(page.locator("#cache_wait_modal_title")).to_have_text("Updating Zhihu answers")
 
         title, copy = _banner_text(page)
@@ -216,6 +220,8 @@ def test_answerer_update_pulls_new_answers_and_reports_the_result(
         expect(page.locator('[aria-label="Zhihu answerer totals"]')).to_contain_text("3")
         expect(page.locator("[data-browser-session-message-source]").filter(has_text="Answer 3")).to_have_count(1)
         expect(page.locator("#cache_wait_modal")).to_be_hidden()
+        expect(button).to_be_enabled()
+        expect(button).not_to_have_attribute("aria-busy", "true")
 
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("[data-zhihu-answerer-refresh-banner]")).to_be_hidden()
@@ -290,6 +296,94 @@ def test_answerer_update_surfaces_a_provider_failure_and_releases_the_action(
         expect(page.locator("#cache_wait_modal")).to_be_hidden()
         expect(page.locator("[data-zhihu-answerer-refresh-banner]")).to_be_hidden()
         assert zhihu_update_server.cached_answers() == 2
+    finally:
+        page.context.close()
+
+
+@pytest.mark.parametrize(("dismiss", "width"), [("close", 390), ("escape", 1138), ("pagehide", 1138)])
+def test_answerer_update_aborts_without_navigating_on_late_success(
+    disposable_browser: Browser, zhihu_update_server: ZhihuUpdateServer, dismiss: str, width: int,
+) -> None:
+    page = _open_answerer(disposable_browser, zhihu_update_server.detail_url, width)
+    navigations = []
+    page.on("request", lambda request: request.is_navigation_request() and navigations.append(request.url))
+    try:
+        page.clock.install()
+        page.evaluate(
+            """holdStart => {
+                const fetch = window.fetch.bind(window);
+                const start = "/api/browser/zhihu/answerer/refresh";
+                const status = "/api/zhihu/fixture";
+                const probe = window.zhihuProbe = {calls: [], alerts: []};
+                window.alert = message => probe.alerts.push(message);
+                window.fetch = (url, options) => {
+                    if (url !== start && url !== status) return fetch(url, options);
+                    probe.calls.push(url);
+                    const response = Response.json(url === start
+                        ? {status_url: status} : {running: false, phase: "finished"});
+                    if (url !== (holdStart ? start : status)) return Promise.resolve(response);
+                    probe.signal = options.signal;
+                    // Deliver success even after cancellation to exercise the redirect guard.
+                    return new Promise(resolve => { probe.release = () => resolve(response); });
+                };
+            }""",
+            dismiss == "escape",
+        )
+        button = _expand_actions(page)
+        button.click()
+        modal = page.locator("#cache_wait_modal")
+        expect(modal).to_be_visible()
+        page.wait_for_function("() => Boolean(window.zhihuProbe.release)")
+        if dismiss == "close":
+            modal.locator(".workspace-modal-dialog").hover()
+            modal.get_by_role("button", name="Close waiting notification").click()
+        elif dismiss == "escape":
+            page.keyboard.press("Escape")
+        else:
+            page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+        assert page.evaluate("window.zhihuProbe.signal?.aborted") is True
+        page.evaluate("window.zhihuProbe.release()")
+        page.clock.run_for(2_000)
+        expect(modal).to_be_hidden()
+        expect(button).to_be_enabled()
+        expect(button).to_have_attribute("aria-label", UPDATE_LABEL)
+        expect(button).not_to_have_attribute("aria-busy", "true")
+        assert page.evaluate("window.zhihuProbe.calls.length") == (1 if dismiss == "escape" else 2)
+        assert page.evaluate("window.zhihuProbe.alerts") == []
+        assert not navigations
+    finally:
+        page.context.close()
+
+
+@pytest.mark.parametrize("phase", ["stopped", "failed", "unavailable"])
+def test_answerer_update_releases_the_action_after_unsuccessful_status(
+    disposable_browser: Browser, zhihu_update_server: ZhihuUpdateServer, phase: str,
+) -> None:
+    page = _open_answerer(disposable_browser, zhihu_update_server.detail_url)
+    reads = []
+    page.route("**/api/browser/zhihu/answerer/refresh", lambda route: route.fulfill(
+        json={"status_url": "/api/zhihu/fixture"}
+    ))
+
+    def status(route):
+        reads.append(route.request.url)
+        if phase == "unavailable":
+            route.fulfill(status=503)
+        else:
+            route.fulfill(json={"running": False, "phase": phase})
+
+    page.route("**/api/zhihu/fixture", status)
+    try:
+        button = _expand_actions(page)
+        with page.expect_event("dialog", timeout=10_000) as alert:
+            button.click()
+        alert.value.accept()
+        assert len(reads) == (5 if phase == "unavailable" else 1)
+        expect(button).to_be_enabled()
+        expect(button).to_have_attribute("aria-label", UPDATE_LABEL)
+        expect(page.locator("#cache_wait_modal")).to_be_hidden()
+        expect(page.locator("[data-zhihu-answerer-refresh-banner]")).to_be_hidden()
+        assert page.url == zhihu_update_server.detail_url
     finally:
         page.context.close()
 

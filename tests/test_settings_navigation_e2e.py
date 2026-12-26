@@ -1,4 +1,4 @@
-"""Settings navigation and annotation regressions. Code version: v1.3.0-codex.0."""
+"""Settings navigation and annotation regressions. Code version: v1.4.0-codex.0."""
 
 import pytest
 from playwright.sync_api import expect
@@ -7,6 +7,36 @@ from tests import test_sidebar_e2e as fixtures
 disposable_browser = fixtures.disposable_browser
 sidebar_server_url = fixtures.sidebar_server_url
 seeded_chatgpt_browser_server_url = fixtures.seeded_chatgpt_browser_server_url
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+@pytest.mark.parametrize("category", ["agent", "general", "storage", "style-tokens", "chatgpt"])
+def test_settings_dock_returns_to_last_category(
+    disposable_browser, sidebar_server_url, width, category,
+):
+    context = disposable_browser.new_context(
+        viewport={"width": width, "height": 900}, reduced_motion="reduce",
+    )
+    page = context.new_page()
+    destination = "/settings/style-tokens" if category == "style-tokens" else f"/settings#settings-{category}"
+    expected = "/settings#settings-llm" if category == "chatgpt" else destination
+    dock = page.get_by_role("navigation", name="Workspace sections")
+    settings = dock.get_by_role("link", name="Settings", exact=True)
+    try:
+        page.goto(f"{sidebar_server_url}{destination}")
+        if width < 900:
+            page.locator("#sidebar_toggle").click()
+        expect(settings).to_have_attribute("aria-current", "page")
+        dock.get_by_role("link", name="Local resources", exact=True).click()
+        expect(page.locator('[data-dock-section="local-resources"]')).to_have_attribute("aria-current", "page")
+        expect(settings).to_have_attribute("href", expected)
+        settings.click()
+        expect(page).to_have_url(f"{sidebar_server_url}{expected}")
+        # The Dock can retain a Storage link even in builds without the panel.
+        if category != "storage":
+            expect(page.locator('.settings-category-nav [aria-current="page"]')).to_have_attribute("href", expected)
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("width", [1280, 390])

@@ -1,6 +1,6 @@
 """Focused regression tests for the local web console."""
 
-# Code version: v1.156.17-codex.0
+# Code version: v1.156.18-codex.0
 
 from __future__ import annotations
 
@@ -492,6 +492,17 @@ class WebAppTests(unittest.TestCase):
             body = response.get_data(as_text=True)
             self.assertIn("<title>AgenticContext", body)
             self.assertNotIn("CacheLikesFromTwitter", body)
+
+    def test_local_resources_document_titles(self) -> None:
+        template = BROWSER_TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("product_name ~ ' Browser'", template)
+        with create_app().test_client() as client:
+            for view, source in (("text", "chatgpt"), ("media", "chatgpt"), ("prompts", "chatgpt"), ("text", "wechat")):
+                with self.subTest(view=view, source=source):
+                    response = client.get("/browser", query_string={"view": view, "source": source})
+                    self.assertEqual(response.status_code, 200)
+                    title = "WeChat · Local resources" if source == "wechat" else "AgenticContext Local resources"
+                    self.assertIn(f"<title>{title}</title>", response.get_data(as_text=True))
 
     def test_pages_load_the_global_simplified_chinese_language_boundary(self) -> None:
         app = create_app()
@@ -1325,6 +1336,11 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(remote_status.status_code, 403)
         self.assertEqual(rebound_host_page.status_code, 403)
         locked_body = lan_page.get_data(as_text=True)
+        close = BeautifulSoup(locked_body, "html.parser").select_one("a.workspace-modal-close")
+        dock = BeautifulSoup(local_page.data, "html.parser").select_one('[data-dock-section="local-resources"]')
+        self.assertEqual(close["aria-label"], "Back to Local resources")
+        self.assertEqual(close["href"], dock["href"])
+        self.assertEqual(close["href"], "/browser?view=text&source=chatgpt&kind=all&q=&sort=newest&session_view=1")
         self.assertIn('class="workspace-modal-dialog agent-access-dialog"', locked_body)
         self.assertIn('id="agent_access_password"', locked_body)
         self.assertEqual(locked_body.count('class="agent-access-slot"'), 6)
@@ -6212,7 +6228,7 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("browser-session-drawer-refresh-icon", detail_body)
         self.assertIn("data-browser-session-refresh-url", detail_body)
         self.assertEqual(detail_body.count("data-browser-session-actions-drawer"), 1)
-        self.assertIn("browser-session-actions.js?v=browser-session-actions-v1.2.0-codex.0", detail_body)
+        self.assertIn(f'browser-session-actions.js?v={_asset_version_key("browser-session-actions.js")}', detail_body)
         self.assertEqual(export_response.status_code, 200)
         self.assertEqual(export_response.mimetype, "text/markdown")
         self.assertIn('attachment; filename="Demo_conversation.md"', export_response.headers["Content-Disposition"])
@@ -7291,8 +7307,7 @@ class WebAppTests(unittest.TestCase):
             'body: JSON.stringify({ conversation_url: conversationUrl })',
             'const statusUrl = startPayload.status_url || "/api/chatgpt/status";',
             'const initialResourceCount = Number(startPayload.resource_count) || 0;',
-            'let refreshSummary = {',
-            'if (snapshot.running) continue;',
+            'window.waitForSessionRefresh(statusUrl, signal, "ChatGPT session refresh")',
             '(Number(snapshot.downloaded_images) || 0) - initialResourceCount',
             'session_discovered: refreshSummary.discoveredImages',
             'session_cached: refreshSummary.cachedImages',
