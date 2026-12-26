@@ -1,4 +1,4 @@
-"""Isolated Cache activity disclosure coverage. Code version: v1.2.5-codex.0."""
+"""Isolated Cache activity disclosure coverage. Code version: v1.2.6-codex.0."""
 
 from __future__ import annotations
 
@@ -798,8 +798,6 @@ def test_cache_activity_entry_is_available_on_every_application_page(
     page.on("pageerror", lambda error: errors.append(str(error)))
     try:
         response = page.goto(f"{sidebar_server_url}{path}")
-        if path == "/beta" and response is not None and response.status == 404:
-            pytest.skip("Beta experiments are disabled in this environment.")
         assert response is not None and response.status == 200
         host = page.locator("[data-cache-activity]")
         trigger = page.locator("[data-cache-activity-trigger]")

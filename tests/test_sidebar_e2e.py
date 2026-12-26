@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.11-codex.0
+Code version: v1.58.12-codex.0
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import re
 from threading import Thread
@@ -29,13 +30,13 @@ from playwright.sync_api import (
 from werkzeug.serving import BaseWSGIServer, make_server
 
 from app.core.computer_use_agent import (
+    ComputerUseSettings,
     _ProviderSessionBinding,
     _chatgpt_retry_control,
     _provider_turn_snapshot,
     _select_web_model,
     _submit_chromium_prompt,
     _submit_chromium_web_prompt,
-    load_computer_use_settings,
 )
 from app.core.agent.action_protocol import parse_agent_action
 from app.core.agent.platform_catalog import detect_host_operating_system
@@ -108,6 +109,7 @@ def sidebar_server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str
         computer_use_settings_path=settings_path,
         computer_use_runtime_root=runtime_root,
         agent_external_operations_enabled=False,
+        beta_enabled=True,
     )
     application.config.update(TESTING=True)
     assert application.extensions["computer_use_settings"]._settings_path == settings_path
@@ -251,16 +253,16 @@ def seeded_zhihu_browser_server_url(tmp_path: Path) -> Iterator[str]:
             {
                 "schema_version": 1,
                 "platform": "zhihu",
-                "conversation_id": "2197549311",
+                "conversation_id": "9000000002",
                 "conversation_url": (
-                    "https://www.zhihu.com/question/495309288/answer/2197549311"
+                    "https://www.zhihu.com/question/900000002/answer/9000000002"
                 ),
                 "conversation_title": "Fixture Zhihu question",
-                "message_key": "answer:2197549311",
+                "message_key": "answer:9000000002",
                 "turn_index": 1,
                 "message_index": 0,
                 "role": "answer",
-                "author_label": "肥肥猫",
+                "author_label": "样本甲",
                 "content_text": "\n\n".join(paragraphs),
                 "content_html": (
                     '<div class="RichContent"><div class="RichContent-inner">'
@@ -278,8 +280,8 @@ def seeded_zhihu_browser_server_url(tmp_path: Path) -> Iterator[str]:
                 ),
                 "content_sha256": "fixture-zhihu-answer-hash",
                 "source_links": [
-                    "https://www.zhihu.com/question/495309288/answer/2197549311",
-                    "https://www.zhihu.com/people/feifeimao",
+                    "https://www.zhihu.com/question/900000002/answer/9000000002",
+                    "https://www.zhihu.com/people/fixture-author-a",
                 ],
                 "model_label": "",
                 "first_seen_at": "2021-10-30T11:37:00Z",
@@ -288,12 +290,12 @@ def seeded_zhihu_browser_server_url(tmp_path: Path) -> Iterator[str]:
             {
                 "schema_version": 1,
                 "platform": "zhihu",
-                "conversation_id": "2200000000",
+                "conversation_id": "9000000003",
                 "conversation_url": (
-                    "https://www.zhihu.com/question/495309289/answer/2200000000"
+                    "https://www.zhihu.com/question/900000003/answer/9000000003"
                 ),
                 "conversation_title": "Other fixture question",
-                "message_key": "answer:2200000000",
+                "message_key": "answer:9000000003",
                 "turn_index": 1,
                 "message_index": 0,
                 "role": "answer",
@@ -302,7 +304,7 @@ def seeded_zhihu_browser_server_url(tmp_path: Path) -> Iterator[str]:
                 "content_html": "",
                 "content_sha256": "fixture-other-zhihu-answer-hash",
                 "source_links": [
-                    "https://www.zhihu.com/question/495309289/answer/2200000000",
+                    "https://www.zhihu.com/question/900000003/answer/9000000003",
                     "https://www.zhihu.com/people/other-author",
                 ],
                 "model_label": "",
@@ -312,22 +314,22 @@ def seeded_zhihu_browser_server_url(tmp_path: Path) -> Iterator[str]:
             {
                 "schema_version": 1,
                 "platform": "zhihu",
-                "conversation_id": "2180000000",
+                "conversation_id": "9000000001",
                 "conversation_url": (
-                    "https://www.zhihu.com/question/495309290/answer/2180000000"
+                    "https://www.zhihu.com/question/900000001/answer/9000000001"
                 ),
                 "conversation_title": "Earlier fixture question",
-                "message_key": "answer:2180000000",
+                "message_key": "answer:9000000001",
                 "turn_index": 1,
                 "message_index": 0,
                 "role": "answer",
-                "author_label": "肥肥猫",
+                "author_label": "样本甲",
                 "content_text": "Earlier complete cached answer.",
                 "content_html": "",
                 "content_sha256": "fixture-earlier-zhihu-answer-hash",
                 "source_links": [
-                    "https://www.zhihu.com/question/495309290/answer/2180000000",
-                    "https://www.zhihu.com/people/feifeimao",
+                    "https://www.zhihu.com/question/900000001/answer/9000000001",
+                    "https://www.zhihu.com/people/fixture-author-a",
                 ],
                 "model_label": "",
                 "first_seen_at": "2021-10-28T11:37:00Z",
@@ -361,20 +363,22 @@ def _launch_disposable_browser(
     if engine not in {"chromium", "webkit"}:
         raise ValueError(f"Unsupported disposable browser engine: {engine}")
     browser_type: BrowserType = getattr(playwright, engine)
-    if engine == "webkit":
+    # Playwright's executable_path describes the headed browser. A shell-only
+    # installation still supports the default headless launch.
+    try:
         return browser_type.launch(headless=True)
-    managed_executable = Path(browser_type.executable_path)
-    if managed_executable.is_file():
-        return browser_type.launch(headless=True)
+    except PlaywrightError as error:
+        if engine != "chromium" or "Executable doesn't exist" not in str(error):
+            raise
+        launch_errors = [f"chromium: {error}"]
 
-    launch_errors: list[str] = []
-    for channel in ("chrome", "msedge"):
+    for channel in (("chrome", "msedge") if os.getenv("AGENTIC_TEST_EDGE") == "1" else ("chrome",)):
         try:
             return browser_type.launch(headless=True, channel=channel)
         except PlaywrightError as error:  # pragma: no cover - depends on host browser inventory
             launch_errors.append(f"{channel}: {error}")
     raise AssertionError(
-        "A Playwright-managed Chromium, Chrome, or Edge executable is required. "
+        "No usable browser found; Edge fallback requires AGENTIC_TEST_EDGE=1. "
         + " | ".join(launch_errors)
     )
 
@@ -1396,7 +1400,7 @@ def test_zhihu_text_browser_shows_answerers_and_complete_answers(
         )
         expect(table.locator(".browser-session-table-source")).to_have_count(0)
         assert table.locator(".browser-session-table-title").all_inner_texts() == [
-            "肥肥猫",
+            "样本甲",
             "Other Author",
         ]
         assert table.locator(".browser-session-table-count").all_inner_texts() == ["2", "1"]
@@ -1431,14 +1435,14 @@ def test_zhihu_text_browser_shows_answerers_and_complete_answers(
         assert answerer_options.all_inner_texts() == [
             "All answerers",
             "Other Author",
-            "肥肥猫",
+            "样本甲",
         ]
-        page.get_by_role("option", name="肥肥猫", exact=True).click()
+        page.get_by_role("option", name="样本甲", exact=True).click()
         page.wait_for_url(
-            re.compile(r"[?&]answerer=%E8%82%A5%E8%82%A5%E7%8C%AB(?:&|$)")
+            re.compile(r"[?&]answerer=%E6%A0%B7%E6%9C%AC%E7%94%B2(?:&|$)")
         )
         expect(table.locator("tbody tr")).to_have_count(1)
-        expect(table.locator(".browser-session-table-title")).to_have_text("肥肥猫")
+        expect(table.locator(".browser-session-table-title")).to_have_text("样本甲")
         expect(table.locator(".browser-session-table-count")).to_have_text("2")
         assert table.evaluate("element => element.scrollWidth - element.clientWidth") == 0
         assert page.evaluate(
@@ -1513,10 +1517,10 @@ def test_zhihu_text_browser_shows_answerers_and_complete_answers(
             "Answers",
         ]
         assert page.locator(".browser-text-metric-grid strong").all_inner_texts() == [
-            "肥肥猫",
+            "样本甲",
             "2",
         ]
-        expect(page.locator('[data-browser-session-tag]')).to_have_text("肥肥猫 ×")
+        expect(page.locator('[data-browser-session-tag]')).to_have_text("样本甲 ×")
         expect(page.get_by_role("link", name="Back to all answerers", exact=True)).to_be_visible()
         toolbar_geometry = page.locator(".browser-content-toolbar").evaluate(
             """toolbar => {
@@ -5732,8 +5736,8 @@ def test_gemini_source_mark_preserves_full_color_at_target_viewports(
         context.close()
 
 
-FINISHED_SNAPSHOT_URL = "https://chatgpt.com/c/6a8d4fce-d1e8-83ee-9996-68e9ef114ef0"
-AGENTIC_TROUBLESHOOTING_URL = "https://chatgpt.com/c/6a8d310f-7af4-83e8-acb4-6e3e825e984f"
+FINISHED_SNAPSHOT_URL = "https://chatgpt.com/c/00000000-0000-4000-8000-000000000001"
+AGENTIC_TROUBLESHOOTING_URL = "https://chatgpt.com/c/00000000-0000-4000-8000-000000000002"
 GROK_DOM_FIXTURE_URL = "https://grok.com/"
 
 
@@ -5782,7 +5786,7 @@ def _finished_chatgpt_agent_payload() -> dict[str, object]:
             "session_mode": "recent",
             "platform": "chatgpt",
             "browser": "edge",
-            "workspace_path": load_computer_use_settings().workspace_path,
+            "workspace_path": ComputerUseSettings().workspace_path,
             "model": "gpt-5.6-sol",
             "model_verified": True,
             "actual_model": "GPT-5.6 Sol",
@@ -7910,8 +7914,8 @@ def test_finished_snapshot_does_not_auto_select_recent_chatgpt_session(
     source_requests: list[str] = []
     catalog_payload = _chatgpt_catalog_sessions(
         {
-            "id": "qqqm-session",
-            "title": "比较 QQQM 与 QQQ",
+            "id": "fixture-comparison",
+            "title": "比较示例 A 和示例 B",
             "url": FINISHED_SNAPSHOT_URL,
             "updated_at": "2026-08-25T09:03:57Z",
         },
@@ -8408,7 +8412,7 @@ def test_agent_restores_chatgpt_project_by_stable_id_after_slug_change(
     sidebar_server_url: str,
 ) -> None:
     """Replace remembered Project aliases with the current catalog URL."""
-    project_id = "g-p-6a978edb95308191a53d2bb113154c10"
+    project_id = "g-p-0123456789abcdef0123456789abcdef"
     old_project_url = f"https://chatgpt.com/g/{project_id}-antigravity/project"
     current_project_url = f"https://chatgpt.com/g/{project_id}-worthward/project"
     old_conversation_url = f"https://chatgpt.com/g/{project_id}-antigravity/c/session-1"
@@ -8428,7 +8432,7 @@ def test_agent_restores_chatgpt_project_by_stable_id_after_slug_change(
         "session_id": "old-project-session",
         "running": False,
         "phase": "finished",
-        "workspace_path": load_computer_use_settings().workspace_path,
+        "workspace_path": ComputerUseSettings().workspace_path,
         "project_url": old_project_url,
         "conversation_url": old_conversation_url,
         "session_title": "Old slug task remains visible",
@@ -8525,8 +8529,8 @@ def test_agent_project_session_inflight_response_uses_stable_project_identity(
     response_status: int,
 ) -> None:
     """Settle an old-slug response only while the same stable Project remains selected."""
-    project_id = "g-p-6a978edb95308191a53d2bb113154c10"
-    other_project_id = "g-p-7b089fec06419202b64e3cc224265d21"
+    project_id = "g-p-0123456789abcdef0123456789abcdef"
+    other_project_id = "g-p-fedcba9876543210fedcba9876543210"
     old_project_url = (
         f"https://chatgpt.com/g/{project_id}-old-slug/project?view=legacy#old-fragment"
     )
@@ -8572,7 +8576,7 @@ def test_agent_project_session_inflight_response_uses_stable_project_identity(
         "session_id": "query-drift-local-session",
         "running": False,
         "phase": "finished",
-        "workspace_path": load_computer_use_settings().workspace_path,
+        "workspace_path": ComputerUseSettings().workspace_path,
         "project_url": "",
         "conversation_url": legacy_session_url,
         "session_title": "Legacy conversation title",
@@ -8882,7 +8886,7 @@ def test_chatgpt_atomic_send_accepts_project_slug_redirect_in_browser(
     disposable_browser: Browser,
 ) -> None:
     """Exercise the stable-ID target guard across two Project slug aliases."""
-    project_id = "g-p-6a978edb95308191a53d2bb113154c10"
+    project_id = "g-p-0123456789abcdef0123456789abcdef"
     expected_target_url = f"https://chatgpt.com/g/{project_id}/project"
     current_target_url = f"https://chatgpt.com/g/{project_id}-worthward/project"
     context = disposable_browser.new_context(
@@ -8939,7 +8943,7 @@ def test_chatgpt_atomic_controls_reject_project_scope_drift_in_browser(
     current_target_url: str,
 ) -> None:
     """Keep Send and Retry inside the selected stable Project identity."""
-    project_id = "g-p-6a978edb95308191a53d2bb113154c10"
+    project_id = "g-p-0123456789abcdef0123456789abcdef"
     expected_target_url = (
         f"https://chatgpt.com/g/{project_id}-worthward/c/project-session"
     )
@@ -9985,6 +9989,7 @@ def test_agent_status_stays_objective_while_browser_verification_is_pending(
 def test_agent_project_path_prefers_trailing_directories_without_overflow(
     disposable_browser: Browser,
     sidebar_server_url: str,
+    tmp_path: Path,
 ) -> None:
     """Keep the useful end of a long project path visible in the current-project input."""
     browser_status = {
@@ -9996,7 +10001,7 @@ def test_agent_project_path_prefers_trailing_directories_without_overflow(
         "account_name": "ChatGPT account",
         "message": "Edge is ready for ChatGPT Web.",
     }
-    long_path = "/Users/lightwing/Desktop/agenticContext/projects/ABC/DEF"
+    long_path = str(tmp_path / "sample-workspace" / "projects" / "ABC" / "DEF")
     context = disposable_browser.new_context(
         viewport={"width": 1_024, "height": 768},
         has_touch=False,
@@ -10147,7 +10152,7 @@ def test_agent_catalog_error_falls_back_to_cached_project_names_and_icons(
     source_requests: list[str] = []
     project_url = (
         "https://chatgpt.com/g/"
-        "g-p-6a978edb95308191a53d2bb113154c10-worthward/project"
+        "g-p-0123456789abcdef0123456789abcdef-worthward/project"
     )
     browser_status = {
         "platform": "chatgpt",
@@ -10168,7 +10173,7 @@ def test_agent_catalog_error_falls_back_to_cached_project_names_and_icons(
         "recent_sessions": [],
         "projects": [
             {
-                "id": "g-p-6a978edb95308191a53d2bb113154c10",
+                "id": "g-p-0123456789abcdef0123456789abcdef",
                 "title": project_url,
                 "url": project_url,
                 "updated_at": "2026-09-16T00:00:00Z",
@@ -11436,8 +11441,8 @@ def test_explicit_agentic_troubleshooting_session_is_the_only_reused_target(
         route.fulfill(
             json=_chatgpt_catalog_sessions(
                 {
-                    "id": "qqqm-session",
-                    "title": "比较 QQQM 与 QQQ",
+                    "id": "fixture-comparison",
+                    "title": "比较示例 A 和示例 B",
                     "url": FINISHED_SNAPSHOT_URL,
                     "updated_at": "2026-08-25T09:03:57Z",
                 },
@@ -12259,7 +12264,7 @@ def test_cache_overview_groups_unique_metrics_and_keeps_run_progress_current(
 @pytest.mark.parametrize("width", [996, 390])
 def test_claude_media_browser_picker_uses_safari_and_restores_text_browser(
     disposable_browser: Browser,
-    sidebar_server_url: str,
+    macos_sidebar_server_url: str,
     width: int,
 ) -> None:
     """Keep the Safari-only image pipeline out of Edge and Chrome choices."""
@@ -12280,9 +12285,8 @@ def test_claude_media_browser_picker_uses_safari_and_restores_text_browser(
         }),
     )
     try:
-        page.goto(f"{sidebar_server_url}/cache/claude/text/edge", wait_until="networkidle")
-        if page.locator('[data-browser-option="safari"]').count() == 0:
-            pytest.skip("Safari is available only on macOS")
+        page.goto(f"{macos_sidebar_server_url}/cache/claude/text/edge", wait_until="networkidle")
+        expect(page.locator('[data-browser-option="safari"]')).to_have_count(1)
         if width < 768 and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true":
             page.locator("#sidebar_toggle").click()
             expect(page.locator("#sidebar_toggle")).to_have_attribute("aria-expanded", "true")
@@ -12309,7 +12313,7 @@ def test_claude_media_browser_picker_uses_safari_and_restores_text_browser(
         page.locator('[data-role="browser-picker-trigger"]').click()
         expect(page.locator('[data-browser-option="edge"]')).to_be_visible()
         expect(page.locator('[data-browser-option="chrome"]')).to_be_visible()
-        page.goto(f"{sidebar_server_url}/cache/claude/media/edge", wait_until="networkidle")
+        page.goto(f"{macos_sidebar_server_url}/cache/claude/media/edge", wait_until="networkidle")
         if width < 768 and page.locator("#sidebar_toggle").get_attribute("aria-expanded") != "true":
             page.locator("#sidebar_toggle").click()
             expect(page.locator("#sidebar_toggle")).to_have_attribute("aria-expanded", "true")

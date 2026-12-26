@@ -1,6 +1,6 @@
 """Disposable-browser coverage for isolated Beta experiment workflows.
 
-Code version: v0.6.0-codex.0
+Code version: v0.6.1-codex.0
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
-import tempfile
 
 import pytest
 from playwright.sync_api import Browser, BrowserContext, Page, Route, expect
@@ -254,7 +253,7 @@ def test_each_beta_experiment_runs_locally_and_loads_engine_on_demand(
 @pytest.mark.parametrize("width", (1_024, 390))
 @pytest.mark.parametrize("theme", ("light", "dark"))
 def test_beta_idea_collision_responsive_layout_and_sidebar(
-    beta_page: BetaPage, width: int, theme: str
+    beta_page: BetaPage, width: int, theme: str, tmp_path: Path
 ) -> None:
     page = beta_page.page
     page.set_viewport_size({"width": width, "height": 900})
@@ -269,10 +268,10 @@ def test_beta_idea_collision_responsive_layout_and_sidebar(
     _assert_beta_title_rail_and_button_material(page)
     _assert_beta_guide_geometry(page)
     if theme == "light":
-        page.screenshot(path=str(Path(tempfile.gettempdir()) / f"beta-review-result-{width}.png"))
+        page.screenshot(path=tmp_path / f"beta-review-result-{width}.png")
     page.locator(".beta-scrollport").evaluate("element => { element.scrollTop = 0; }")
     if theme == "light":
-        page.screenshot(path=str(Path(tempfile.gettempdir()) / f"beta-review-{width}.png"))
+        page.screenshot(path=tmp_path / f"beta-review-{width}.png")
     toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
     if toggle.get_attribute("aria-expanded") != "true":
         toggle.click()

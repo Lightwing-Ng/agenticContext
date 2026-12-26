@@ -1,8 +1,7 @@
-"""Tunnel call accounting and compact badge acceptance. Code version: v1.7.3-codex.0."""
+"""Tunnel call accounting and compact badge acceptance. Code version: v1.8.0-codex.0."""
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from contextlib import contextmanager
@@ -898,14 +897,13 @@ def test_agent_status_cards_reuse_cache_status_surface(
         context.close()
 
 
-@pytest.mark.live
 @pytest.mark.parametrize("width", [1280, 390])
-def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, width):
-    """Read the real sibling specimen without changing either production store."""
+def test_isolated_reference_badge_contract(disposable_browser, sidebar_server_url, width):
+    """Compare the isolated app with a fixed specimen of Worthward's light badge."""
     context = disposable_browser.new_context(viewport={"width": width, "height": 900})
     reference_page = context.new_page()
     local_page = context.new_page()
-    live_page = context.new_page()
+    status_page = context.new_page()
     styles = """e => {
         const s = getComputedStyle(e);
         const value = getComputedStyle(e.querySelector('.workspace-metric-value-major'));
@@ -918,12 +916,35 @@ def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, w
         };
     }"""
     try:
-        reference_page.goto(
-            os.environ.get(
-                "AGENTIC_CONTEXT_REFERENCE_STYLE_URL",
-                "http://127.0.0.1:8688/settings/style-tokens",
-            )
-        )
+        # Freeze the Worthward allocation tokens independently of the local adapter.
+        reference_page.set_content("""
+            <style>
+                .investment-holdings-allocation-badge {
+                    display: inline-flex;
+                    border-radius: 2px;
+                    padding: 2px 6px;
+                    background: #16a34a;
+                    color: #fff;
+                    font-variant-numeric: tabular-nums;
+                }
+                .workspace-metric-value-major {
+                    font-size: 24px;
+                    font-weight: 400;
+                    letter-spacing: -0.04em;
+                }
+                .investment-holdings-allocation-badge-glyph {
+                    display: inline-block;
+                    width: 0.625em;
+                }
+            </style>
+            <div class="style-token-holdings-allocation-badge-demo">
+                <div class="investment-holdings-allocation-badge">
+                    <span class="workspace-metric-value-major">
+                        <span class="investment-holdings-allocation-badge-glyph">4</span>
+                    </span>
+                </div>
+            </div>
+        """)
         reference_badge = reference_page.locator(
             ".style-token-holdings-allocation-badge-demo .investment-holdings-allocation-badge"
         ).first
@@ -947,16 +968,16 @@ def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, w
             '[data-agent-tunnel-usage] [data-tunnel-recent-token-badge]'
         )
         expect(local_badge).to_have_js_property("hidden", False)
+        expect(local_badge.locator("[data-tunnel-recent-token-digits]")).to_have_text("12,345,678")
         local_style = local_badge.evaluate(styles)
         assert local_style == reference_style
-        status_url = "http://127.0.0.1:8666/api/agent/tunnel/status?platform=chatgpt"
-        # Compare the actual response consumed by this page, not an earlier
-        # request whose accounting snapshot may precede another user's call.
-        with live_page.expect_response(status_url) as observed_status:
-            live_page.goto("http://127.0.0.1:8666/agent/tunnel/chatgpt")
-        live_status = observed_status.value
-        assert live_status.ok
-        payload = live_status.json()
+        status_url = f"{sidebar_server_url}/api/agent/tunnel/status?platform=chatgpt"
+        # The second page consumes the isolated Flask service without a route override.
+        with status_page.expect_response(status_url) as observed_status:
+            status_page.goto(f"{sidebar_server_url}/agent/tunnel/chatgpt")
+        response = observed_status.value
+        assert response.ok
+        payload = response.json()
         cumulative = payload.get("cumulative_usage")
         usage = cumulative if isinstance(cumulative, dict) else payload["recent_usage"]
         value = usage.get("estimated_tokens")
@@ -968,18 +989,18 @@ def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, w
         missing = usage.get("unestimated_calls", 0) if isinstance(cumulative, dict) else 0
         assert type(missing) is int and 0 <= missing <= 9_007_199_254_740_991
         lower_bound = missing > 0
-        sidebar_toggle = live_page.get_by_role("button", name="Toggle sidebar", exact=True)
+        sidebar_toggle = status_page.get_by_role("button", name="Toggle sidebar", exact=True)
         if sidebar_toggle.get_attribute("aria-expanded") == "false":
             sidebar_toggle.click()
             expect(sidebar_toggle).to_have_attribute("aria-expanded", "true")
-        live_digits = live_page.locator("[data-tunnel-recent-token-digits]")
+        digits = status_page.locator("[data-tunnel-recent-token-digits]")
         if (
             (usage.get("complete") is True or lower_bound)
             and type(value) is int
             and 0 <= value <= 9_007_199_254_740_991
         ):
-            expect(live_page.locator("[data-tunnel-recent-token-badge]")).to_be_visible()
-            expect(live_digits).to_have_text(f"{value:,}")
+            expect(status_page.locator("[data-tunnel-recent-token-badge]")).to_be_visible()
+            expect(digits).to_have_text(f"{value:,}")
             scope = {
                 "saved_lifetime": "since usage tracking began; saved across app server restarts",
                 "server_lifetime": "since this app server started; resets when the server restarts",
@@ -993,10 +1014,10 @@ def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, w
                 description += (
                     f"; {missing:,} {'call' if missing == 1 else 'calls'} could not be estimated"
                 )
-            expect(live_page.locator(".agent-tunnel-recent-tokens")).to_have_attribute(
+            expect(status_page.locator(".agent-tunnel-recent-tokens")).to_have_attribute(
                 "aria-label", description
             )
-            prefix = live_page.locator("[data-tunnel-token-lower-bound]")
+            prefix = status_page.locator("[data-tunnel-token-lower-bound]")
             if lower_bound:
                 expect(prefix).to_be_visible()
                 expect(prefix).to_have_text("≥")
@@ -1004,11 +1025,7 @@ def test_live_reference_badge_contract(disposable_browser, sidebar_server_url, w
                 expect(prefix).to_be_hidden()
         else:
             expect(
-                live_page.locator("[data-tunnel-recent-token-unavailable]")
+                status_page.locator("[data-tunnel-recent-token-unavailable]")
             ).to_be_visible()
-        print({
-            "width": width, "reference_style": reference_style,
-            "live_usage_window": usage.get("window"),
-        })
     finally:
         context.close()

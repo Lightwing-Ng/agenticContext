@@ -1,16 +1,18 @@
-"""Controller integration coverage against a copied Global Flight Atlas workspace.
+"""Controller integration coverage against a copied synthetic Global Flight Atlas workspace.
 
-Code version: v1.2.0-codex.1
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 
 import pytest
 
@@ -18,10 +20,6 @@ from app.core.computer_use_agent import ComputerUseSettings
 from app.core.workspace.controller import WorkspaceController
 
 
-DEMO_FLIGHT_ROOT_CANDIDATES = (
-    Path.home() / "Desktop" / "demo" / "_flight",
-    Path.home() / "Desktop" / "demo_flight",
-)
 DEMO_FLIGHT_FILES = (
     "README.md",
     "app.js",
@@ -45,27 +43,81 @@ def _demo_flight_hashes(root: Path) -> dict[str, str]:
     }
 
 
-def _demo_flight_root() -> Path | None:
-    """Return the first host demo with the complete immutable manifest."""
-    return next(
-        (
-            root
-            for root in DEMO_FLIGHT_ROOT_CANDIDATES
-            if root.is_dir() and all(
-                (root / name).is_file() for name in DEMO_FLIGHT_FILES
-            )
+@pytest.fixture
+def demo_flight_root(tmp_path: Path) -> Path:
+    """Create an immutable source project separate from the controller's working copy."""
+    root = tmp_path / "source"
+    assets = root / "assets" / "blender"
+    assets.mkdir(parents=True)
+    model = b"synthetic flight model\x00\x01\xff"
+    (assets / "Season2026.blend").write_bytes(model)
+    files = {
+        "assets/blender/Season2026.manifest.json": json.dumps({
+            "name": "Season2026.blend", "sha256": hashlib.sha256(model).hexdigest(),
+        }),
+        "README.md": "# Global Flight Atlas\nA production-oriented route viewer.\n",
+        "index.html": """
+            <!doctype html>
+            <html lang="en">
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Global Flight Atlas</title>
+            <link rel="icon" href="favicon.svg">
+            <link rel="stylesheet" href="styles.css">
+            <script defer src="geometry-worker.js"></script>
+            <script defer src="app.js"></script>
+            <main><h1>Global Flight Atlas</h1><output></output></main>
+            </html>
+        """,
+        "styles.css": ":root { --blue: #0055cc; } main { color: var(--blue); }",
+        "favicon.svg": (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8">'
+            '<circle cx="4" cy="4" r="3" fill="#0055cc"/></svg>'
         ),
-        None,
+        "geometry-worker.js": "function route(cities) { return cities.join(' to '); }",
+        "app.js": """
+            const output = document.querySelector('main output');
+            output.textContent = route(['Harbor', 'Summit']);
+            output.dataset.ready = 'true';
+        """,
+        "serve.py": "from http.server import SimpleHTTPRequestHandler as Handler\n",
+        "verify.py": """
+            from hashlib import sha256
+            import json
+            from pathlib import Path
+
+            def check_model():
+                assets = Path("assets/blender")
+                manifest = json.loads((assets / "Season2026.manifest.json").read_text())
+                model = (assets / manifest["name"]).read_bytes()
+                return sha256(model).hexdigest() == manifest["sha256"]
+        """,
+        "test_verify.py": """
+            from pathlib import Path
+            import unittest
+            from verify import check_model
+
+            class FlightAtlasTests(unittest.TestCase):
+                def test_project(self):
+                    self.assertTrue(check_model())
+                    self.assertIn("agent-verified", Path("README.md").read_text())
+                    self.assertIn("--blue: #0055cc;", Path("styles.css").read_text())
+                    self.assertFalse(Path("agentic-evidence.txt").exists())
+        """,
+    }
+    for name, content in files.items():
+        (root / name).write_text(dedent(content).lstrip(), encoding="utf-8", newline="\n")
+    assert {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} == set(
+        DEMO_FLIGHT_FILES
     )
+    return root
 
 
 @pytest.mark.integration
-def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification() -> None:
-    """Use the real demo as immutable input and exercise the controller end-to-end."""
-    demo_flight_root = _demo_flight_root()
-    if demo_flight_root is None:
-        pytest.skip("A complete local demo flight acceptance project is unavailable.")
-
+def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification(
+    demo_flight_root: Path, tmp_path: Path,
+) -> None:
+    """Exercise the controller end-to-end on a private copy of the synthetic project."""
     source_hashes = _demo_flight_hashes(demo_flight_root)
 
     with TemporaryDirectory(prefix="demo-flight-agentic-") as raw_workspace:
@@ -84,6 +136,7 @@ def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification() -
                 command_timeout_seconds=30,
             ),
             lambda: False,
+            compute_job_runtime_root=tmp_path / "runtime",
         )
 
         listed = controller.execute({"action": "list", "path": ".", "depth": 3})
@@ -103,11 +156,17 @@ def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification() -
                 "new": "agent-verified",
             }
         )
+        assert re.fullmatch(
+            r"\.README\.md\.agent-backup-[0-9a-f]{16}\.tmp", replaced["recovery_path"]
+        )
+        backup = workspace / replaced["recovery_path"]
+        assert hashlib.sha256(backup.read_bytes()).hexdigest() == source_hashes["README.md"]
         assert replaced == {
             "ok": True,
             "action": "replace",
             "path": "README.md",
             "changed_characters": -5,
+            "recovery_path": backup.name,
         }
 
         styles = controller.execute({"action": "read", "path": "styles.css"})
@@ -191,6 +250,8 @@ def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification() -
                 "action": "browser_acceptance",
                 "root": ".",
                 "target": "/",
+                "expected_text": ["Global Flight Atlas", "Harbor to Summit"],
+                "expected_selectors": ['main output[data-ready="true"]'],
             }
         )
         assert browser_acceptance["ok"], browser_acceptance.get("error")
@@ -199,6 +260,7 @@ def test_copied_demo_flight_supports_safe_agentic_crud_and_cold_verification() -
             entry["viewport"]["name"]
             for entry in browser_acceptance["viewports"]
         ] == ["desktop", "narrow"]
+        assert all(entry["ok"] for entry in browser_acceptance["viewports"])
 
         bodycheck = controller.execute({"action": "bodycheck"})
         assert bodycheck["ok"]

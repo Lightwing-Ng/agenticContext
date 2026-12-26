@@ -1,4 +1,4 @@
-# Code version: v1.8.5-codex.0
+# Code version: v1.9.0-codex.0
 name: Quality gate
 
 on:
@@ -62,6 +62,7 @@ jobs:
 
       - name: Run the quality gate
         env:
+          AGENTIC_CONTEXT_REQUIRE_UI: "1"
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         run: AGENTIC_CONTEXT_PYTHON="$(command -v python)" ./scripts/check.sh
 
@@ -131,6 +132,7 @@ jobs:
 
       - name: Run the quality gate
         env:
+          AGENTIC_CONTEXT_REQUIRE_UI: "1"
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
         shell: pwsh
         run: |

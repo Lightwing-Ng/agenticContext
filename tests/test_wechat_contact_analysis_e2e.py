@@ -1,6 +1,6 @@
 """Contact analysis uses verified identity and preserves same-tab chat navigation.
 
-Code version: v1.4.4-codex.0
+Code version: v1.4.5-codex.0
 """
 
 from __future__ import annotations
@@ -158,7 +158,7 @@ def _duplicate_contact_server(tmp_path_factory, *, conflicting_times=False):
             provenance = json.loads(row["provenance"])
             provenance.update(
                 message_type=1,
-                server_id="7210500216981401697",
+                server_id=str(9_000_000_000_000_000_001),
                 unix_timestamp=1793339123
                 + int(
                     conflicting_times and session["account_key"].endswith("account_b")

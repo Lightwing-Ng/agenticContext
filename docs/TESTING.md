@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.53.0-codex.0`
+Documentation version: `v1.54.0-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -1291,12 +1291,20 @@ when the route or service boundary is the behavior being tested.
 - `live`: Explicit manual checks that require a signed-in browser or a remote service. These never
   belong in CI or the default quality gate.
 
-The live Tunnel badge contract reads the canonical Worthward style-token page at
-`http://127.0.0.1:8688/settings/style-tokens` by default. Set
-`AGENTIC_CONTEXT_REFERENCE_STYLE_URL` to the style-token URL of an actual isolated Worthward
-instance when its user-owned service is unavailable. Keep the original rendering assertions,
-use the sibling application's supported temporary-store overrides, and stop the owned instance
-after verification. The live agenticContext status remains tied to its real service on `8666`.
+The Tunnel status badge uses an in-memory reference, synthetic usage and the
+temporary Flask server at both viewport widths. No running sibling service or
+desktop project is needed. The browser-acceptance workspace starts with eleven
+generated files and verifies the original hashes after editing the copy.
+
+The Linux and Windows quality shards set `AGENTIC_CONTEXT_REQUIRE_UI=1`.
+The pytest gate records browser cases before deselection and requires one
+passing call per parameter, including the E2E modules, disposable browser
+fixtures and the dedicated acceptance and smoke modules. Mark direct browser
+cases in mixed modules `@pytest.mark.ui`. Use this switch with an unfiltered
+file selection. A skip, live marker or filter cannot silently remove a case.
+Only Playwright binaries may come from the configured browser cache. Home,
+Windows profile and application data, XDG paths, agent history and settings
+are scoped to the test process.
 
 The sidebar E2E layer may use Playwright-managed Chromium or an installed Chrome or Edge binary,
 but always launches a clean browser context without a user-data directory. Its Flask server uses
