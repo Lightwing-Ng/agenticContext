@@ -1,6 +1,6 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.10.3-codex.0
+Code version: v1.10.4-codex.0
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from werkzeug.serving import make_server
 
 from app.core.config import CrawlConfig
 from app.core.wechat_mac_refresh import WechatMacRefreshService
-from app.core.wechat_archive import import_wechat_archive, wechat_archive_path
+from app.core.wechat_archive import _identifier, import_wechat_archive, wechat_archive_path
 from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
 from app.web import local_resource_routes
 from app.web.app import create_app
@@ -344,7 +344,7 @@ def _finish_pending_read(page, fixture):
 
 
 def _live_group_archive(store):
-    from app.core.wechat_live_store import LiveStore, _native_group_session
+    from app.core.wechat_live_store import LiveStore
     from tests import test_wechat_group_names as rooms
     from tests.test_wechat_account_summary import _live_rename
     from tests.test_wechat_reconcile import merge, source
@@ -355,7 +355,7 @@ def _live_group_archive(store):
         rooms._record(primary, 3, "Earlier", title="Old name", system=False),
         rooms._record(primary, 5, "Later", peer=rooms.OTHER_ROOM, title="Other room", system=False),
     ])
-    existing = _native_group_session(owner, rooms.ROOM)
+    existing = "wechat:" + _identifier(primary["source_id"], rooms.ROOM)
     with closing(LiveStore(store)) as live:
         assert live.publish(owner, "message/message_0.db", {"frame": 1}, [
             _live_rename(existing, 1_800_000_000, title="Updated room"),

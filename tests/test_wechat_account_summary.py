@@ -1,6 +1,6 @@
 """Account lists consume only a verified shard of the current publication.
 
-Code version: v1.7.0-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from contextlib import closing
@@ -19,7 +19,7 @@ from app.core.wechat_archive import WechatArchiveRepository, _file_identity, _id
 from app.core.wechat_contacts import canonical_contact_id, contact_registry_path, initialize_contact_registry
 from app.core.wechat_display_names import display_names_path
 from app.core.wechat_history_browser import query_wechat_history
-from app.core.wechat_live_store import LiveStore, _native_group_session
+from app.core.wechat_live_store import LiveStore
 from app.web.wechat_read_routes import (
     WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
 )
@@ -231,7 +231,7 @@ def test_account_orders_new_live_rooms_and_existing_arrivals_before_paging(tmp_p
     first = before.sessions[-1].stable_id
     assert summary.publish_account_summaries(repo, _file_identity(repo.path))
     peer = "456789@chatroom"
-    new = _native_group_session(owner, peer)
+    new = "wechat:" + _identifier(primary["source_id"], peer)
     monkeypatch.setattr(summary, "CHAT_HISTORY_PAGE_SIZE", 1)
     with closing(LiveStore(tmp_path)) as live:
         live.publish(owner, "message/message_0.db", {"frame": 1}, [
