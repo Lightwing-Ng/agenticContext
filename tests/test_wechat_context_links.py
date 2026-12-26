@@ -1,6 +1,6 @@
 """Exact HTML completion links enrich views without changing source occurrences.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from contextlib import closing
@@ -189,7 +189,11 @@ def test_account_group_list_folds_verified_supplement_before_pagination(
             (distinct_id, "distinct@chatroom", base_id),
         )
 
-    def snapshot(*_args):
+    account = "account:wxid_owner_a"
+    snapshot_accounts = []
+
+    def snapshot(_repository, _connection, _history_identity, *, live_account=None):
+        snapshot_accounts.append(live_account)
         return "main.conversations", "absent", None
 
     monkeypatch.setattr(wechat_browser_snapshot, "load_conversation_snapshot", snapshot)
@@ -198,7 +202,7 @@ def test_account_group_list_folds_verified_supplement_before_pagination(
     before = fixture["history"].read_bytes()
     for previous in (False, True):
         result = repository._query_uncached(
-            account="account:wxid_owner_a", kind="group", page_size=1,
+            account=account, kind="group", page_size=1,
             previous_snapshot=previous,
         )
         assert result["count"] == result["pages"] == 2
@@ -207,8 +211,9 @@ def test_account_group_list_folds_verified_supplement_before_pagination(
         assert row["message_count"] == 2
         assert row["html_supplement"]["id"] == supplement_id
         assert row["html_supplement"]["additional_count"] == 1
+    assert snapshot_accounts == [account, None]
     detail = repository._query_uncached(
-        account="account:wxid_owner_a", kind="group", session=supplement_id,
+        account=account, kind="group", session=supplement_id,
         persist_event_cache=False,
     )
     assert {row["id"] for row in detail["messages"]} == {fixture["source_id"], extra_id}

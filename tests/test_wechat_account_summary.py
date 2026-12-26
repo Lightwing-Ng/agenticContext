@@ -1,6 +1,6 @@
 """Account lists consume only a verified shard of the current publication.
 
-Code version: v1.6.1-codex.0
+Code version: v1.6.2-codex.0
 """
 
 from contextlib import closing
@@ -19,14 +19,17 @@ from app.core.wechat_archive import WechatArchiveRepository, _file_identity, _id
 from app.core.wechat_contacts import canonical_contact_id, contact_registry_path, initialize_contact_registry
 from app.core.wechat_display_names import display_names_path
 from app.core.wechat_history_browser import query_wechat_history
+from app.core.wechat_live_store import LiveStore
 from app.web.wechat_read_routes import (
     WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
 )
 from app.web.wechat_refresh_routes import WECHAT_REFRESH_EXTENSION
 from tests import test_wechat_browser_snapshot as snapshot_tests
+from tests import test_wechat_group_names as group_names
 from tests import test_wechat_session_csv as session_tests
 from tests.test_wechat_context_links import context_link_fixture
 from tests.test_wechat_context_links import synthetic_export_clone as synthetic_export_clone
+from tests.test_wechat_reconcile import merge, source
 
 
 event_store = snapshot_tests.event_store
@@ -134,6 +137,77 @@ def test_all_chats_preserve_account_scope_kinds_and_verified_titles(snapshot_sto
         ("Synthetic conversation", "Private chat"),
         ("Unclassified title", "Unclassified chat"),
     }
+
+
+def _live_rename(session, timestamp, *, peer=group_names.ROOM, title="Live title"):
+    text = f'You changed the group name to "{title}"'
+    return {
+        "session_id": session, "peer_id": peer,
+        "message": {
+            "local_id": 11, "local_type": 10000, "server_id": "511",
+            "sender_id": "", "sender_label": "System Message", "direction": "unknown",
+            "create_time": timestamp, "text": text,
+            "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "native_text": {"text_extraction_kind": "system_text", "text": text, "flags": ["system_notice"]},
+        },
+    }
+
+
+@pytest.mark.parametrize("kind,sort,offset,expected", [
+    ("all", "newest", 1, "Live title"),
+    ("group", "name", 1, "Live title"),
+    ("group", "newest", 0, group_names.ARCHIVED_TITLE),
+    ("all", "newest", -1, "Saved title"),
+])
+def test_live_group_rename_after_publication_matches_chat_detail(tmp_path, monkeypatch, kind, sort, offset, expected):
+    primary = source()
+    owner = primary["source_account_id"]
+    saved = group_names._record(primary, 10, 'You changed the group name to "Saved title"')
+    merge(tmp_path, [primary], [
+        saved,
+        group_names._record(
+            primary, 9, "Unrelated message", peer=group_names.OTHER_ROOM, title="Other room", system=False,
+        ),
+    ])
+    with closing(sqlite3.connect(contact_registry_path(tmp_path))) as connection, connection:
+        initialize_contact_registry(connection)
+    repository = WechatArchiveRepository(tmp_path)
+    scope = dict(account="account:" + owner, chat_kind=kind, sort=sort, page=1)
+    before = query_wechat_history(tmp_path, **scope)
+    assert summary.publish_account_summaries(repository, _file_identity(repository.path))
+    assert summary.read_account_summary(tmp_path, **scope) == before
+    session = next(row.stable_id for row in before.sessions if row.conversation_title == "Saved title")
+
+    event = _live_rename(session, saved["unix_timestamp"] + offset)
+    with closing(LiveStore(tmp_path)) as live:
+        wrong_owner = _live_rename(session, saved["unix_timestamp"] + 3, title="Other account")
+        wrong_room = _live_rename(session, saved["unix_timestamp"] + 4, peer=group_names.OTHER_ROOM)
+        assert live.publish("wxid_account_b", "message/message_0.db", {"frame": 1}, [wrong_owner]) == 1
+        ordinary = _live_rename(session, saved["unix_timestamp"] + 5, title="Member quotation")
+        ordinary["message"].update(
+            local_type=1, server_id="512",
+            native_text={"text_extraction_kind": "plain_text", "flags": []},
+        )
+        assert live.publish(owner, "message/message_0.db", {"frame": 1}, [ordinary]) == 1
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                WechatArchiveRepository, "_query_uncached",
+                lambda *_a, **_kw: pytest.fail("Unrelated arrivals should reuse the account list."),
+            )
+            assert query_wechat_history(tmp_path, **scope) == before
+        assert live.publish(owner, "message/message_0.db", {"frame": 2}, [wrong_room]) == 1
+        assert summary.read_account_summary(tmp_path, **scope) == before
+        assert live.publish(owner, "message/message_0.db", {"frame": 3}, [event]) == 1
+        overview = query_wechat_history(tmp_path, **scope)
+        detail = query_wechat_history(tmp_path, account=scope["account"], session=session)
+        assert detail.current_session.conversation_title == expected
+        page = summary.read_account_summary(tmp_path, **scope)
+        assert page is not None
+        for result in (page, overview):
+            assert [row.conversation_title for row in result.sessions] == [
+                detail.current_session.conversation_title, "Other room",
+            ]
+            assert result.sessions[0].stable_id == session
 
 
 def test_group_summary_folds_verified_html_supplement_before_count_and_pagination(

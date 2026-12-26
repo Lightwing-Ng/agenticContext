@@ -1,6 +1,6 @@
 """Persist authenticated conversation summaries after full timeline validation.
 
-Code version: v1.2.11-codex.0
+Code version: v1.2.12-codex.0
 """
 
 from __future__ import annotations
@@ -252,10 +252,18 @@ def _valid_row(row):
     )
 
 
+def _valid_group_names(names):
+    return isinstance(names, dict) and len(names) <= MAX_ROWS and all(
+        isinstance(value, list) and len(value) == 2 and all(isinstance(item, str) for item in value)
+        for value in names.values()
+    )
+
+
 def _valid_payload(value, pin):
     if (
         not isinstance(value, dict)
-        or set(value) != {"pin", "rows", "resource_status", "resource_index_accounts"}
+        or set(value) - {"group_names"} != {"pin", "rows", "resource_status", "resource_index_accounts"}
+        or not _valid_group_names(value.get("group_names", {}))
         or value["pin"] != pin
         or value["resource_status"] not in {"ready", "absent"}
         or not isinstance(value["rows"], list)
@@ -370,7 +378,7 @@ def _watch_build_inputs(connection, repository, identity, pin):
 
 def _build(repository, history_identity, pin):
     from .wechat_archive import WechatTimelineProjectionError
-    from .wechat_group_names import latest_group_titles
+    from .wechat_group_names import saved_group_names
 
     with closing(sqlite3.connect(
         repository.path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
@@ -398,14 +406,12 @@ def _build(repository, history_identity, pin):
             if len(rows) >= MAX_ROWS or byte_count > MAX_SNAPSHOT_BYTES:
                 return None
             rows.append(row)
-        titles = latest_group_titles(connection, messages, groups)
-        title_column = _COLUMNS.index("title")
-        for row in rows:
-            row[title_column] = titles.get(row[0], row[title_column])
+        names = saved_group_names(connection, messages, groups)
         accounts = repository._resource_index_accounts(connection) if status == "ready" else None
     payload = {
         "pin": pin,
         "rows": rows,
+        "group_names": names,
         "resource_status": status,
         "resource_index_accounts": list(accounts) if accounts is not None else None,
     }
@@ -424,6 +430,20 @@ def _unchanged(repository, history_identity, pin, directory, key_identity):
         return False
 
 
+def _named_rows(history, rows, names, *, account=""):
+    """Project names on a copy so a Live change never mutates a signed snapshot."""
+    from .wechat_group_names import resolved_group_titles
+
+    groups = {
+        row[0]: (row[2], row[3]) for row in rows
+        if row[5] == "group" and (not account or row[2] == account)
+    }
+    titles = resolved_group_titles(history, groups, names)
+    if not titles:
+        return rows
+    return [row[:4] + [titles[row[0]]] + row[5:] if row[0] in titles else row for row in rows]
+
+
 def _install(connection, payload):
     connection.execute("DROP TABLE IF EXISTS temp." + _TABLE)
     connection.execute(
@@ -440,7 +460,7 @@ def _install(connection, payload):
     return _TABLE, payload["resource_status"], tuple(accounts) if accounts is not None else None
 
 
-def load_conversation_snapshot(repository, connection, history_identity):
+def load_conversation_snapshot(repository, connection, history_identity, *, live_account=None):
     """Reuse authenticated summaries; an unavailable optional cache is a miss."""
     try:
         pin = _pin(repository, history_identity)
@@ -507,7 +527,11 @@ def load_conversation_snapshot(repository, connection, history_identity):
             return None
     except (OSError, ValueError, TypeError):
         return None
-    result = _install(connection, payload)
+    rows = _named_rows(
+        repository.path if live_account is not None else None,
+        payload["rows"], payload.get("group_names", {}), account=live_account,
+    )
+    result = _install(connection, {**payload, "rows": rows})
     try:
         if not _unchanged(repository, history_identity, pin, directory, key_identity):
             connection.execute("DROP TABLE temp." + _TABLE)
@@ -702,7 +726,8 @@ def load_previous_conversation_snapshot(repository, connection, history_identity
 
     if not unchanged():
         return None
-    result = _install(connection, payload)
+    rows = _named_rows(None, payload["rows"], payload.get("group_names", {}))
+    result = _install(connection, {**payload, "rows": rows})
     if not unchanged():
         connection.execute("DROP TABLE temp." + _TABLE)
         return None

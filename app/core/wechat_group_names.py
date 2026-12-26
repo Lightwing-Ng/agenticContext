@@ -1,6 +1,6 @@
 """Project time-stamped group names from notices in the validated WeChat timeline.
 
-Code version: v1.0.1-codex.0
+Code version: v1.1.0-codex.0
 """
 
 from collections import defaultdict
@@ -24,6 +24,11 @@ _CHINESE_CHANGE = re.compile(
 )
 _QUOTES = {'"': '"', '“': '”', '「': '」'}
 _TABLE = re.compile(r"(?:(?:main|temp)\.)?[A-Za-z_][A-Za-z0-9_]*")
+RENAME_FILTER = (
+    "time_sort>0 AND instr(quality_flags,'\"system_notice\"')>0 "
+    "AND (instr(text,'changed the group name to ')>0 OR instr(text,'群名')>0 "
+    "OR instr(text,'群聊名称')>0 OR instr(text,'群組名稱')>0)"
+)
 
 
 def _renamed_title(text, peer, message_type):
@@ -62,16 +67,17 @@ def group_name_projections(connection, message_table, conversations):
     else:
         scope = "m.conversation_id IN (SELECT value FROM json_each(?))"
         parameters = (json.dumps(list(peers)),)
-    changes = defaultdict(dict)
-    for row in connection.execute(
+    rows = connection.execute(
         f"SELECT m.conversation_id,m.id,m.text,m.timestamp_value,m.timestamp_label,m.provenance "
-        f"FROM {message_table} m "
-        f"WHERE {scope} AND m.time_sort>0 "
-        "AND instr(m.quality_flags,'\"system_notice\"')>0 "
-        "AND (instr(m.text,'changed the group name to ')>0 OR instr(m.text,'群名')>0 "
-        "OR instr(m.text,'群聊名称')>0 OR instr(m.text,'群組名稱')>0)",
+        f"FROM {message_table} m WHERE {scope} AND {RENAME_FILTER}",
         parameters,
-    ):
+    )
+    return _project_names(peers, rows)
+
+
+def _project_names(peers, rows, *, live=False):
+    changes = defaultdict(dict)
+    for row in rows:
         try:
             proof = json.loads(row["provenance"])
             stamp = datetime.fromisoformat(row["timestamp_value"])
@@ -89,6 +95,13 @@ def group_name_projections(connection, message_table, conversations):
         ):
             continue
         session = row["conversation_id"]
+        if live:
+            from .wechat_live_store import matches_live_message
+
+            if not matches_live_message(
+                row["id"], row["text"], proof, row["account"], row["peer"], message_type,
+            ) or proof["unix_timestamp"] != stamp.timestamp():
+                continue
         title = _renamed_title(row["text"], peers[session], message_type)
         if not title.strip() or "\0" in title:
             continue
@@ -116,11 +129,53 @@ def group_name_projections(connection, message_table, conversations):
     return projections
 
 
-def latest_group_titles(connection, message_table, conversations):
+def saved_group_names(connection, message_table, conversations):
+    """Retain the latest clock, including conflicts, beside the original import title."""
     return {
-        session: projection["title"]
+        session: [projection["changes"][0]["timestamp_value"], projection["title"]]
         for session, projection in group_name_projections(
             connection, message_table, conversations
         ).items()
-        if projection["title"]
     }
+
+
+def resolved_group_titles(history, groups, saved):
+    """Combine the latest saved and Live observations before sorting or paging."""
+    from .wechat_live_store import live_group_renames
+
+    titles = {session: title for session, (_, title) in saved.items() if title and session in groups}
+    if not groups or history is None:
+        return titles
+    peers = {
+        session: peer for session, (_, peer) in groups.items()
+        if classify_wechat_identifier(peer)["kind"] == "group"
+    }
+    rows = (
+        row for row in live_group_renames(history, groups=peers)
+        if row["conversation_id"] in peers
+        and isinstance(row["account"], str) and row["account"]
+        and groups[row["conversation_id"]] == ("account:" + row["account"], row["peer"])
+    )
+    for session, projection in _project_names(peers, rows, live=True).items():
+        title = projection["title"]
+        if session in saved:
+            latest = datetime.fromisoformat(projection["changes"][0]["timestamp_value"])
+            prior = datetime.fromisoformat(saved[session][0])
+            if latest < prior:
+                continue
+            if latest == prior and title != saved[session][1]:
+                title = ""
+        if title:
+            titles[session] = title
+        else:
+            titles.pop(session, None)
+    return titles
+
+
+def latest_group_titles(connection, message_table, conversations, *, history=None):
+    conversations = list(conversations)
+    saved = saved_group_names(connection, message_table, conversations)
+    if history is None:
+        return {session: title for session, (_, title) in saved.items() if title}
+    groups = {row["id"]: (row["account_key"], row["peer_id"]) for row in conversations}
+    return resolved_group_titles(history, groups, saved)

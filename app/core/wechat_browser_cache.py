@@ -1,6 +1,6 @@
 """Reuse immutable conversation pages without retaining message bodies.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from collections import OrderedDict
@@ -46,6 +46,7 @@ def _proof_publications(repository):
 def _page_identity(repository, parameters):
     """Include every source receipt and the currently published event counts."""
     from .wechat_conversation_events import _inputs, cache_only_summaries
+    from .wechat_live_store import live_group_rename_revision
 
     try:
         before = _inputs(repository)
@@ -58,6 +59,8 @@ def _page_identity(repository, parameters):
             json.dumps(before, sort_keys=True),
             json.dumps(summaries, sort_keys=True),
             proofs,
+            live_group_rename_revision(repository.path, parameters.get("account", ""))
+            if parameters.get("kind", "all") in {"all", "group"} else None,
             json.dumps(parameters, sort_keys=True),
         )
     except (OSError, ValueError, TypeError):

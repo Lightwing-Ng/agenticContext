@@ -1,6 +1,6 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.7.0-codex.0
+Code version: v1.7.1-codex.0
 """
 
 from contextlib import closing
@@ -14,6 +14,7 @@ import re
 import sqlite3
 import stat
 from threading import RLock
+from time import monotonic
 
 from .owner_only_files import (
     ensure_owner_only,
@@ -22,9 +23,11 @@ from .owner_only_files import (
     owner_only_problem,
 )
 from .wechat_archive import _identifier, _time_fields, wechat_archive_path
+from .wechat_group_names import RENAME_FILTER
 
 
-_SCHEMA = """
+_ROUTED_RENAME = "conversation_id<>'' AND " + RENAME_FILTER
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS checkpoints(
  account TEXT NOT NULL, shard TEXT NOT NULL, cursor TEXT NOT NULL,
  PRIMARY KEY(account,shard)) WITHOUT ROWID;
@@ -61,6 +64,8 @@ CREATE INDEX IF NOT EXISTS live_embedded ON events(sequence)
  WHERE instr(provenance,'"text_components"')>0;
 CREATE INDEX IF NOT EXISTS live_recall_notices ON events(conversation_id,sequence)
  WHERE ordinal % 2 = 1;
+CREATE INDEX IF NOT EXISTS live_group_renames ON events(conversation_id,account,peer,sequence)
+ WHERE {_ROUTED_RENAME};
 """
 _SESSION = re.compile(r"wechat:[0-9a-f]{64}")
 _TABLE = re.compile(r"(?:(?:main|temp)\.)?[a-zA-Z_][a-zA-Z0-9_]*")
@@ -415,6 +420,51 @@ def _lookup(history, sql, argument):
 
 def session_revision(history, session):
     return _lookup(history, "SELECT MAX(sequence) FROM events WHERE conversation_id=?", session)
+
+
+def live_group_rename_revision(history, account):
+    """Ordinary arrivals and other accounts leave the list's rename revision intact."""
+    return _read_live_renames(history, account=account)
+
+
+def live_group_renames(history, *, groups):
+    """Read candidate system notices only for rooms in the requested list."""
+    return _read_live_renames(history, groups=groups) if groups else ()
+
+
+def _read_live_renames(history, *, account="", groups=None):
+    path = _path(history)
+    try:
+        uri = _reader_uri(path)
+        if not uri:
+            return ()
+        generation = _database_generation(path)
+        deadline = monotonic() + 0.25
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+            # Older readers may have left a store without the partial index.
+            db.set_progress_handler(lambda: monotonic() >= deadline, 1_000)
+            db.row_factory = sqlite3.Row
+            if groups is None:
+                count, latest = db.execute(
+                    "SELECT count(*),max(sequence) FROM events WHERE " + _ROUTED_RENAME +
+                    (" AND account=?" if account else ""),
+                    (account.removeprefix("account:"),) if account else (),
+                ).fetchone()
+                result = (generation, count, latest) if count else ()
+            else:
+                result = db.execute(
+                    "SELECT conversation_id,account,peer,id,text,timestamp_value,timestamp_label,provenance "
+                    "FROM events WHERE " + _ROUTED_RENAME +
+                    " AND conversation_id IN (SELECT value FROM json_each(?))",
+                    (_json(list(groups)),),
+                ).fetchall()
+            if generation != _database_generation(path):
+                raise LiveReadSourceChanged("The live database changed while checking group names.")
+            return result
+    except (OSError, sqlite3.Error) as error:
+        if groups is not None:
+            raise LiveReadSourceChanged("Live group names could not be checked.") from error
+        return ()
 
 
 @dataclass(frozen=True)

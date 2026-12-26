@@ -6,6 +6,7 @@ Code version: v1.9.8-codex.0
 from __future__ import annotations
 
 from base64 import b64decode
+from contextlib import closing, contextmanager
 import csv
 from datetime import datetime
 import json
@@ -378,7 +379,12 @@ def wechat_server(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def wechat_rename_page(tmp_path_factory):
-    sandbox = tmp_path_factory.mktemp("wechat-renames")
+    with _rename_server(tmp_path_factory.mktemp("wechat-renames")) as (url, date_store, *_):
+        yield url, date_store
+
+
+@contextmanager
+def _rename_server(sandbox):
     store = sandbox / "store"
     owner = source()
     timestamps = (
@@ -409,12 +415,43 @@ def wechat_rename_page(tmp_path_factory):
     thread.start()
     try:
         query = urlencode({"view": "text", "source": "wechat", "session": session.stable_id})
-        yield f"http://127.0.0.1:{server.server_port}/browser?{query}", date_store
+        yield f"http://127.0.0.1:{server.server_port}/browser?{query}", date_store, store, session
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
         app.extensions["runtime_shutdown"]()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_group_list_picks_up_a_live_rename_on_reload(disposable_browser, tmp_path, width):
+    from app.core.wechat_live_store import LiveStore
+    from tests.test_wechat_account_summary import _live_rename
+
+    with _rename_server(tmp_path) as (url, _, store, session), closing(LiveStore(store)) as live:
+        owner = session.messaging["account_id"]
+        query = urlencode({
+            "view": "text", "source": "wechat", "account": "account:" + owner,
+            "chat_kind": "all", "sort": "newest", "page": 1,
+        })
+        context = disposable_browser.new_context(
+            viewport={"width": width, "height": 930}, reduced_motion="reduce",
+        )
+        try:
+            page = context.new_page()
+            page.goto(url.split("?")[0] + "?" + query)
+            _dismiss_first_use_guide(page)
+            title = page.locator(".browser-session-table-title")
+            expect(title).to_have_text("Name 0")
+            event = _live_rename(session.stable_id, 1_800_000_000)
+            assert live.publish(owner, "message/message_0.db", {"frame": 1}, [event]) == 1
+            page.reload()
+            expect(title).to_have_text("Live title")
+            title.click()
+            expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+            expect(page.get_by_role("heading", name="Live title", exact=True)).to_be_visible()
+        finally:
+            context.close()
 
 
 @pytest.mark.parametrize("width", [819, 390])
