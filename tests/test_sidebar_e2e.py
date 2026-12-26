@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import re
 from threading import Thread
@@ -371,13 +372,13 @@ def _launch_disposable_browser(
             raise
         launch_errors = [f"chromium: {error}"]
 
-    for channel in ("chrome", "msedge"):
+    for channel in (("chrome", "msedge") if os.getenv("AGENTIC_TEST_EDGE") == "1" else ("chrome",)):
         try:
             return browser_type.launch(headless=True, channel=channel)
         except PlaywrightError as error:  # pragma: no cover - depends on host browser inventory
             launch_errors.append(f"{channel}: {error}")
     raise AssertionError(
-        "A Playwright-managed Chromium, Chrome, or Edge executable is required. "
+        "No usable browser found; Edge fallback requires AGENTIC_TEST_EDGE=1. "
         + " | ".join(launch_errors)
     )
 

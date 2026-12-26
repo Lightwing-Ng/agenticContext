@@ -5,6 +5,7 @@ Code version: v1.3.14-codex.0
 
 from copy import deepcopy
 from pathlib import Path
+import os
 import re
 
 import pytest
@@ -16,7 +17,8 @@ from tests import test_sidebar_e2e as fixtures
 
 sidebar_server_url = fixtures.sidebar_server_url
 macos_sidebar_server_url = fixtures.macos_sidebar_server_url
-_USE_MACOS_EDGE = Path("/Applications/Microsoft Edge.app").exists()
+# Isolated CI homes lack a default keychain; Edge requires explicit opt-in.
+_USE_MACOS_EDGE = os.getenv("AGENTIC_TEST_EDGE") == "1" and Path("/Applications/Microsoft Edge.app").exists()
 
 
 # A stalled Edge renderer can block navigation in subsequent fresh contexts.
