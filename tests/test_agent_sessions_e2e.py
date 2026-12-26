@@ -1,4 +1,4 @@
-"""Session switching, capacity, and selected controls. Code version: v1.37.10-codex.0."""
+"""Session switching, capacity, and selected controls. Code version: v1.37.11-codex.0."""
 
 import json
 import re
@@ -3626,7 +3626,7 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         }),
     )
     def gemini_status(route):
-        gemini_status_requests.append(route.request.url)
+        gemini_status_requests.append(route.request)
         route.fulfill(json=_gemini_tunnel_status(
             state["origin"],
             state["authorization"],
@@ -3734,11 +3734,18 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         authorization_action = "approve" if width >= 900 else "deny"
         authorization_button = approve if authorization_action == "approve" else deny
         status_request_count = len(gemini_status_requests)
-        with page.expect_response("**/api/agent/tunnel/gemini/authorization"):
-            with page.expect_response(
-                "**/api/agent/tunnel/status?platform=gemini"
-            ):
+        # An older poll can finish during the click. Match a new request and its own response.
+        with page.expect_response("**/api/agent/tunnel/gemini/authorization") as decision:
+            with page.expect_request(
+                lambda request: decision.is_done()
+                and request.method == "GET"
+                and request.url.endswith("/api/agent/tunnel/status?platform=gemini")
+            ) as refresh:
                 authorization_button.click()
+        assert decision.value.ok
+        response = refresh.value.response()
+        assert response is not None and response.ok
+        assert refresh.value in gemini_status_requests[status_request_count:]
         assert authorization_requests == [{
             "action": authorization_action,
             "review_id": "review_frontend_0123456789abcdef",
@@ -3822,6 +3829,105 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         expect(unsupported).to_contain_text("Choose ChatGPT or Gemini")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert errors == []
+    finally:
+        context.close()
+
+
+def test_gemini_tunnel_decision_pauses_polls_and_rechecks_a_replaced_review(
+    disposable_browser,
+    sidebar_server_url,
+):
+    """A delayed decision owns its review until the server explicitly confirms status."""
+    context = disposable_browser.new_context(viewport={"width": 390, "height": 900})
+    context.add_init_script(
+        """const nativeSetTimeout = window.setTimeout.bind(window);
+        window.__tunnelPollCallbacks = [];
+        window.setTimeout = (callback, delay, ...args) => {
+            if (typeof callback === 'function'
+                && String(callback).includes('refreshTunnelStatus()')
+                && String(callback).includes('scheduleTunnelPoll()')) {
+                window.__tunnelPollCallbacks.push(callback);
+            }
+            return nativeSetTimeout(callback, delay, ...args);
+        };"""
+    )
+    page = context.new_page()
+    review = {
+        "pending": True,
+        "review_id": "review_original_0123456789abcdef",
+        "redirect_uri": "https://consumer-callback.example/oauth/callback",
+        "redirect_host": "consumer-callback.example",
+        "expires_in": 599,
+    }
+    phase = "initial"
+    polls = []
+    decisions = []
+
+    def status(route):
+        polls.append(phase)
+        if phase == "unavailable":
+            route.fulfill(status=503, json={"error": "Status unavailable"})
+            return
+        payload = _gemini_tunnel_status(authorization=review)
+        if phase == "incomplete":
+            del payload["authorization"]
+        route.fulfill(json=payload)
+
+    def hold_decision(route):
+        decisions.append(route)
+        page.evaluate("window.__decisionPending = true")
+
+    page.route("**/api/agent/tunnel/status?platform=gemini", status)
+    page.route("**/api/agent/tunnel/gemini/authorization", hold_decision)
+    try:
+        page.goto(sidebar_server_url + "/agent/tunnel/gemini")
+        panel = page.locator("[data-agent-gemini-authorization]")
+        approve = panel.locator('[data-agent-gemini-authorization-action="approve"]')
+        deny = panel.locator('[data-agent-gemini-authorization-action="deny"]')
+        notice = panel.locator("[data-agent-gemini-authorization-status]")
+        expiry = panel.locator("[data-agent-gemini-authorization-expiry]")
+        state = page.locator("[data-agent-tunnel-state]")
+        expect(approve).to_be_enabled()
+        expect(expiry).to_have_text("599 seconds")
+        deny.click()
+        page.wait_for_function("window.__decisionPending === true")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+        assert len(decisions) == 1
+        assert decisions[0].request.post_data_json == {
+            "action": "deny",
+            "review_id": review["review_id"],
+        }
+        phase = "during decision"
+        poll_count = page.evaluate("window.__tunnelPollCallbacks.length")
+        assert poll_count > 0
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        assert "during decision" not in polls
+        assert page.evaluate("window.__tunnelPollCallbacks.length") == poll_count
+
+        phase = "unavailable"
+        decisions[0].fulfill(status=409, json={"error": "The review expired."})
+        expect(state).to_have_text("Status unavailable")
+        expect(notice).to_have_text("The review expired.")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+        page.wait_for_function(
+            "count => window.__tunnelPollCallbacks.length > count", arg=poll_count
+        )
+        phase = "incomplete"
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        expect(state).to_have_text("Configured")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+
+        phase = "replaced"
+        review.update(review_id="review_replaced_0123456789abcdef", expires_in=432)
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        expect(expiry).to_have_text("432 seconds")
+        expect(notice).to_have_text("")
+        expect(approve).to_be_enabled()
+        expect(deny).to_be_enabled()
+        assert len(decisions) == 1
     finally:
         context.close()
 
