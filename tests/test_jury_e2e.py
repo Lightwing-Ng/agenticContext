@@ -1,6 +1,6 @@
 """Rendered Jury readiness, review evidence, and one-question session behavior.
 
-Code version: v1.3.13-codex.0
+Code version: v1.3.14-codex.0
 """
 
 from copy import deepcopy
@@ -1041,21 +1041,20 @@ def test_jury_mode_link_switches_into_and_out_of_safari_without_account_probe(
 
 def test_safari_jury_shows_disabled_claude_and_migrates_stale_preferences(
     jury_browser,
-    sidebar_server_url,
+    macos_sidebar_server_url,
 ):
     checks = []
-    page, context = open_jury(jury_browser, sidebar_server_url, 1007, checks, height=1232)
+    page, context = open_jury(jury_browser, macos_sidebar_server_url, 1007, checks, height=1232)
     storage_key = "cachelikes:jury-runtime-preferences:v1"
     try:
-        if not page.locator('[data-jury-browser-option="safari"]').count():
-            pytest.skip("Safari Jury is not exposed on this host.")
+        expect(page.locator('[data-jury-browser-option="safari"]')).to_have_count(1)
         expect(page.locator('[data-jury-provider-row="claude"]')).to_be_visible()
         page.locator('label[for="jury_provider_claude"]').click()
         expect(page.locator('[data-jury-provider][value="claude"]')).to_be_checked()
 
         page.locator("[data-jury-browser-trigger]").click()
         page.locator('[data-jury-browser-option="safari"]').click()
-        expect(page).to_have_url(f"{sidebar_server_url}/jury/safari")
+        expect(page).to_have_url(f"{macos_sidebar_server_url}/jury/safari")
         expect(page.locator('[data-jury-provider-row="claude"]')).to_be_visible()
         expect(page.locator('[data-jury-provider-row="claude"]')).to_have_attribute(
             "aria-disabled", "true",
@@ -1087,8 +1086,8 @@ def test_safari_jury_shows_disabled_claude_and_migrates_stale_preferences(
                 },
             },
         )
-        page.goto(f"{sidebar_server_url}/jury/safari", wait_until="domcontentloaded")
-        expect(page).to_have_url(f"{sidebar_server_url}/jury/safari")
+        page.goto(f"{macos_sidebar_server_url}/jury/safari", wait_until="domcontentloaded")
+        expect(page).to_have_url(f"{macos_sidebar_server_url}/jury/safari")
         expect(page.locator('[data-jury-provider-row="claude"]')).to_be_visible()
         expect(page.locator('[data-jury-provider-row="claude"]')).to_have_attribute(
             "aria-disabled", "true",
@@ -1106,7 +1105,7 @@ def test_safari_jury_shows_disabled_claude_and_migrates_stale_preferences(
 
         page.locator("[data-jury-browser-trigger]").click()
         page.locator('[data-jury-browser-option="edge"]').click()
-        expect(page).to_have_url(f"{sidebar_server_url}/jury/edge")
+        expect(page).to_have_url(f"{macos_sidebar_server_url}/jury/edge")
         expect(page.locator('[data-jury-provider-row="claude"]')).to_be_visible()
         expect(page.locator('[data-jury-provider][value="claude"]')).not_to_be_checked()
         expect(page.locator('[data-jury-provider][value="claude"]')).to_be_enabled()
@@ -1116,7 +1115,7 @@ def test_safari_jury_shows_disabled_claude_and_migrates_stale_preferences(
 
 def test_new_session_drops_disabled_claude_from_a_legacy_safari_record(
     jury_browser,
-    sidebar_server_url,
+    macos_sidebar_server_url,
 ):
     checks = []
     context = jury_browser.new_context(
@@ -1149,9 +1148,8 @@ def test_new_session_drops_disabled_claude_from_a_legacy_safari_record(
         lambda route: route.fulfill(json=legacy),
     )
     try:
-        page.goto(f"{sidebar_server_url}/jury/safari")
-        if not page.locator('[data-jury-browser-option="safari"]').count():
-            pytest.skip("Safari Jury is not exposed on this host.")
+        page.goto(f"{macos_sidebar_server_url}/jury/safari")
+        expect(page.locator('[data-jury-browser-option="safari"]')).to_have_count(1)
         page.get_by_role("button", name="Legacy Safari Jury").click()
         expect(page.locator('[data-jury-provider-row="claude"]')).to_be_visible()
         expect(page.locator('[data-jury-provider-row="claude"]')).to_have_attribute(
