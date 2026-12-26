@@ -1,4 +1,4 @@
-{# Code version: v1.3.75-codex.0 #}
+{# Code version: v1.3.76-codex.0 #}
 <!doctype html>
 <html lang="en-US">
 <head>
@@ -191,7 +191,7 @@
 <body>
     <main class="workspace-modal-overlay agent-access-overlay" role="presentation">
         <section class="workspace-modal-dialog agent-access-dialog" role="dialog" aria-modal="true" aria-labelledby="agent_access_title" aria-describedby="agent_access_copy">
-            <a class="workspace-modal-close" href="/" aria-label="Back to Local resources">
+            <a class="workspace-modal-close" href="{{ url_for('local_resources.browser', view='text', source='chatgpt', kind='all', q='', sort='newest', session_view='1') }}" aria-label="Back to Local resources">
                 <span class="cache-wait-modal-close-icon" aria-hidden="true"></span>
             </a>
             <header class="agent-access-heading">

@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.11-codex.0
+Code version: v1.58.12-codex.0
 """
 
 from __future__ import annotations
@@ -1677,6 +1677,7 @@ def test_browser_filters_omit_page_reset_and_refresh_actions_across_viewports(
             for width, height in ((1_280, 900), (390, 844)):
                 page.set_viewport_size({"width": width, "height": height})
                 page.goto(route, wait_until="domcontentloaded")
+                expect(page).to_have_title("AgenticContext Local resources")
                 form = page.locator("#browser_filter_form")
                 expect(form).to_have_count(1)
                 expect(form.locator(".browser-filter-field")).not_to_have_count(0)

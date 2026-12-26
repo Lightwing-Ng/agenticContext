@@ -1,6 +1,6 @@
 """Disposable-browser coverage for the ChatGPT Media Sessions index.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -322,6 +322,114 @@ def test_session_covers_open_their_session_and_back_link_returns_to_the_same_pag
         expect(sessions_link).to_have_count(0)
     finally:
         context.close()
+
+
+@pytest.fixture
+def session_refresh_page(disposable_browser, sessions_server_url) -> Iterator[Page]:
+    context = disposable_browser.new_context(reduced_motion="reduce")
+    try:
+        page = context.new_page()
+        page.clock.install()
+        page.goto(
+            f"{sessions_server_url}/browser?view=media&source=chatgpt&session_view=1"
+            "&session=chatgpt:session:demo-project:session-24"
+        )
+        page.evaluate("""() => {
+            const fetch = window.fetch.bind(window);
+            const probe = window.refreshProbe = {reads: 0, errors: [], statuses: []};
+            window.alert = message => probe.errors.push(message);
+            window.fetch = async (url, options) => {
+                const start = url === "/api/browser/chatgpt/session/refresh";
+                if (!start && url !== "/test/refresh-status") return fetch(url, options);
+                const payload = start
+                    ? {status_url: "/test/refresh-status", resource_count: 99_999_999}
+                    : probe.statuses[probe.reads++] ?? {running: false, phase: "finished", downloaded_images: 100_000_000};
+                if (probe.hold === (start ? "start" : "status")) {
+                    // Simulate a transport that delivers a late response despite cancellation.
+                    probe.signal = options.signal;
+                    await new Promise(resolve => { probe.release = resolve; });
+                }
+                return {ok: payload !== 503, status: payload === 503 ? 503 : 200, json: async () => payload};
+            };
+        }""")
+        yield page
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize(("dismiss", "width"), [("close", 1_280), ("escape", 390), ("pagehide", 1_280)])
+def test_session_refresh_aborts_without_late_navigation(session_refresh_page, dismiss, width):
+    page = session_refresh_page
+    page.set_viewport_size({"width": width, "height": 844})
+    toggle = page.locator("#sidebar_toggle")
+    if width == 390 and toggle.get_attribute("aria-expanded") == "true":
+        toggle.click()
+    original = page.url
+    navigations = []
+    page.on("request", lambda request: request.is_navigation_request() and navigations.append(request.url))
+    hold = "start" if dismiss == "pagehide" else "status"
+    page.evaluate("hold => { refreshProbe.hold = hold; }", hold)
+    button = page.locator("[data-chatgpt-session-refresh]")
+    button.click()
+    page.clock.run_for(1_100)
+    assert page.evaluate("Boolean(refreshProbe.release)")
+    expect(button).to_be_disabled()
+    if dismiss == "close":
+        page.locator("#cache_wait_modal .workspace-modal-dialog").hover()
+        page.get_by_role("button", name="Close waiting notification").click()
+    elif dismiss == "escape":
+        page.keyboard.press("Escape")
+    else:
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}))")
+    assert page.evaluate("refreshProbe.signal?.aborted")
+    expect(button).to_be_enabled()
+    page.evaluate("refreshProbe.release()")
+    page.clock.run_for(2_100)
+    expect(page.locator("#cache_wait_modal")).to_be_hidden()
+    expect(button).to_be_enabled()
+    assert page.evaluate("refreshProbe.reads") == (0 if hold == "start" else 1)
+    assert page.evaluate("refreshProbe.errors") == []
+    assert not navigations
+    expect(page).to_have_url(original)
+
+
+@pytest.mark.parametrize("phase", ["stopped", "failed", "unreachable", "malformed"])
+def test_session_refresh_fails_without_redirecting(session_refresh_page, phase):
+    page = session_refresh_page
+    original = page.url
+    if phase in {"unreachable", "malformed"}:
+        statuses = [503 if phase == "unreachable" else {"running": "false"}] * 5
+    else:
+        statuses = [{"running": False, "phase": phase}]
+    page.evaluate("statuses => { refreshProbe.statuses = statuses; }", statuses)
+    button = page.locator("[data-chatgpt-session-refresh]")
+    button.click()
+    page.clock.run_for(6_100)
+    assert page.evaluate("refreshProbe.reads") == len(statuses)
+    assert len(page.evaluate("refreshProbe.errors")) == 1
+    expect(page.locator("#cache_wait_modal")).to_be_hidden()
+    expect(button).to_be_enabled()
+    expect(page).to_have_url(original)
+
+
+def test_session_refresh_stays_indeterminate_until_finished(session_refresh_page):
+    page = session_refresh_page
+    page.evaluate("""refreshProbe.statuses = [
+        {running: true, downloaded_images: 99_999_999, discovered_images: 100_000_000},
+        {running: true, downloaded_images: 100_000_000, discovered_images: 100_000_000}
+    ]""")
+    page.locator("[data-chatgpt-session-refresh]").click()
+    dialog = page.get_by_role("dialog", name="Refreshing ChatGPT session")
+    for count in (1, 2):
+        page.clock.run_for(1_000)
+        assert page.evaluate("refreshProbe.reads") == count
+        expect(dialog).to_be_visible()
+        expect(dialog).to_have_attribute("aria-busy", "true")
+        expect(dialog.get_by_role("progressbar")).to_have_count(0)
+        expect(dialog).not_to_contain_text("%")
+    page.clock.run_for(1_100)
+    expect(page.locator("[data-session-refresh-title]")).to_have_text("Added 1 generated image")
+    expect(dialog).to_be_hidden()
 
 
 def _return_origin_state(origin: Locator) -> dict[str, float | bool | str]:

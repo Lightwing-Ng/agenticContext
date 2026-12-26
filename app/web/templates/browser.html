@@ -1,4 +1,4 @@
-<!-- Code version: v1.128.4-codex.0 -->
+<!-- Code version: v1.128.5-codex.0 -->
 {% from "_wechat_display_name.html" import display_name as wechat_display_name %}
 <!doctype html>
 <html lang="en-US">
@@ -6,7 +6,7 @@
     <meta charset="utf-8">
     {% include "_date_display_assets.html" %}
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <title>{{ 'WeChat · Local resources' if filters.view == 'text' and filters.source == 'wechat' else product_name ~ ' Browser' }}</title>
+    <title>{{ 'WeChat · Local resources' if filters.view == 'text' and filters.source == 'wechat' else product_name ~ ' Local resources' }}</title>
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='images/favicon.svg', v=version ~ '-favicon-v1.0.1-codex.1') }}">
     <script src="{{ url_for('static', filename='language-rendering.js', v='language-rendering-v1.0.0-codex.1') }}"></script>
     <script src="{{ url_for('static', filename='theme-mode.js', v='theme-mode-v1.0.0-codex.1') }}"></script>
@@ -17,7 +17,7 @@
     <script defer src="{{ url_for('static', filename='scrollable-data-table.js', v='scrollable-data-table-v1.0.3-codex.0') }}"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='browser-search.css', v='browser-search-v1.4.7-codex.0') }}">
     {# Clear local navigation state before the contact-return pagehide checkpoint runs. #}
-    <script defer src="{{ url_for('static', filename='waiting-modal.js', v='waiting-modal-v1.6.0-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='waiting-modal.js', v='waiting-modal-v1.6.1-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-sidebar-filters.js', v='browser-sidebar-filters-v1.1.0-codex.0') }}"></script>
     {% if filters.view == 'text' and filters.source == 'wechat' %}
     <link rel="stylesheet" href="{{ url_for('static', filename='wechat-kind-badge.css', v='wechat-kind-badge-v1.0.1-codex.0') }}">
@@ -40,7 +40,8 @@
     <script src="{{ url_for('static', filename='responsive.js', v='responsive-v1.0.0-codex.1') }}"></script>
     <script defer src="{{ url_for('static', filename='notice-banner.js', v='notice-banner-v0.1.0-codex.1') }}"></script>
     <script defer src="{{ url_for('static', filename='pagination-motion.js', v='pagination-motion-v1.1.0-codex.1') }}"></script>
-    <script defer src="{{ url_for('static', filename='local-media-browser.js', v='local-media-browser-v1.45.2-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='browser-session-actions.js', v='browser-session-actions-v1.2.1-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='local-media-browser.js', v='local-media-browser-v1.45.3-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-session-messages.js', v='browser-session-messages-v1.0.1-codex.1') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-chat-ruler.js', v='browser-chat-ruler-v1.1.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-chat-effects.js', v='browser-chat-effects-v1.3.2-codex.0') }}"></script>
@@ -48,7 +49,6 @@
     <script defer src="{{ url_for('static', filename='select-controller.js', v='select-controller-v1.0.1') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-source-filter.js', v='browser-source-filter-v1.6.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-filter-select.js', v='browser-filter-select-v1.2.1-codex.0') }}"></script>
-    <script defer src="{{ url_for('static', filename='browser-session-actions.js', v='browser-session-actions-v1.2.0-codex.0') }}"></script>
 </head>
 <body>
 {% include "_sidebar_bootstrap.html" %}
@@ -1448,6 +1448,6 @@
     {% include "_waiting_modal.html" %}
 {% endwith %}
 <script type="application/json" id="browser_media_data">{{ media_payload|tojson }}</script>
-<script src="{{ url_for('static', filename='sidebar.js', v='sidebar-v1.31.2-codex.0') }}"></script>
+<script src="{{ url_for('static', filename='sidebar.js', v='sidebar-v1.31.3-codex.0') }}"></script>
 </body>
 </html>

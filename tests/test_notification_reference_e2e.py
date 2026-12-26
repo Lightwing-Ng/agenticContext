@@ -1,6 +1,6 @@
 """Production waiting-notice and catalog reference parity.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.5-codex.0
 """
 
 from __future__ import annotations
@@ -455,6 +455,7 @@ def agent_access_document() -> str:
         "notification-reference-access",
         template_folder=str(template_root),
     )
+    application.add_url_rule("/browser", endpoint="local_resources.browser", build_only=True)
     with application.test_request_context("/agent"):
         return render_template(
             "agent_access_unlock.html",
@@ -767,9 +768,12 @@ def test_agent_access_retains_its_form_adapter_and_uses_the_approved_material(
         expect(submit).to_be_disabled()
         password.evaluate("node => node.blur()")
         _assert_dismiss_access(page, surface, touch=touch)
-        expect(
-            surface.get_by_role("link", name="Back to Local resources")
-        ).to_have_attribute("href", "/")
+        close = surface.get_by_role("link", name="Back to Local resources", exact=True)
+        destination = "/browser?view=text&source=chatgpt&kind=all&q=&sort=newest&session_view=1"
+        expect(close).to_have_attribute("href", destination)
+        close.click()
+        expect(page).to_have_url(f"{sidebar_server_url}{destination}")
+        expect(page).to_have_title("AgenticContext Local resources")
         assert not unlock_requests, unlock_requests
         assert not errors, errors
     finally:
