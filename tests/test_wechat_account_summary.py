@@ -1,6 +1,6 @@
 """Account lists consume only a verified shard of the current publication.
 
-Code version: v1.6.2-codex.0
+Code version: v1.7.0-codex.0
 """
 
 from contextlib import closing
@@ -19,7 +19,7 @@ from app.core.wechat_archive import WechatArchiveRepository, _file_identity, _id
 from app.core.wechat_contacts import canonical_contact_id, contact_registry_path, initialize_contact_registry
 from app.core.wechat_display_names import display_names_path
 from app.core.wechat_history_browser import query_wechat_history
-from app.core.wechat_live_store import LiveStore
+from app.core.wechat_live_store import LiveStore, _native_group_session
 from app.web.wechat_read_routes import (
     WECHAT_DIRECT_READ_EXTENSION, WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION,
 )
@@ -188,15 +188,19 @@ def test_live_group_rename_after_publication_matches_chat_detail(tmp_path, monke
             local_type=1, server_id="512",
             native_text={"text_extraction_kind": "plain_text", "flags": []},
         )
-        assert live.publish(owner, "message/message_0.db", {"frame": 1}, [ordinary]) == 1
         with monkeypatch.context() as scoped:
             scoped.setattr(
                 WechatArchiveRepository, "_query_uncached",
-                lambda *_a, **_kw: pytest.fail("Unrelated arrivals should reuse the account list."),
+                lambda *_a, **_kw: pytest.fail("The other owner's event should reuse this account list."),
             )
             assert query_wechat_history(tmp_path, **scope) == before
+        assert live.publish(owner, "message/message_0.db", {"frame": 1}, [ordinary]) == 1
+        updated = query_wechat_history(tmp_path, **scope)
+        changed = next(row for row in updated.sessions if row.stable_id == session)
+        assert changed.message_count == 2
+        assert changed.conversation_title == "Saved title"
         assert live.publish(owner, "message/message_0.db", {"frame": 2}, [wrong_room]) == 1
-        assert summary.read_account_summary(tmp_path, **scope) == before
+        assert summary.read_account_summary(tmp_path, **scope) == updated
         assert live.publish(owner, "message/message_0.db", {"frame": 3}, [event]) == 1
         overview = query_wechat_history(tmp_path, **scope)
         detail = query_wechat_history(tmp_path, account=scope["account"], session=session)
@@ -208,6 +212,95 @@ def test_live_group_rename_after_publication_matches_chat_detail(tmp_path, monke
                 detail.current_session.conversation_title, "Other room",
             ]
             assert result.sessions[0].stable_id == session
+            assert result.sessions[0].message_count == detail.total_count == 3
+
+
+def test_account_orders_new_live_rooms_and_existing_arrivals_before_paging(tmp_path, monkeypatch):
+    primary = source()
+    owner = primary["source_account_id"]
+    account = "account:" + owner
+    merge(tmp_path, [primary], [
+        group_names._record(primary, 3, "Earlier", system=False),
+        group_names._record(primary, 5, "Later", peer=group_names.OTHER_ROOM, system=False),
+    ])
+    with closing(sqlite3.connect(contact_registry_path(tmp_path))) as db, db:
+        initialize_contact_registry(db)
+    repo = WechatArchiveRepository(tmp_path)
+    params = dict(account=account, chat_kind="all", sort="newest", page=1)
+    before = query_wechat_history(tmp_path, **params)
+    first = before.sessions[-1].stable_id
+    assert summary.publish_account_summaries(repo, _file_identity(repo.path))
+    peer = "456789@chatroom"
+    new = _native_group_session(owner, peer)
+    monkeypatch.setattr(summary, "CHAT_HISTORY_PAGE_SIZE", 1)
+    with closing(LiveStore(tmp_path)) as live:
+        live.publish(owner, "message/message_0.db", {"frame": 1}, [
+            _live_rename(first, 1_800_000_000, title="Updated"),
+            _live_rename(new, 1_800_000_010, peer=peer, title="New room"),
+        ])
+        for kind in ("all", "group"):
+            for number, expected in enumerate((new, first, before.sessions[0].stable_id), 1):
+                params.update(page=number, chat_kind=kind)
+                page = summary.read_account_summary(tmp_path, **params)
+                assert page.total_pages == 3
+                assert page.messaging["message_count"] == 4
+                row, = page.sessions
+                assert row.stable_id == expected
+                detail = query_wechat_history(tmp_path, account=account, session=expected)
+                assert row.message_count == detail.total_count
+                assert row.conversation_title == detail.current_session.conversation_title
+                assert row.last_seen_at == detail.current_session.last_seen_at
+                assert query_wechat_history(tmp_path, **params, page_size=1) == page
+        with monkeypatch.context() as cached:
+            cached.setattr(
+                WechatArchiveRepository, "_timeline_tables",
+                lambda *_a, **_kw: pytest.fail("An unchanged room should reuse its verified count and clock."),
+            )
+            params.update(page=1)
+            assert summary.read_account_summary(tmp_path, **params).sessions[0].stable_id == new
+        results = query_wechat_history(tmp_path, account=account, query="new room", strict_timeline=True)
+        assert [item.stable_id for item in results.sessions] == [new]
+        assert not query_wechat_history(tmp_path, account=account, chat_kind="direct").sessions
+
+
+def test_archived_recall_proof_corrects_account_count_without_live_events(snapshot_store):
+    from tests import test_wechat_archived_recall_status as notices
+
+    repo = snapshot_store.repository
+    with closing(sqlite3.connect(repo.path)) as db:
+        target = notices.fixture._proof(db, snapshot_store.ids[0][1])["server_id"]
+    notices._save_notice(snapshot_store, target)
+    assert snapshot_tests._load(snapshot_store)[0] is not None
+    assert summary.publish_account_summaries(repo, _file_identity(repo.path))
+    repo.query(account=_ACCOUNT)
+    detail = repo.query(session=notices.SESSION, strict_timeline=True)
+    assert any(row.get("is_recalled") for row in detail["messages"])
+    result = summary.read_account_summary(snapshot_store.store, account=_ACCOUNT, sort="newest", page=1)
+    assert result.sessions[0].message_count == detail["count"]
+    assert repo.query(account=_ACCOUNT)["message_count"] == detail["count"]
+
+
+def test_account_uses_detail_recall_count_after_ordinary_arrivals(snapshot_store):
+    from tests.test_wechat_live_store import _event
+
+    repo = snapshot_store.repository
+    session = snapshot_tests.fixtures.SESSION
+    with closing(sqlite3.connect(repo.path)) as db, db:
+        db.execute("UPDATE conversations SET partition_id=?", (snapshot_tests.fixtures.NATIVE,))
+    assert snapshot_tests._load(snapshot_store)[0] is not None
+    assert summary.publish_account_summaries(repo, _file_identity(repo.path))
+    with closing(LiveStore(snapshot_store.store)) as live:
+        live.publish(snapshot_tests.fixtures.OWNER, "message/message_0.db", {"frame": 1}, [
+            _event("Retained original"), _event('"Sender" recalled a message', recall=True),
+        ])
+        for kind in ("direct", "all"):
+            result = summary.read_account_summary(
+                snapshot_store.store, account=_ACCOUNT, chat_kind=kind, sort="newest", page=1,
+            )
+            detail = repo.query(session=session, strict_timeline=True)
+            assert any(message["is_recalled"] for message in detail["messages"] if message["text"] == "Retained original")
+            row = next(item for item in result.sessions if item.stable_id == session)
+            assert row.message_count == detail["count"]
 
 
 def test_group_summary_folds_verified_html_supplement_before_count_and_pagination(

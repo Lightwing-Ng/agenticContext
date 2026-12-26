@@ -1,6 +1,6 @@
 """Source-separated, text-only WeChat archive import and indexed local queries."""
 
-# Code version: v1.22.1-codex.0
+# Code version: v1.23.0-codex.0
 
 from __future__ import annotations
 
@@ -1773,8 +1773,8 @@ class WechatArchiveRepository:
         """Reuse bounded source-pinned list pages; details retain live validation."""
         from .wechat_browser_cache import conversation_page
 
-        if strict_timeline and not (session or (account and str(query or "").strip())):
-            raise ValueError("Strict archive queries need a conversation or account search.")
+        if strict_timeline and not (session or account):
+            raise ValueError("Strict archive queries need a conversation or account.")
         parameters = {
             "account": account,
             "kind": kind,
@@ -1936,7 +1936,7 @@ class WechatArchiveRepository:
                 snapshot = load_previous_conversation_snapshot(self, connection, history_identity)
                 if snapshot is None:
                     return None
-            elif not session and not str(query or "").strip():
+            elif not session and not strict_timeline and not str(query or "").strip():
                 try:
                     from .wechat_browser_snapshot import load_conversation_snapshot
                 except ImportError as error:
@@ -1960,7 +1960,7 @@ class WechatArchiveRepository:
                     else None,
                     status_conversation_id=session or None,
                     strict=strict_timeline,
-                    search_account=account if not session and str(query or "").strip() else "",
+                    search_account=account if not session and (strict_timeline or str(query or "").strip()) else "",
                     search_kind=kind,
                     include_resource_details=strict_timeline or bool(session or str(query or "").strip()),
                     **({"tail_fingerprint": tail_fingerprint}
@@ -1997,6 +1997,37 @@ class WechatArchiveRepository:
                 from .wechat_live_store import live_conversation
 
                 conversation_table = live_conversation(connection, self.path, conversation_table, session)
+            adjusted = set()
+            if not session and not previous_snapshot and account and resource_status in {"ready", "absent"}:
+                from .wechat_browser_snapshot import _COLUMNS, _install, _named_rows
+                from .wechat_list_timeline import reconcile_rows
+
+                selected = [list(row) for row in connection.execute(
+                    "SELECT " + ",".join(_COLUMNS) + f" FROM {conversation_table} c WHERE "
+                    + " AND ".join(where), params,
+                )]
+                selected, adjusted = reconcile_rows(
+                    self, account, kind, selected, connection=connection,
+                    messages=message_table if snapshot is None else None,
+                )
+                if adjusted:
+                    # A snapshot already resolved archived rename ties. Only
+                    # newly discovered rooms lack its stored title evidence.
+                    if snapshot is not None:
+                        known = {row[0] for row in connection.execute(f"SELECT id FROM {conversation_table}")}
+                        selected = [row for row in selected if row[0] in known] + _named_rows(
+                            self.path, [row for row in selected if row[0] not in known], {},
+                        )
+                    else:
+                        titles = latest_group_titles(
+                            connection, message_table,
+                            [dict(zip(_COLUMNS, row, strict=True)) for row in selected], history=self.path,
+                        )
+                        for row in selected:
+                            row[4] = titles.get(row[0], row[4])
+                    conversation_table, _, _ = _install(connection, {
+                        "rows": selected, "resource_status": resource_status, "resource_index_accounts": None,
+                    })
             join = f" FROM {conversation_table} c JOIN partitions p ON p.id=c.partition_id "
             filters = " WHERE " + " AND ".join(where) if where else " WHERE 1=1"
             current = None
@@ -2104,11 +2135,22 @@ class WechatArchiveRepository:
                         offset=(safe_page - 1) * page_size,
                     )
                 if message_table != archived_table:
+                    from .wechat_list_timeline import remember_archived_recalls, visible_clock
+
                     current["message_count"] = (
                         connection.execute(
                             f"SELECT COUNT(*) FROM {message_table} WHERE conversation_id=?", (session,)
                         ).fetchone()[0] if filtered else total
                     )
+                    if not filtered and safe_page == pages and rows and rows[-1]["time_sort"]:
+                        current["last_sort"] = rows[-1]["time_sort"]
+                        current["last_time"] = rows[-1]["timestamp_value"]
+                    else:
+                        current["last_sort"], current["last_time"] = visible_clock(connection, message_table, session)
+                    if recall_pairs and events.get("fingerprint") and not connection.execute(
+                        "SELECT 1 FROM temp.sqlite_master WHERE name IN ('live_timeline','peer_history_timeline')"
+                    ).fetchone():
+                        remember_archived_recalls(current, events)
                 messages = [dict(row) for row in rows]
                 from .wechat_macos_recovery import mark_mac_recovery_rows
 
@@ -2208,7 +2250,7 @@ class WechatArchiveRepository:
                     message_total += "+COALESCE(h.additional_count,0)"
             titles = {}
             title_order = "c.title"
-            if snapshot is None and kind in {"all", "group"}:
+            if snapshot is None and not adjusted and kind in {"all", "group"}:
                 group_filter = " AND " if filters else " WHERE "
                 groups = connection.execute(
                     "SELECT c.id,c.peer_id,c.kind,c.account_key" + join + filters
@@ -2251,7 +2293,7 @@ class WechatArchiveRepository:
                 )
                 connection.executemany(
                     "INSERT INTO temp.conversation_event_counts VALUES(?,?)",
-                    summaries.items(),
+                    ((session_id, delta) for session_id, delta in summaries.items() if session_id not in adjusted),
                 )
                 join += " LEFT JOIN temp.conversation_event_counts e ON e.session_id=c.id "
                 message_total += "-COALESCE(e.delta,0)"

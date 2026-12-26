@@ -1,6 +1,6 @@
 """Publish and read authenticated, account-scoped WeChat conversation summaries.
 
-Code version: v1.5.1-codex.0
+Code version: v1.6.0-codex.0
 """
 
 from contextlib import closing
@@ -68,7 +68,7 @@ def publish_account_summaries(repository, history_identity):
     def unchanged():
         return snapshot._unchanged(repository, history_identity, pin, directory, key_identity)
 
-    overview = snapshot._read_snapshot(directory, key, pin)
+    overview = snapshot.publication_snapshot(repository, pin, directory, key, unchanged)
     if overview is None:
         return False
     header = {"summary_version": SUMMARY_VERSION, "pin": pin}
@@ -421,7 +421,7 @@ def read_primary_account_summary(root, *, account, sort, page, chat_kind="direct
     return None
 
 
-def read_account_summary(root, *, account, sort, page, chat_kind="direct", previous=False):
+def read_account_summary(root, *, account, sort, page, chat_kind="direct", previous=False, cache_only=False):
     """Read only navigation metadata and one account shard; never build on a miss."""
     if chat_kind not in ACCOUNT_SUMMARY_KINDS:
         return None
@@ -447,7 +447,7 @@ def read_account_summary(root, *, account, sort, page, chat_kind="direct", previ
                 return None
         elif pin != current_pin:
             return None
-        rows = []
+        rows, names = [], {}
         if account in manifest["accounts"]:
             shard = _read(directory, _account_filename(account), key)
             if (
@@ -462,12 +462,25 @@ def read_account_summary(root, *, account, sort, page, chat_kind="direct", previ
             ):
                 return None
             rows = shard["rows"]
+            names = shard.get("group_names", {})
             if chat_kind != "all":
                 rows = [row for row in rows if row[5] == chat_kind]
-            if chat_kind in {"all", "group"}:
-                rows = snapshot._named_rows(
-                    None if previous else repository.path, rows, shard.get("group_names", {}),
-                )
+        adjusted, pending = set(), False
+        if not previous:
+            from ..wechat_list_timeline import reconcile_rows
+            from ..wechat_live_store import _path as live_path
+
+            # A current signed list is a better preview than the primary archive
+            # while the background reader verifies route and peer overlap.
+            pending = cache_only and (
+                live_path(repository.path).exists()
+                or repository.path.with_name("macos_recovery.sqlite3").exists()
+            )
+            if not pending:
+                rows, adjusted = reconcile_rows(repository, account, chat_kind, rows)
+        preview = previous or pending
+        if chat_kind in {"all", "group"}:
+            rows = snapshot._named_rows(None if preview else repository.path, rows, names)
         supplements = _group_supplements(
             repository, account, rows, manifest,
         ) if chat_kind == "group" else {}
@@ -476,9 +489,12 @@ def read_account_summary(root, *, account, sort, page, chat_kind="direct", previ
             rows = [row for row in rows if row[0] not in source_ids]
         result = _page(
             root, account, chat_kind, sort, page, rows, manifest,
-            {} if previous else _count_deltas(repository, rows), previous=previous,
+            {} if preview else _count_deltas(repository, [row for row in rows if row[0] not in adjusted]),
+            previous=preview,
             supplements=supplements,
         )
+        if pending:
+            result.messaging["timeline_pending"] = True
         if (
             account_summary_pin(root) == current_pin
             and snapshot._directory_identity(directory) == directory_state

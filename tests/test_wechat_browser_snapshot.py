@@ -1,6 +1,6 @@
 """Authenticated raw overviews survive reloads without reusing changed evidence.
 
-Code version: v1.2.6-codex.0
+Code version: v1.2.7-codex.0
 """
 
 from collections import OrderedDict
@@ -197,6 +197,60 @@ def test_optional_write_error_keeps_verified_memory_result(snapshot_store, monke
     assert _load(fixture) == first
     assert len(fixture.snapshot_calls) == 1
     assert not (_directory(fixture) / "conversations.snapshot").exists()
+
+
+@pytest.mark.parametrize("failure", ("write", "tamper"))
+def test_worker_recovers_account_summaries_from_verified_memory(snapshot_store, monkeypatch, failure):
+    from app.core.storage.wechat_summary_read import read_account_summary
+    from app.core.storage.wechat_summary_worker import WechatSummaryWorker
+
+    fixture = snapshot_store
+    with monkeypatch.context() as first_read:
+        if failure == "write":
+            def failed_write(*args, **kwargs):
+                raise OSError("Synthetic write failure")
+
+            first_read.setattr(snapshots, "_write_snapshot", failed_write)
+        expected = _load(fixture)
+    assert expected[0] is not None
+    path = _directory(fixture) / "conversations.snapshot"
+    if failure == "tamper":
+        path.write_bytes(path.read_bytes() + b"tampered")
+    else:
+        assert not path.exists()
+
+    worker = WechatSummaryWorker(fixture.store)
+    identity = _file_identity(worker.repository.path)
+    pin = snapshots._pin(worker.repository, identity)
+    monkeypatch.setattr(snapshots, "_build", lambda *_: pytest.fail("Rebuilt a current timeline"))
+    assert worker._prepare(identity, pin)
+    snapshots._SNAPSHOTS.clear()
+    assert _load(fixture) == expected
+    result = read_account_summary(fixture.store, account="account:" + fixtures.OWNER, sort="newest", page=1)
+    assert result.sessions[0].message_count == expected[1][0][6]
+
+
+def test_worker_cannot_republish_a_memory_snapshot_after_a_source_change(snapshot_store, monkeypatch):
+    from app.core.storage.wechat_summary_worker import WechatSummaryWorker
+
+    fixture = snapshot_store
+    assert _load(fixture)[0] is not None
+    path = _directory(fixture) / "conversations.snapshot"
+    path.unlink()
+    worker = WechatSummaryWorker(fixture.store)
+    identity = _file_identity(worker.repository.path)
+    pin = snapshots._pin(worker.repository, identity)
+    write = snapshots._write_snapshot
+
+    def drift(*args, **kwargs):
+        with closing(sqlite3.connect(fixture.registry)) as connection, connection:
+            connection.execute("CREATE TABLE replacement_registry_fixture (value TEXT)")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(snapshots, "_write_snapshot", drift)
+    assert not worker._prepare(identity, pin)
+    assert snapshots._pin(worker.repository, identity) != pin
+    assert not path.exists()
 
 
 def test_native_coverage_metadata_survives_disk_reload(snapshot_store, monkeypatch):

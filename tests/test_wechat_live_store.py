@@ -1,6 +1,6 @@
 """Exercise checkpoint atomicity and the normal timeline using synthetic accounts.
 
-Code version: v1.2.4-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from contextlib import closing
@@ -149,6 +149,8 @@ def test_archive_publication_deduplicates_and_preserves_live_link(event_store):
         store.publish(fixture.OWNER, "message/message_0.db", {"frame": 2}, [_event("Preserved")])
         result = repo.query(session=fixture.SESSION)
         live = next(row for row in result["messages"] if row["text"] == "Preserved")
+        account = "account:" + fixture.OWNER
+        assert repo.query(account=account)["message_count"] == result["count"]
         with closing(sqlite3.connect(repo.path)) as conn, conn:
             archived = dict(live)
             archived["id"] = hashlib.sha256(b"another-publication").hexdigest()
@@ -159,6 +161,7 @@ def test_archive_publication_deduplicates_and_preserves_live_link(event_store):
             conn.execute("UPDATE conversations SET message_count=message_count+1 WHERE id=?", (fixture.SESSION,))
         merged = repo.query(session=fixture.SESSION)
         assert [r["id"] for r in merged["messages"] if r["text"] == "Preserved"] == [archived["id"]]
+        assert repo.query(account=account)["message_count"] == merged["count"] == result["count"]
         link = message_source_location(event_store.store, live["id"])
         assert link["anchor_id"] == "wechat_message_" + archived["id"]
 
@@ -241,3 +244,94 @@ def test_discovered_group_events_retain_identity_through_legacy_route_repair(eve
         assert store.checkpoint(owner, "message/message_0.db") == {"frame": 1}
         with closing(sqlite3.connect(store.path)) as conn:
             assert conn.execute("SELECT count(*) FROM events WHERE conversation_id=''").fetchone()[0] == 2
+
+
+def test_live_group_rows_match_the_verified_detail_route_and_scope(event_store):
+    from app.core.wechat_archive import _identifier
+    from app.core.wechat_live_store import live_account_sessions, live_group_rows
+
+    owner = fixture.OWNER
+    account = "account:" + owner
+    peer = "12345@chatroom"
+    session = "wechat:" + _identifier(fixture.NATIVE, peer)
+    repo = event_store.repository
+    shard = "message/message_0.db"
+    first = dict(_event("First"), peer_id=peer, session_id="")
+    second = dict(_event("Second"), peer_id=peer, session_id=session)
+    second["message"].update(server_id="128", create_time=1800000030)
+    with closing(sqlite3.connect(repo.path)) as archive, closing(LiveStore(event_store.store)) as live:
+        assert live_group_rows(archive, repo.path, account) == []
+        live.publish(owner, shard, {"frame": 1}, [
+            second, first, dict(_event("Private"), session_id=""),
+            dict(_event("Wrong peer"), peer_id="54321@chatroom", session_id=session),
+            dict(_event("Wrong route"), peer_id=peer),
+        ])
+        live.publish("wxid_other", shard, {"frame": 1}, [
+            dict(_event("Foreign"), peer_id=peer, session_id=session),
+        ])
+        row, = live_group_rows(archive, repo.path, account)
+        assert row[:7] == [session, fixture.NATIVE, account, peer, peer, "group", 2]
+        pins = live_account_sessions(repo.path, account, peers={fixture.SESSION: fixture.PEER})
+        assert set(pins) == {session}
+        assert (pins[session].rows, pins[session].sequence) == (2, 2)
+        detail = repo.query(account=account, kind="group", session=session, strict_timeline=True)
+        assert detail["current"]["id"] == session
+        assert [message["text"] for message in detail["messages"]] == ["First", "Second"]
+        assert row[7:9] == [message["time_sort"] for message in detail["messages"]]
+        assert row[9:11] == [message["timestamp_value"] for message in detail["messages"]]
+        assert live_group_rows(archive, repo.path, account, existing=[session]) == []
+        assert live_group_rows(archive, repo.path, "account:wxid_other") == []
+        archive.execute("INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", row)
+        assert live_group_rows(archive, repo.path, account) == []
+        archive.rollback()
+        archive.execute("UPDATE partitions SET identity_status='Corroborated export ID' WHERE id=?", (fixture.NATIVE,))
+        assert live_group_rows(archive, repo.path, account) == []
+
+
+def test_live_account_revisions_follow_only_routed_events_and_late_file_evidence(event_store):
+    from dataclasses import replace
+
+    from app.core.wechat_live_store import live_account_revision, live_account_sessions
+
+    history = event_store.repository.path
+    account = "account:" + fixture.OWNER
+    shard = "message/message_0.db"
+    assert live_account_revision(history, account) == ()
+    assert live_account_sessions(history, account) == {}
+    with closing(LiveStore(event_store.store)) as live:
+        live.publish(fixture.OWNER, shard, {"frame": 1}, [
+            dict(_event("Unfiled"), session_id=""), _event("Routed"),
+        ])
+        revision = live_account_revision(history, account)
+        pin = session_read_pin(history, fixture.SESSION)
+        assert (pin.rows, pin.sequence) == (1, 2)
+        assert live_account_sessions(history, account) == {fixture.SESSION: pin}
+        assert revision == live_account_revision(history, "")
+        live.publish("wxid_other", shard, {"frame": 1}, [_event("Foreign")])
+        assert revision == live_account_revision(history, account)
+        assert revision != live_account_revision(history, "")
+        with closing(sqlite3.connect(live.path)) as db, db:
+            db.execute("INSERT INTO media_locators SELECT id,? FROM events WHERE sequence=3", ("a" * 32,))
+            db.execute(
+                "INSERT INTO retained_media SELECT id,account,'wrong','image',?,'.png',1 FROM events WHERE sequence=2",
+                ("a" * 64,),
+            )
+            db.commit()
+            assert revision == live_account_revision(history, account)
+            assert live_account_sessions(history, account) == {fixture.SESSION: pin}
+            db.execute("INSERT INTO media_locators SELECT id,? FROM events WHERE sequence=2", ("b" * 32,))
+            db.commit()
+            located = live_account_revision(history, account)
+            assert revision != located
+            assert live_account_sessions(history, account) == {fixture.SESSION: replace(pin, locator_revision=2)}
+            db.execute("UPDATE retained_media SET peer=?", (fixture.PEER,))
+            db.commit()
+            assert live_account_revision(history, account) != located
+            assert live_account_sessions(history, account) == {
+                fixture.SESSION: replace(pin, locator_revision=2, media_revision=1),
+            }
+            db.execute("DROP TABLE retained_media")
+            db.execute("DROP TABLE media_locators")
+            db.execute("DROP INDEX live_account_routes")
+            assert revision == live_account_revision(history, account)
+            assert live_account_sessions(history, account) == {fixture.SESSION: pin}

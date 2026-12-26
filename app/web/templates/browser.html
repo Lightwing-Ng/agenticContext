@@ -1,4 +1,4 @@
-<!-- Code version: v1.128.4-codex.0 -->
+<!-- Code version: v1.128.6-codex.0 -->
 {% from "_wechat_display_name.html" import display_name as wechat_display_name %}
 <!doctype html>
 <html lang="en-US">
@@ -32,7 +32,7 @@
     {% if wechat_key_guide %}
     <script defer src="{{ url_for('static', filename='wechat-key-guide.js', v='wechat-key-guide-v1.1.3-codex.0') }}"></script>
     {% endif %}
-    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.5.2-codex.0') }}"></script>
+    <script defer src="{{ url_for('static', filename='wechat-browser-read.js', v='wechat-browser-read-v1.5.3-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='wechat-contact-navigation.js', v='wechat-contact-navigation-v1.1.2-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='disclosure-motion.js', v='disclosure-motion-v1.3.0-codex.0') }}"></script>
     <script defer src="{{ url_for('static', filename='browser-messaging.js', v='browser-messaging-v1.22.1-codex.0') }}"></script>
@@ -58,7 +58,7 @@
 {% set is_wechat_text = filters.view == "text" and filters.source == "wechat" %}
 {% set wechat_primary_only = is_wechat_text and text_page.messaging and text_page.messaging.primary_archive_only|default(false) %}
 {% set wechat_account_search = is_wechat_text and filters.account and filters.q and not filters.session %}
-{% set reconnecting_view = (filters.session or wechat_account_search or (wechat_read_account_preview and not wechat_primary_only)) and wechat_read_job and wechat_read_job.reason|default('') == 'source_generation_changed' %}
+{% set reconnecting_view = (filters.session or wechat_account_search or wechat_read_account_preview) and wechat_read_job and wechat_read_job.reason|default('') == 'source_generation_changed' %}
 {% set wechat_read_loading = is_wechat_text and wechat_read_job and (wechat_read_job.state != "failed" or reconnecting_view) and wechat_read_job.status_url %}
 {% set is_text_session_shell = filters.view == "text" and (text_page.session_detail or (is_wechat_text and wechat_read_job and filters.session)) %}
 {% set wechat_account_refresh_id = wechat_account_refresh_id|default('') %}
