@@ -5,7 +5,7 @@ refresh service without reaching for a browser or Agent. Serialization of one st
 public shape lives here too, so a template global and a JSON response cannot drift.
 """
 
-# Code version: v1.31.2-codex.0
+# Code version: v1.32.0-codex.0
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ from app.web.presentation import (
 
 
 LOCAL_RESOURCES_BLUEPRINT_NAME = "local_resources"
-_ACCOUNT_SUMMARY_WAIT_SECONDS = 1_800
+_ACCOUNT_SUMMARY_WAIT_SECONDS = 2
 _WECHAT_CONTACT_ID = re.compile(r"wechat:contact:[0-9a-f]{64}")
 
 _PROMPT_PUBLIC_ERRORS = (
@@ -268,10 +268,10 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             return jsonify({"error": message}), 503
         return Response(message, status=503, mimetype="text/plain")
 
-    def scoped_page(parameters, *, previous=False):
+    def scoped_page(parameters, *, previous=False, cache_only=False):
         return read_account_summary(
             root, account=parameters["account"], sort=parameters["sort"], page=parameters["page"],
-            chat_kind=parameters["chat_kind"], previous=previous,
+            chat_kind=parameters["chat_kind"], previous=previous, cache_only=cache_only,
         )
 
     def primary_scoped_page(parameters):
@@ -284,6 +284,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
         worker = app.extensions[WECHAT_SUMMARY_EXTENSION]
         initial_pin = account_summary_pin(root)
         deadline = time.monotonic() + _ACCOUNT_SUMMARY_WAIT_SECONDS
+        rechecked = False
         while True:
             page = scoped_page(parameters)
             if page is not None:
@@ -292,12 +293,17 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
             if account_summary_pin(root) != initial_pin:
                 raise WechatReadSourceChanged
             if state in {"failed", "stopped"} or time.monotonic() >= deadline:
-                if scoped_page(parameters, previous=True) is None:
-                    break
+                signed = scoped_page(parameters, previous=True)
                 if state in {"failed", "stopped"}:
+                    if signed is None:
+                        break
                     # The route keeps the authenticated preview visible with its retry control.
                     raise ValueError("The verified account summary could not be refreshed.")
-                # Keep the same pending read while a large additive publication is validated.
+                if signed is None or rechecked:
+                    # An account can be independently verified while other
+                    # accounts are still waiting for global publication.
+                    return app.extensions[WECHAT_READ_EXTENSION].verified_account_page(parameters)
+                rechecked = True
                 worker.wake(recheck=True)
                 deadline = time.monotonic() + _ACCOUNT_SUMMARY_WAIT_SECONDS
         page = primary_scoped_page(parameters)
@@ -308,7 +314,10 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
     app.extensions[WECHAT_DIRECT_READ_EXTENSION] = WechatBrowserReadService(
         root, loader=await_scoped_page, validator=lambda _: None,
         pin=partial(account_summary_page_pin, root),
-        source_change_verified=lambda p: scoped_page(p) is not None or scoped_page(p, previous=True) is not None,
+        source_change_verified=lambda p: (
+            scoped_page(p, cache_only=True) is not None or scoped_page(p, previous=True) is not None
+            or primary_scoped_page(p) is not None
+        ),
     )
     register_wechat_read_routes(blueprint)
     from app.web.wechat_group_roster_routes import register_wechat_group_roster_routes
@@ -636,11 +645,14 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                     # Archives without an identity registry retain the existing read path.
                     and summary_worker.repository.path.with_name("contacts.sqlite3").exists()
                 )
+                signed_preview = None
                 try:
-                    text_page = scoped_page(parameters) if scoped else None
+                    text_page = scoped_page(parameters, cache_only=True) if scoped else None
+                    if text_page is not None and text_page.messaging.get("timeline_pending"):
+                        signed_preview, text_page = text_page, None
                     if text_page is None:
                         extension = WECHAT_DIRECT_READ_EXTENSION if scoped else WECHAT_READ_EXTENSION
-                        if scoped:
+                        if scoped and signed_preview is None:
                             summary_worker.wake(recheck=True)
                         if filters["session"] and is_loopback_address(request.remote_addr):
                             token = request.args.get("live_after", "")
@@ -687,7 +699,7 @@ def register_local_resource_routes(app: Flask, context: LocalResourceRouteContex
                     if account_search:
                         preview = primary_scoped_page(parameters)
                     elif scoped:
-                        preview = scoped_page(parameters, previous=True)
+                        preview = signed_preview or scoped_page(parameters, previous=True)
                         if preview is None:
                             primary_preview = primary_scoped_page(parameters)
                             if primary_preview is not None and primary_preview.sessions:

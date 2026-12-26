@@ -1,6 +1,6 @@
 """Prepare exact WeChat conversation summaries outside document requests."""
 
-# Code version: v1.1.0-codex.0
+# Code version: v1.1.1-codex.0
 
 from contextlib import closing
 import logging
@@ -184,6 +184,14 @@ class WechatSummaryWorker:
             except Exception:
                 # Source exceptions can contain private paths or message diagnostics.
                 _LOGGER.debug("Could not prepare the saved WeChat conversation summaries.")
+            # A replacement can interrupt a long validation. Keep readers waiting
+            # for the new publication instead of reporting a failed archive.
+            try:
+                if _pin(self.repository, _file_identity(self.repository.path)) != pin:
+                    delay = 0.0
+                    continue
+            except (OSError, ValueError, TypeError):
+                pass
             failures = min(failures + 1, 6) if pin == failed else 1
             failed = pin
             retry_after = time.monotonic() + min(

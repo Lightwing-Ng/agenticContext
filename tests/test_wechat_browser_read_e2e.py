@@ -1,10 +1,11 @@
 """Pending saved views retain honest content and bounded document navigation.
 
-Code version: v1.10.2-codex.0
+Code version: v1.10.4-codex.0
 """
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import sqlite3
@@ -19,7 +20,7 @@ from werkzeug.serving import make_server
 
 from app.core.config import CrawlConfig
 from app.core.wechat_mac_refresh import WechatMacRefreshService
-from app.core.wechat_archive import import_wechat_archive, wechat_archive_path
+from app.core.wechat_archive import _identifier, import_wechat_archive, wechat_archive_path
 from app.core.wechat_contacts import contact_registry_path, initialize_contact_registry
 from app.web import local_resource_routes
 from app.web.app import create_app
@@ -62,9 +63,13 @@ class ControlledRead:
 
 @pytest.fixture
 def read_server(tmp_path, monkeypatch, request):
-    archive = make_archive(tmp_path / "archive", repeated=getattr(request, "param", 6))
     store = tmp_path / "store"
-    import_wechat_archive(archive, store)
+    scenario = getattr(request, "param", 6)
+    if callable(scenario):
+        scenario(store)
+    else:
+        archive = make_archive(tmp_path / "archive", repeated=scenario)
+        import_wechat_archive(archive, store)
     history = wechat_archive_path(store)
     registry = contact_registry_path(store)
     with sqlite3.connect(registry) as connection:
@@ -336,6 +341,76 @@ def _finish_pending_read(page, fixture):
     with page.expect_navigation(wait_until="domcontentloaded"), page.expect_request(_STATUS_PATTERN):
         _advance_to_next_poll(page)
     expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+
+
+def _live_group_archive(store):
+    from app.core.wechat_live_store import LiveStore
+    from tests import test_wechat_group_names as rooms
+    from tests.test_wechat_account_summary import _live_rename
+    from tests.test_wechat_reconcile import merge, source
+
+    primary = source()
+    owner = primary["source_account_id"]
+    merge(store, [primary], [
+        rooms._record(primary, 3, "Earlier", title="Old name", system=False),
+        rooms._record(primary, 5, "Later", peer=rooms.OTHER_ROOM, title="Other room", system=False),
+    ])
+    existing = "wechat:" + _identifier(primary["source_id"], rooms.ROOM)
+    with closing(LiveStore(store)) as live:
+        assert live.publish(owner, "message/message_0.db", {"frame": 1}, [
+            _live_rename(existing, 1_800_000_000, title="Updated room"),
+            _live_rename("", 1_800_000_010, peer="456789@chatroom", title="New room"),
+        ]) == 2
+
+
+@pytest.mark.parametrize("read_server", [_live_group_archive], indirect=True)
+@pytest.mark.parametrize("width,title,count", [(852, "Updated room", 2), (1280, "New room", 1)])
+def test_slow_global_summary_replaces_primary_preview_with_current_groups(
+    disposable_browser, read_server, monkeypatch, width, title, count,
+):
+    from app.web.wechat_read_routes import WECHAT_READ_EXTENSION, WECHAT_SUMMARY_EXTENSION
+
+    app = read_server.application
+    worker = app.extensions[WECHAT_SUMMARY_EXTENSION]
+    monkeypatch.setattr(type(worker), "active", property(lambda _: True))
+    monkeypatch.setattr(worker, "wait_for_publication", lambda: "running")
+    monkeypatch.setattr(local_resource_routes, "_ACCOUNT_SUMMARY_WAIT_SECONDS", 0)
+    monkeypatch.setattr(app.extensions[WECHAT_READ_EXTENSION], "_pin_override", None)
+    url = read_server.url + "/browser?" + urlencode({
+        "view": "text", "source": "wechat", "account": "account:wxid_account_a",
+        "chat_kind": "all", "sort": "newest", "page": 1,
+    })
+    context = disposable_browser.new_context(viewport={"width": width, "height": 789}, reduced_motion="reduce")
+    try:
+        page = context.new_page()
+        page.goto(url)
+        primary = page.locator("[data-wechat-primary-archive-only]")
+        rows = page.locator("tr[data-chat-session-id]")
+        titles = rows.locator(".browser-session-table-title")
+        counts = rows.locator("td:last-child")
+        expect(primary).to_be_visible()
+        expect(titles).to_have_text(["Other room", "Old name"])
+        expect(counts).to_have_text(["1", "1"])
+        read_server.controlled.release_all()
+        expect(titles).to_have_text(["New room", "Updated room", "Other room"], timeout=10_000)
+        expect(counts).to_have_text(["1", "2", "1"])
+        expect(primary).to_have_count(0)
+        expect(page.locator("[data-wechat-read-pending]")).to_have_count(0)
+        messages = page.locator(".metric-card").filter(has_text="Messages").locator("strong")
+        expect(messages).to_have_attribute("data-numeric-display-value", "4")
+        assert page.url == url
+        page.wait_for_load_state("load")
+        guide = page.get_by_role("dialog", name="Set up WeChat keys", exact=True)
+        if guide.is_visible():
+            guide.get_by_role("button", name="Close key setup", exact=True).click()
+            expect(guide).to_be_hidden()
+        page.get_by_role("link", name=title, exact=True).click()
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible(timeout=10_000)
+        expect(messages).to_have_attribute("data-numeric-display-value", str(count))
+        expect(page.locator("[data-chat-message-id]")).to_have_count(count)
+    finally:
+        read_server.controlled.release_all()
+        context.close()
 
 
 def test_signed_overview_follows_republication_while_its_account_refresh_remains_open(

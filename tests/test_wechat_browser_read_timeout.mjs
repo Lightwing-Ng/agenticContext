@@ -1,4 +1,4 @@
-/* Code version: v1.6.2-codex.0 */
+/* Code version: v1.6.3-codex.0 */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -257,7 +257,7 @@ test("a changed task identity still hides the earlier account navigation", async
 });
 
 
-test("a signed account preview keeps polling a healthy long rebuild", async () => {
+async function checkLongRebuild(primaryPreview) {
     let reads = 0;
     const page = fixture("running", async () => ({
         ok: true,
@@ -265,7 +265,7 @@ test("a signed account preview keeps polling a healthy long rebuild", async () =
             task_id: "synthetic-task", generation: 1,
             state: ++reads > 1_800 ? "succeeded" : "running",
         }),
-    }), { preview: true, accountPreview: true });
+    }), { preview: true, accountPreview: true, primaryPreview });
     for (let attempt = 0; attempt < 1_800; attempt++) {
         await flush();
         assert.equal(page.root.dataset.state, "running");
@@ -274,21 +274,23 @@ test("a signed account preview keeps polling a healthy long rebuild", async () =
     await flush();
     assert.ok(page.previewNodes.every(node => !node.hidden));
     assert.equal(page.reloads(), 1);
-});
+}
 
-test("a signed overview subscribes to its new source without reloading an open account refresh", async () => {
+async function checkAccountReplacement(primaryPreview) {
     const next = "replacement-identifier-0123456789";
     const nextUrl = "/api/browser/wechat/read/" + next;
     const calls = [];
-    const page = fixture("running", async (url, { method }) => {
+    const fetch = async (url, { method }) => {
         calls.push(method);
         const snapshot = method === "POST" ? {
-            task_id: next, generation: 1, state: "running", status_url: nextUrl, retry_url: nextUrl,
+            task_id: next, generation: 2, state: "running", status_url: nextUrl, retry_url: nextUrl,
         } : url.endsWith(next) ? {
-            task_id: next, generation: 1, state: "succeeded",
+            task_id: next, generation: 2, state: "succeeded",
         } : { task_id: "synthetic-task", generation: 1, state: "failed", reason: "source_generation_changed" };
         return { ok: true, json: async () => snapshot };
-    }, { preview: true, accountPreview: true, accountRefreshing: true });
+    };
+    const options = { preview: true, accountPreview: true, primaryPreview };
+    const page = fixture("running", fetch, { ...options, accountRefreshing: true });
     await flush();
     assert.deepEqual(calls, ["GET", "POST"]);
     assert.equal(page.root.dataset.taskId, next);
@@ -300,20 +302,51 @@ test("a signed overview subscribes to its new source without reloading an open a
     assert.equal(page.reloads(), 0);
     page.settleAccountRefresh();
     assert.equal(page.reloads(), 1);
-});
+    if (primaryPreview) {
+        const again = fixture("running", fetch, { ...options, historyState: page.history.state });
+        await flush();
+        assert.deepEqual(calls, ["GET", "POST", "GET", "GET"]);
+        assert.equal(again.reloads(), 0);
+        assert.ok(!again.retry.hidden && again.previewNodes.every(node => !node.hidden));
+    }
+}
 
-test("an actual failure or a primary-only preview does not subscribe to another task", async () => {
-    for (const [reason, primaryPreview] of [[undefined, false], ["source_generation_changed", true]]) {
+for (const primary of [false, true]) {
+    const name = primary ? "primary" : "signed";
+    test(`a ${name} account preview keeps polling a healthy long rebuild`, () => checkLongRebuild(primary));
+    test(`a ${name} preview follows a replacement and defers reload until refresh settles`,
+        () => checkAccountReplacement(primary));
+}
+
+test("an actual failure does not subscribe to another task", async () => {
+    for (const primaryPreview of [false, true]) {
         const calls = [];
         const page = fixture("running", async (_url, { method }) => {
             calls.push(method);
-            return { ok: true, json: async () => ({ task_id: "synthetic-task", generation: 1, state: "failed", reason }) };
+            return { ok: true, json: async () => ({ task_id: "synthetic-task", generation: 1, state: "failed" }) };
         }, { preview: true, accountPreview: true, primaryPreview });
         await flush();
         assert.deepEqual(calls, ["GET"]);
         assert.equal(page.root.dataset.state, "failed");
         assert.ok(!page.retry.hidden && page.previewNodes.every(n => !n.hidden));
     }
+});
+
+test("a primary preview keeps Retry available when a replacement URL names the wrong task", async () => {
+    const methods = [];
+    const page = fixture("running", async (url, { method }) => {
+        methods.push(method);
+        return { ok: true, json: async () => method === "POST" ? {
+            task_id: "different-identifier-0123456789", generation: 1, state: "running",
+            status_url: url, retry_url: url,
+        } : { task_id: "synthetic-task", generation: 1, state: "failed", reason: "source_generation_changed" } };
+    }, { preview: true, accountPreview: true, primaryPreview: true });
+    await flush();
+    assert.deepEqual(methods, ["GET", "POST"]);
+    assert.equal(page.root.dataset.state, "failed");
+    assert.ok(!page.retry.hidden && page.previewNodes.every(node => !node.hidden));
+    assert.equal(page.reloads(), 0);
+    assert.equal(page.waits.length, 0);
 });
 
 test("an initially failed conversation checks its reason and cannot loop across reloads", async () => {

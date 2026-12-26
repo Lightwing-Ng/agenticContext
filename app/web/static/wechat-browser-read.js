@@ -1,4 +1,4 @@
-/* Code version: v1.5.2-codex.0 */
+/* Code version: v1.5.3-codex.0 */
 
 (function initializeWechatReadPage() {
     "use strict";
@@ -24,7 +24,8 @@
     const accountSearch = root.dataset.wechatAccountSearch === "true";
     const conversation = Boolean(root.closest(".browser-wechat-session"));
     // A replacement may itself become stale before the matching document reloads.
-    let canFollowOnce = accountSearch || (conversation && window.history.state?.[guardKey]?.url !== originalUrl);
+    let canFollowOnce = accountSearch || ((conversation || keepAccountPreview)
+        && window.history.state?.[guardKey]?.url !== originalUrl);
     let stopped = false;
     let reads = 0;
     let statusUrl = root.dataset.statusUrl;
@@ -152,7 +153,7 @@
         const run = ++pollRun;
         let outageStart;
         while (!stopped && run === pollRun && window.location.href === originalUrl
-            && (signedAccountPreview || accountSearch || reads < 1_800)) {
+            && (keepAccountPreview || accountSearch || reads < 1_800)) {
             reads += 1;
             try {
                 const { status, ok, snapshot } = await requestTask(statusUrl);
