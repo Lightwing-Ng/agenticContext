@@ -1,6 +1,6 @@
 """Disposable-browser E2E coverage for the responsive sidebar and language boundaries.
 
-Code version: v1.58.12-codex.0
+Code version: v1.58.13-codex.0
 """
 
 from __future__ import annotations
@@ -453,6 +453,18 @@ def _wait_for_responsive_layout(page: Page) -> None:
     page.evaluate(
         "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
     )
+
+
+def _set_overlay_sidebar(page: Page, *, opened: bool) -> None:
+    """Use the real toggle before moving between drawer and workspace controls."""
+    if not page.evaluate('CACHELIKES_RESPONSIVE.media("sidebarOverlayMax").matches'):
+        return
+    toggle = page.locator("#sidebar_toggle")
+    state = str(opened).lower()
+    if toggle.get_attribute("aria-expanded") != state:
+        toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", state)
+    expect(page.locator(".app-shell > .workspace")).to_have_js_property("inert", opened)
 
 
 def _assert_hidden_backdrop(page: Page) -> None:
@@ -12431,18 +12443,21 @@ def test_text_source_selection_survives_global_search_form_submission(
             re.compile(r"[?&]source=gemini(?:&|$)"),
             wait_until="domcontentloaded",
         )
+        _set_overlay_sidebar(page, opened=False)
         page.locator("#browser_search_input").fill("timestamp")
         page.locator("#browser_search_input").press("Enter")
         page.wait_for_url(
             re.compile(r"(?=.*[?&]source=gemini(?:&|$))(?=.*[?&]q=timestamp(?:&|$))"),
             wait_until="domcontentloaded",
         )
+        _set_overlay_sidebar(page, opened=True)
         page.locator("[data-browser-source-filter-trigger]").click()
         page.locator('[data-browser-source-filter-option="chatgpt"]').click()
         page.wait_for_url(
             re.compile(r"[?&]source=chatgpt(?:&|$)"),
             wait_until="domcontentloaded",
         )
+        _set_overlay_sidebar(page, opened=False)
         expect(page.get_by_label("Cached messages", exact=True)).to_contain_text("timestamp layout")
     finally:
         context.close()

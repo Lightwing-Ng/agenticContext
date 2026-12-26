@@ -1,4 +1,4 @@
-/* Code version: v2.162.8-codex.0 */
+/* Code version: v2.162.9-codex.0 */
 /*
  * Standalone faces are extracted from the approved TTC by scripts/build_web_fonts.py.
  * Collection URL fragments are not reliable face selectors in Chromium.
@@ -314,6 +314,7 @@
     );
     --sidebar-toggle-top: var(--page-edge-pad);
     --sidebar-toggle-left: var(--page-edge-pad);
+    --workspace-toggle-inline-start: var(--sidebar-toggle-left);
     --sidebar-toggle-center-offset: calc(var(--layout-global-anchor-top) + (var(--settings-round-icon-button-size) / 2));
     --workspace-mobile-collapsed-offset: calc(var(--sidebar-toggle-center-offset) - var(--layout-page-inset-top));
     --sidebar-bottom-pad: 96px;
@@ -3873,6 +3874,8 @@ html.sidebar-memory-collapsed .app-shell ~ .sidebar-dock {
 
 @media (max-width: 560px) {
     .page {
+        /* Keep controls on the global rail even when compact content uses less padding. */
+        --workspace-toggle-inline-start: calc(var(--layout-global-anchor-left) - var(--page-compact-edge-pad));
         padding: var(--page-compact-edge-pad);
     }
 
@@ -6739,7 +6742,9 @@ html.sidebar-memory-collapsed .app-shell .sidebar {
         --settings-round-icon-button-size: var(--circular-icon-button-size);
         --workspace-title-rail-control-height: var(--settings-round-icon-button-size);
         --workspace-title-rail-height: calc(var(--workspace-title-rail-pad-block-start) + var(--workspace-title-rail-control-height));
-        --workspace-title-rail-collapsed-pad-inline-start: calc(var(--settings-round-icon-button-size) + 22px);
+        --workspace-title-rail-collapsed-pad-inline-start: calc(
+            var(--workspace-toggle-inline-start) + var(--settings-round-icon-button-size) + var(--layout-grid-gutter)
+        );
         --layout-global-action-inline-size: var(--settings-round-icon-button-size);
         --layout-sidebar-overlay-inline-size: min(
             var(--sidebar-width),

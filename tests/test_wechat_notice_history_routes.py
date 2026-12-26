@@ -1,6 +1,6 @@
 """Exercise on-demand notice navigation with synthetic archive records.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from html import unescape
@@ -15,6 +15,7 @@ from app.core.wechat_history_browser import query_wechat_history
 from app.web.app import create_app
 from tests.test_wechat_group_names import ROOM, _record
 from tests.test_wechat_reconcile import merge, source
+from tests.wechat_browser_markup import get_verified_browser_page
 
 
 @pytest.fixture
@@ -51,7 +52,7 @@ def test_group_transcript_keeps_notices_inline_and_notice_routes_open_on_demand(
     monkeypatch.setattr(notices, "notice_history", observe)
     assert len(sessions) == 2
     for session in sessions:
-        response = client.get("/browser", query_string={
+        response = get_verified_browser_page(client, "/browser", query_string={
             "view": "text", "source": "wechat", "session_view": "1", "session": session.stable_id,
             "account": account, "chat_kind": session.messaging["kind"],
         })

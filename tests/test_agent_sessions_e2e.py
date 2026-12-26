@@ -1,4 +1,4 @@
-"""Session switching, capacity, and selected controls. Code version: v1.37.9-codex.0."""
+"""Session switching, capacity, and selected controls. Code version: v1.37.10-codex.0."""
 
 import json
 import re
@@ -1481,7 +1481,9 @@ def test_tunnel_project_folder_picker_selects_or_registers_chosen_roots(
         prompt = page.locator("[data-agent-tunnel-kickoff]")
         _assert_exact_project_kickoff(prompt, "alpha", alpha["identity"], 1)
         task = "Preserve this task while I choose a folder."
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill(prompt.input_value().replace("[describe your task].", task))
+        fixtures._set_overlay_sidebar(page, opened=True)
         project_path.fill(str(unregistered_root))
         page.locator('[data-agent-connection-mode][value="tunnel"]').dispatch_event("change")
         expect(project_path).to_have_value(str(unregistered_root))
@@ -5288,10 +5290,12 @@ def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_serv
         page.locator('.agent-session-mode-combobox [data-agent-combobox-option="new"]').click()
         expect(page.locator("[data-agent-session-capacity]")).to_have_text("2")
         expect(page.locator("#agent_response_output")).to_be_hidden()
+        fixtures._set_overlay_sidebar(page, opened=False)
         ask = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(ask).to_be_disabled()
         prompt = page.locator("#agent_prompt_input")
         prompt.fill("A separate draft")
+        fixtures._set_overlay_sidebar(page, opened=True)
         page.locator("[data-execution-session-id=second]").click()
         expect(page.locator("#agent_response_question")).to_have_text("Prompt second")
         page.locator('.agent-session-mode-combobox [data-agent-combobox-trigger]').click()
@@ -5310,6 +5314,7 @@ def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_serv
         assert geometry["scroll"] <= geometry["width"] + 1
         page.locator('.agent-session-mode-combobox [data-agent-combobox-trigger]').click()
         page.locator('.agent-session-mode-combobox [data-agent-combobox-option="new"]').click()
+        fixtures._set_overlay_sidebar(page, opened=False)
         expect(ask).to_be_enabled()
         assert not errors
     finally:
@@ -5477,6 +5482,7 @@ def test_new_session_explains_workspace_block_and_keeps_draft_until_unblocked(
         )
         page.locator("[data-agent-new-session]").click()
 
+        fixtures._set_overlay_sidebar(page, opened=False)
         status_copy = page.locator("#agent_response_status")
         ask = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(status_copy).to_have_attribute("data-status", "loading")
@@ -5745,7 +5751,9 @@ def test_new_session_inherits_selected_project_without_stopping_existing_task(
         expect(page.locator("#agent_response_question")).to_have_text(selected_agent["prompt"])
 
         prompt = page.locator("#agent_prompt_input")
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill("Start a separate task in the same project.")
+        fixtures._set_overlay_sidebar(page, opened=True)
         new_session = page.locator("[data-agent-new-session]")
         expect(new_session).to_have_class("secondary-button agent-new-session-button")
         placement = new_session.evaluate("""button => {
@@ -5786,9 +5794,8 @@ def test_new_session_inherits_selected_project_without_stopping_existing_task(
         expect(prompt).to_have_value("Start a separate task in the same project.")
         new_session.click()
         expect(prompt).to_have_value("")
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill("Start the inherited project task.")
-        if width < 900:
-            page.locator("#sidebar_toggle").click()
 
         ask_button = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(ask_button).to_be_enabled()
