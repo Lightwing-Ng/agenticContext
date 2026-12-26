@@ -1,4 +1,4 @@
-"""Concurrent session admission and independent lifecycle checks. Code version: v1.6.8-codex.0."""
+"""Concurrent session admission and independent lifecycle checks. Code version: v1.6.9-codex.0."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -301,6 +301,138 @@ def test_completed_sessions_restore_as_independent_metadata(sessions):
             restored.get("../escape")
     finally:
         restored.stop_at_exit()
+
+
+@pytest.fixture
+def agent_control_api(tmp_path, monkeypatch):
+    from app.web.app import create_app
+
+    monkeypatch.setattr("app.core.computer_use_agent._start_macos_idle_sleep_assertion", lambda: None)
+    monkeypatch.setattr("app.core.agent.session_pool.is_windows_host", lambda: False)
+    monkeypatch.setattr("app.core.agent.session_pool.is_macos_host", lambda: False)
+    app = create_app(
+        tmp_path / "store",
+        computer_use_settings_path=tmp_path / "settings.json",
+        computer_use_runtime_root=tmp_path / "runtime",
+    )
+    app.config["TESTING"] = True
+    pool = app.extensions["agent_session_pool"]
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    workers = {}
+    opened = []
+
+    def runner(**turn):
+        turn["update"](phase="running", conversation_url="https://chatgpt.com/c/overlay")
+        workers[turn["prompt"]] = turn
+        while not turn["should_stop"]():
+            time.sleep(0.01)
+        return "", "", 0, False
+
+    def open_browser(platform, browser, url, **kwargs):
+        opened.append((platform, browser, url))
+        return {"opened": True}
+
+    pool.get()._runner = runner
+    monkeypatch.setattr("app.web.agent_routes.open_agent_in_browser", open_browser)
+    headers = {
+        "X-CacheLikes-Agent-Session": "new",
+        "X-CacheLikes-Agent-Browser": "edge",
+        "X-CacheLikes-Agent-Platform": "chatgpt",
+        "X-CacheLikes-Agent-Workspace": str(workspace),
+    }
+    try:
+        yield app.test_client(), headers, pool, workspace, workers, opened
+    finally:
+        app.extensions["runtime_shutdown"]()
+
+
+def test_new_overlay_resume_doctor_and_open_follow_human_verification_worker(agent_control_api):
+    client, headers, pool, workspace, workers, opened = agent_control_api
+    session_id = start(pool, workspace, "first")
+    wait_until(lambda: "first" in workers)
+    turn = workers["first"]
+    agent = client.get("/api/agent/status", headers=headers).json["agent"]
+    target = {key: agent[key] for key in ("stop_target_session_id", "stop_target_run_id")}
+    assert target["stop_target_session_id"] == session_id
+    assert client.get("/api/agent/doctor", headers=headers, query_string=target).json["phase"] == "running"
+    response = client.post("/api/agent/open-conversation", headers=headers, json=target)
+    assert response.status_code == 200
+    assert opened == [("chatgpt", "edge", "https://chatgpt.com/c/overlay")]
+
+    turn["update"](phase="paused", paused=True, pause_reason="Human verification is required.")
+    doctor = client.get("/api/agent/doctor", headers=headers, query_string=target).json
+    assert doctor["run_id"] == agent["run_id"]
+    assert any(action["id"] == "resume" and action["enabled"] for action in doctor["actions"])
+    for path in ("resume", "doctor/recover"):
+        body = {**target, "action": "resume"} if path == "doctor/recover" else target
+        response = client.post(f"/api/agent/{path}", headers=headers, json=body)
+        assert response.status_code == 200
+        assert turn["should_resume"]()
+        assert response.json["agent"]["session_id"] == session_id
+        assert response.json["agent"]["stop_target_run_id"] == agent["run_id"]
+        if path == "doctor/recover":
+            assert response.json["doctor"]["run_id"] == agent["run_id"]
+        else:
+            assert response.json["resume_requested"]
+    assert not pool.get().snapshot()["run_id"]
+
+
+def test_new_overlay_rejects_stale_foreign_and_ambiguous_doctor_targets(agent_control_api):
+    client, headers, pool, workspace, workers, opened = agent_control_api
+    session_id = start(pool, workspace, "first")
+    wait_until(lambda: "first" in workers)
+    turn = workers["first"]
+    turn["update"](phase="paused", paused=True, pause_reason="Human verification is required.")
+    target = {
+        "stop_target_session_id": session_id,
+        "stop_target_run_id": pool.get(session_id).snapshot()["run_id"],
+    }
+
+    def assert_refused(body, route_headers=headers):
+        responses = [
+            client.get("/api/agent/doctor", headers=route_headers, query_string=body),
+            client.post("/api/agent/resume", headers=route_headers, json=body),
+            client.post("/api/agent/doctor/recover", headers=route_headers, json={**body, "action": "resume"}),
+            client.post("/api/agent/open-conversation", headers=route_headers, json=body),
+        ]
+        for response in responses:
+            assert response.status_code == 409
+            assert response.json["code"] == "stale_agent_target"
+        assert not turn["should_resume"]()
+        assert not opened
+
+    assert_refused({})
+    assert_refused({**target, "stop_target_session_id": "primary"})
+    assert_refused({**target, "stop_target_run_id": "run-" + "0" * 32})
+    other = sibling_workspace(workspace, "other")
+    assert_refused(target, {**headers, "X-CacheLikes-Agent-Workspace": str(other)})
+    assert_refused(target, {
+        **headers, "X-CacheLikes-Agent-Browser": "unsupported",
+        "X-CacheLikes-Agent-Workspace": str(other),
+    })
+    start(pool, other, "second")
+    assert_refused(target)
+
+
+def test_new_overlay_resume_rejects_malformed_control_bodies(agent_control_api):
+    client, headers, *_ = agent_control_api
+    for path in ("resume", "doctor/recover", "open-conversation"):
+        response = client.post(f"/api/agent/{path}", headers=headers, json=["invalid"])
+        assert response.status_code == 409
+        assert response.json["code"] == "stale_agent_target"
+
+
+def test_unknown_agent_session_controls_return_json(agent_control_api):
+    client, headers, *_ = agent_control_api
+    headers["X-CacheLikes-Agent-Session"] = "f" * 32
+    for path in ("status", "doctor", "doctor/recover", "resume", "open-conversation"):
+        method = client.get if path in ("status", "doctor") else client.post
+        response = method(f"/api/agent/{path}", headers=headers)
+        assert response.status_code == 404
+        assert response.is_json
+        assert response.json["code"] == "unknown_agent_session"
+        assert response.json["error"]
 
 
 def test_api_targets_only_selected_session_and_rejects_unknown(tmp_path, monkeypatch):

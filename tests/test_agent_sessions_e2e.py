@@ -1,4 +1,4 @@
-"""Session switching, capacity, and selected controls. Code version: v1.37.9-codex.0."""
+"""Session switching, capacity, and selected controls. Code version: v1.37.10-codex.0."""
 
 import json
 import re
@@ -5210,6 +5210,102 @@ def test_grok_response_renders_native_markdown_without_provider_markup_leaks(
 
 
 @pytest.mark.parametrize("width", [1138, 390])
+def test_new_overlay_resume_and_doctor_target_the_displayed_run(
+    disposable_browser, sidebar_server_url, width,
+):
+    context = disposable_browser.new_context(viewport={"width": width, "height": 959})
+    page = context.new_page()
+    base = fixtures._finished_chatgpt_agent_payload()
+    agent = base["agent"]
+    session_id = "a" * 32
+    run_id = "run-" + "b" * 32
+    target = {"stop_target_session_id": session_id, "stop_target_run_id": run_id}
+    agent.update(
+        session_id=session_id, run_id=run_id, running=True, paused=True, phase="paused",
+        pause_reason="Human verification is required.", prompt="Paused task", **target,
+    )
+    base.update(sessions=[dict(agent)], active_count=1, can_start=False)
+    doctor = {
+        "run_id": run_id, "status": "attention", "summary": "Paused task",
+        "actions": [{"id": "resume", "label": "Resume current turn", "enabled": True}],
+    }
+    calls = []
+
+    def control(route):
+        request = route.request
+        url = urlsplit(request.url)
+        name = url.path.removeprefix("/api/agent/")
+        data = (
+            {key: values[0] for key, values in parse_qs(url.query).items()}
+            if name == "doctor" else request.post_data_json
+        )
+        calls.append((name, request.headers, data))
+        if name == "doctor":
+            route.fulfill(json=doctor)
+        elif name == "open-conversation":
+            route.fulfill(status=404, content_type="text/html", body="<html>Not Found</html>")
+        else:
+            route.fulfill(json={"agent": agent, "runtime": base["runtime"], "doctor": doctor})
+
+    # After Doctor opens, keep polling from overwriting the transient HTTP error.
+    page.route("**/api/agent/status", lambda route: route.fulfill(json={} if calls else base))
+    page.route(re.compile(r"/api/agent/(?:doctor|resume|open-conversation)"), control)
+    page.route("**/api/browser-session**", lambda route: route.fulfill(json={
+        "can_download": True, "logged_in": True, "browser": "edge", "platform": "chatgpt",
+        "agent_sources": fixtures._chatgpt_catalog_sessions(),
+    }))
+    try:
+        page.goto(f"{sidebar_server_url}/agent/edge/chatgpt")
+        panel = page.locator("#agent_doctor_panel")
+        expect(panel).to_be_visible()
+        panel.locator("summary").first.click()
+        with page.expect_response("**/api/agent/doctor/recover"):
+            panel.get_by_role("button", name="Resume current turn").click()
+        with page.expect_response("**/api/agent/resume"):
+            page.get_by_role("button", name="Resume Agent task").click()
+        page.locator("#agent_conversation_link").click()
+        expect(page.locator("#agent_response_status")).to_contain_text("Request failed with 404.")
+        assert [name for name, _, _ in calls] == ["doctor", "doctor/recover", "resume", "open-conversation"]
+        for name, headers, data in calls:
+            assert headers["x-cachelikes-agent-session"] == "new"
+            assert headers["x-cachelikes-agent-browser"] == "edge"
+            assert headers["x-cachelikes-agent-platform"] == "chatgpt"
+            assert headers["x-cachelikes-agent-workspace"] == agent["workspace_path"]
+            assert data == ({**target, "action": "resume"} if name == "doctor/recover" else target)
+    finally:
+        context.close()
+
+
+def test_ask_stays_disabled_when_catalog_omits_can_start(disposable_browser, sidebar_server_url):
+    context = disposable_browser.new_context()
+    page = context.new_page()
+    base = fixtures._finished_chatgpt_agent_payload()
+    base.update(agent={"session_id": "new"}, sessions=[], active_count=0, can_start=True)
+    submissions = []
+    page.route("**/api/agent/status", lambda route: route.fulfill(json=base))
+    page.route("**/api/agent/ask", lambda route: submissions.append(route.request) or route.abort())
+    page.route("**/api/browser-session**", lambda route: route.fulfill(json={
+        "can_download": True, "logged_in": True, "browser": "edge", "platform": "chatgpt",
+        "agent_sources": fixtures._chatgpt_catalog_sessions(),
+    }))
+    try:
+        page.goto(f"{sidebar_server_url}/agent/edge/chatgpt")
+        ask = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
+        expect(ask).to_be_enabled()
+        del base["can_start"]
+        expect(ask).to_be_disabled()
+        prompt = page.locator("#agent_prompt_input")
+        prompt.fill("Keep this draft")
+        prompt.press("Enter")
+        base["can_start"] = True
+        expect(ask).to_be_enabled()
+        expect(prompt).to_have_value("Keep this draft")
+        assert not submissions
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [1138, 390])
 def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_server_url, width):
     context = disposable_browser.new_context(viewport={"width": width, "height": 959})
     page = context.new_page()
@@ -5227,9 +5323,10 @@ def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_serv
 
     def status(route):
         key = route.request.headers.get("x-cachelikes-agent-session", "primary")
+        active_count = sum(agent["running"] for agent in agents.values())
         route.fulfill(json={**base, "agent": agents.get(key, {"session_id": "new"}),
             "sessions": [dict(agent) for agent in agents.values()],
-            "active_count": sum(agent["running"] for agent in agents.values()), "concurrency_limit": 2})
+            "active_count": active_count, "concurrency_limit": 2, "can_start": active_count < 2})
 
     def stop(route):
         key = route.request.headers["x-cachelikes-agent-session"]

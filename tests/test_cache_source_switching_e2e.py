@@ -1,6 +1,6 @@
 """Browser coverage for Cache selection and manual browser-session recovery.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -101,6 +101,7 @@ def test_cached_human_verification_requires_manual_recheck_without_login(
 
     context.route("**/api/browser-session**", probe)
     page = context.new_page()
+    page.clock.install()
     try:
         page.goto(f"{sidebar_server_url}/cache/chatgpt/text/safari", wait_until="domcontentloaded")
         account = page.locator('[data-role="browser-session-account"]')
@@ -119,8 +120,73 @@ def test_cached_human_verification_requires_manual_recheck_without_login(
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         recheck.click()
         expect(account).to_have_text("Signed in")
+        page.clock.fast_forward(1_800_000)
+        expect(account).to_have_text("Signed in")
         expect(recheck).to_be_hidden()
         expect(page.locator("#start_button")).to_be_enabled()
+        assert len(requests) == 2
+        assert "refresh=1" in requests[-1]
+    finally:
+        context.close()
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.parametrize("already_stale", (False, True))
+def test_agent_human_verification_expires_without_an_automatic_probe(
+    disposable_browser: Browser,
+    sidebar_server_url: str,
+    already_stale: bool,
+) -> None:
+    """A previous challenge cannot establish that a verification window is still open."""
+    context = disposable_browser.new_context(reduced_motion="reduce")
+    requests: list[str] = []
+
+    def probe(route) -> None:
+        assert route.request.method == "GET"
+        requests.append(route.request.url)
+        if len(requests) > 1:
+            route.fulfill(json={
+                "platform": "chatgpt", "browser": "edge", "logged_in": True,
+                "can_download": True, "account_name": "Signed in", "message": "Ready.",
+            })
+            return
+        route.fulfill(json={
+            "platform": "chatgpt", "browser": "edge", "logged_in": False,
+            "can_download": False, "human_verification": True,
+            "message": "Complete verification in the open window now.",
+            "browser_session_freshness": {
+                "kind": "stale_cache" if already_stale else "server_cache",
+                "cache_status": "stale" if already_stale else "hit",
+                "age_seconds": 1_800 if already_stale else 1_740,
+            },
+        })
+
+    context.route("**/api/browser-session**", probe)
+    page = context.new_page()
+    page.clock.install()
+    try:
+        page.goto(f"{sidebar_server_url}/agent/edge/chatgpt", wait_until="domcontentloaded")
+        account = page.locator('[data-role="browser-session-account"]')
+        message = page.locator('[data-role="browser-session-message"]')
+        login = page.locator('[data-role="browser-session-login"]')
+        recheck = page.get_by_role("button", name="Recheck", exact=True)
+        if not already_stale:
+            expect(login).to_be_visible()
+            page.reload(wait_until="domcontentloaded")
+            expect(account).to_have_text("Complete verification now")
+            page.clock.fast_forward(61_000)
+        for reload_page in (False, True):
+            if reload_page:
+                page.reload(wait_until="domcontentloaded")
+            expect(account).to_have_text("Not verified")
+            expect(message).to_contain_text("verification challenge may have expired")
+            expect(message).to_contain_text("Choose Recheck")
+            expect(login).to_be_hidden()
+            expect(recheck).to_be_visible()
+            assert len(requests) == 1
+        recheck.click()
+        expect(account).to_have_text("Signed in")
         assert len(requests) == 2
         assert "refresh=1" in requests[-1]
     finally:

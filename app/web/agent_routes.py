@@ -10,11 +10,12 @@ Jury, and Cache route modules borrow those few Agent capabilities without import
 this module's internals or duplicating the gate.
 """
 
-# Code version: v1.4.1-codex.0
+# Code version: v1.4.2-codex.0
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import re
@@ -566,16 +567,17 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
     def selected_agent_session_id() -> str:
         return str(request.headers.get("X-CacheLikes-Agent-Session") or "primary").strip()
 
-    def selected_agent_service():
+    def selected_agent_service(session_id=None):
         try:
-            return context.agent_session_pool.get(selected_agent_session_id())
+            return context.agent_session_pool.get(session_id or selected_agent_session_id())
         except ValueError as exc:
-            abort(404, description=public_exception_message(
+            message = public_exception_message(
                 exc,
                 fallback='The selected Agent session is unavailable. Choose a session from the sidebar.',
                 allowed=AGENT_PUBLIC_ERRORS,
                 operation='agent.selected_agent_service',
-            ))
+            )
+            abort(make_response(jsonify(error=message, code="unknown_agent_session"), 404))
 
     def requested_agent_route(
         runtime_snapshot: dict[str, Any],
@@ -658,20 +660,20 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
             )
         return item
 
-    def build_agent_snapshot(session_id=None) -> dict[str, Any]:
+    def build_agent_snapshot(session_id=None, *, snapshot=None) -> dict[str, Any]:
         """Add safe rendered Markdown to the Agent status payload."""
         selected_id = session_id or selected_agent_session_id()
-        if selected_id == "new":
-            snapshot = {}
-        else:
-            service = context.agent_session_pool.get(session_id) if session_id else selected_agent_service()
-            snapshot = service.snapshot()
+        if snapshot is None:
+            snapshot = {} if selected_id == "new" else selected_agent_service(selected_id).snapshot()
         snapshot = agent_public_diagnostics(snapshot, "agent.snapshot")
         if isinstance(snapshot.get("event_chain"), dict):
             snapshot["event_chain"] = agent_public_diagnostics(
                 snapshot["event_chain"], "agent.event_chain_status",
             )
         snapshot["session_id"] = selected_id
+        if snapshot.get("running"):
+            snapshot["stop_target_session_id"] = selected_id
+            snapshot["stop_target_run_id"] = str(snapshot.get("run_id") or "")
         provider = str(snapshot.get("platform") or "").strip().lower()
         rendered_snapshot = render_agent_history_item(snapshot, provider=provider)
         snapshot["response_html"] = rendered_snapshot["response_html"]
@@ -688,9 +690,9 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         snapshot["history"] = rendered_history
         return snapshot
 
-    def build_agent_doctor() -> dict[str, Any]:
+    def build_agent_doctor(diagnostics) -> dict[str, Any]:
         """Combine run diagnostics with host readiness without exposing private content."""
-        doctor = agent_public_diagnostics(selected_agent_service().doctor(), "agent.doctor")
+        doctor = agent_public_diagnostics(diagnostics, "agent.doctor")
         if doctor.get("phase") in {"failed", "interrupted"}:
             doctor["checks"] = [
                 {
@@ -799,6 +801,27 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
             }
         )
         return isolated
+
+    @contextmanager
+    def agent_control_target(payload):
+        """Bind controls on New to the same visible worker and run as status."""
+        session_id = selected_agent_session_id()
+        if session_id != "new":
+            yield session_id, selected_agent_service()
+            return
+
+        if not isinstance(payload, dict):
+            payload = {}
+        target_id = str(payload.get("stop_target_session_id") or "").strip()
+        run_id = str(payload.get("stop_target_run_id") or "").strip()
+        route = requested_agent_route(context.computer_use_settings.snapshot())
+        with context.agent_session_pool.active_overlay(target_id, run_id) as service:
+            if service is None or not agent_snapshot_for_route(service.snapshot(), *route).get("run_id"):
+                abort(make_response(jsonify(
+                    code="stale_agent_target",
+                    error="The Agent task changed. Refresh status or select the session and try again.",
+                ), 409))
+            yield target_id, service
 
     def render_agent_page(browser: str, platform: str, connection_mode: str = "browser"):
         """Render one Agent page using the browser/provider encoded by its URL."""
@@ -929,16 +952,6 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         selected_browser, selected_platform, selected_workspace = (
             requested_agent_route(runtime_snapshot)
         )
-        if selected_agent_session_id() != "new":
-            try:
-                context.agent_session_pool.get(selected_agent_session_id())
-            except ValueError as exc:
-                return jsonify({"error": public_exception_message(
-                    exc,
-                    fallback='The selected Agent session is unavailable. Choose a session from the sidebar.',
-                    allowed=AGENT_PUBLIC_ERRORS,
-                    operation='agent.agent_status',
-                ), "code": "unknown_agent_session"}), 404
         compute_service = (
             context.computer_use_agent_service
             if selected_agent_session_id() == "new"
@@ -948,11 +961,6 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         if snapshot_session_id == "new":
             snapshot_session_id = context.agent_session_pool.unique_active_session_id() or "new"
         agent_snapshot = build_agent_snapshot(snapshot_session_id)
-        if snapshot_session_id != "new" and agent_snapshot.get("running"):
-            agent_snapshot["stop_target_session_id"] = snapshot_session_id
-            agent_snapshot["stop_target_run_id"] = str(
-                agent_snapshot.get("run_id") or ""
-            )
         return jsonify(
             {
                 "runtime": runtime_snapshot,
@@ -1006,7 +1014,9 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
     def agent_doctor():
         """Return bounded Agent diagnostics and explicit recovery affordances."""
         require_local_agent_request()
-        return jsonify(build_agent_doctor())
+        with agent_control_target(request.args) as (_, service):
+            diagnostics = service.doctor()
+        return jsonify(build_agent_doctor(diagnostics))
 
     @blueprint.post("/api/agent/doctor/recover")
     def recover_agent_from_doctor():
@@ -1016,7 +1026,10 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
             return reject_external_agent_operation()
         payload = request.get_json(silent=True) or {}
         try:
-            recovery = selected_agent_service().recover(str(payload.get("action", "")))
+            with agent_control_target(payload) as (session_id, service):
+                recovery = service.recover(str(payload.get("action", "")))
+                diagnostics = service.doctor()
+                snapshot = service.snapshot()
         except (RuntimeError, ValueError) as exc:
             return jsonify({"error": public_exception_message(
                 exc,
@@ -1027,9 +1040,9 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         return jsonify(
             {
                 "recovery": recovery,
-                "doctor": build_agent_doctor(),
+                "doctor": build_agent_doctor(diagnostics),
                 "runtime": context.computer_use_settings.snapshot(),
-                "agent": build_agent_snapshot(),
+                "agent": build_agent_snapshot(session_id, snapshot=snapshot),
             }
         )
 
@@ -1101,12 +1114,13 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         require_local_agent_request()
         if not external_agent_operations_enabled():
             return reject_external_agent_operation()
-        snapshot = selected_agent_service().snapshot()
+        payload = request.get_json(silent=True) or {}
+        with agent_control_target(payload) as (_, service):
+            snapshot = service.snapshot()
         try:
             platform = str(snapshot.get("platform", context.computer_use_settings.settings.platform))
             browser = str(snapshot.get("browser", context.computer_use_settings.settings.browser))
             target_url = str(snapshot.get("conversation_url", ""))
-            payload = request.get_json(silent=True) or {}
             background = bool(payload.get("background", True))
             result = open_agent_in_browser(
                 platform,
@@ -1591,11 +1605,14 @@ def register_agent_routes(app: Flask, context: AgentRouteContext) -> AgentSurfac
         require_local_agent_request()
         if not external_agent_operations_enabled():
             return reject_external_agent_operation()
+        with agent_control_target(request.get_json(silent=True) or {}) as (session_id, service):
+            resumed = service.request_resume()
+            snapshot = service.snapshot()
         return jsonify(
             {
-                "resume_requested": selected_agent_service().request_resume(),
+                "resume_requested": resumed,
                 "runtime": context.computer_use_settings.snapshot(),
-                "agent": build_agent_snapshot(),
+                "agent": build_agent_snapshot(session_id, snapshot=snapshot),
             }
         )
 

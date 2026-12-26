@@ -1,6 +1,6 @@
 """Focused regression tests for the local web console."""
 
-# Code version: v1.156.17-codex.0
+# Code version: v1.156.18-codex.0
 
 from __future__ import annotations
 
@@ -844,7 +844,7 @@ class WebAppTests(unittest.TestCase):
                 stop_form_end = body.index(">", stop_form_start)
                 self.assertIn("hidden", body[stop_form_start:stop_form_end])
                 self.assertIn(">Start</button>", body)
-        self.assertIn('browser-session-status.js?v=browser-session-status-v1.14.1-codex.0', chatgpt_body)
+        self.assertIn(f'browser-session-status.js?v={_asset_version_key("browser-session-status.js")}', chatgpt_body)
         self.assertIn('browser-session-picker.js?v=browser-session-picker-v1.10.1-codex.0', chatgpt_body)
         chatgpt_form_identifier = chatgpt_body.index('id="start_form_chatgpt"')
         chatgpt_form_start = chatgpt_body.rfind("<form", 0, chatgpt_form_identifier)
@@ -1392,7 +1392,7 @@ class WebAppTests(unittest.TestCase):
         self.assertNotIn('<p class="workspace-kicker">Task</p>', local_body)
         self.assertNotIn('<p class="workspace-kicker">Live result</p>', local_body)
         self.assertIn('settings-directory-picker.js?v=settings-directory-picker-v2.2.1-codex.0', local_body)
-        self.assertIn('browser-session-status.js?v=browser-session-status-v1.14.1-codex.0', local_body)
+        self.assertIn(f'browser-session-status.js?v={_asset_version_key("browser-session-status.js")}', local_body)
         self.assertIn('pagination-motion.js?v=pagination-motion-v1.1.0-codex.1', local_body)
         self.assertIn('vendor/katex/katex.min.css?v=katex-v0.18.7', local_body)
         self.assertIn(_asset_version_key("style.css"), local_body)
@@ -4050,10 +4050,10 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('syncPlatformState();', script)
         self.assertIn('selectedValue(".agent-browser-combobox", "edge")', script)
         self.assertIn('elements.ask.classList.toggle("is-stop", running)', script)
-        self.assertIn('mutate("/api/agent/stop", {', script)
+        self.assertIn('mutate("/api/agent/stop", agentRunTarget())', script)
         self.assertIn('stop_target_session_id: String(', script)
         self.assertIn('stop_target_run_id: String(', script)
-        self.assertIn('mutate("/api/agent/resume")', script)
+        self.assertIn('mutate("/api/agent/resume", overlayTarget())', script)
         self.assertIn("CATALOG_TIMEOUT_MS = 240_000", script)
         self.assertIn('query.set("refresh", "1")', script)
         self.assertIn('automaticSourcesSuppressedAfterCompletion = true;', script)

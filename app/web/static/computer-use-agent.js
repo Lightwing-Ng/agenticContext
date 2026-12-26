@@ -1,4 +1,4 @@
-/* Code version: v3.74.6-codex.0 */
+/* Code version: v3.74.7-codex.0 */
 
 (() => {
     const BOOTSTRAPPED_SOURCE_PLATFORMS = new Set(["chatgpt", "gemini", "grok", "claude"]);
@@ -470,7 +470,6 @@
     }
 
     function renderExecutionSessions(payload) {
-        const enabled = selectedPlatform() === "chatgpt" && selectedBrowser() === "edge";
         if (executionRail) executionRail.hidden = false;
         if (payload.agent?.session_id && payload.agent?.conversation_url) {
             executionConversationUrls.set(payload.agent.session_id, payload.agent.conversation_url);
@@ -502,10 +501,7 @@
                 : "";
         }
         else if (Array.isArray(payload.sessions)) {
-            executionCanStart = executionActiveCount === 0 || (
-                enabled && executionActiveCount < 2
-                && executionSessions.filter((item) => item.running).length === executionActiveCount
-            );
+            executionCanStart = false;
             executionStartBlockedReason = "";
         }
         renderRecentSessionList();
@@ -828,6 +824,20 @@
         };
     }
 
+    function agentRunTarget() {
+        return {
+            stop_target_session_id: String(lastPayload.agent?.stop_target_session_id || ""),
+            stop_target_run_id: String(lastPayload.agent?.stop_target_run_id || ""),
+        };
+    }
+
+    function overlayTarget() {
+        // Foreign workspaces expose only Stop. Never send their target to other controls.
+        return executionSessionId === "new" && lastPayload.agent?.run_id
+            && lastPayload.agent.run_id === lastPayload.agent.stop_target_run_id
+            ? agentRunTarget() : {};
+    }
+
     async function requestJson(url, options = {}) {
         const requestEpoch = executionSessionEpoch;
         const controller = new AbortController();
@@ -839,6 +849,9 @@
                 signal: options.signal || controller.signal,
                 headers: {"Content-Type": "application/json", "X-CacheLikes-Agent-Session": executionSessionId, ...(options.headers || {})},
             });
+            if (!response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
+                throw new Error(`Request failed with ${response.status}.`);
+            }
             const payload = await response.json();
             if (!response.ok) {
                 if (url === "/api/agent/status" && response.status === 404
@@ -4798,7 +4811,10 @@
         const requestId = ++doctorRequestId;
         const runId = lastPayload.agent?.run_id || "";
         try {
-            const payload = await requestJson("/api/agent/doctor");
+            const query = new URLSearchParams(overlayTarget()).toString();
+            const payload = await requestJson("/api/agent/doctor" + (query ? `?${query}` : ""), {
+                headers: agentStatusHeaders(),
+            });
             if (requestId !== doctorRequestId) return;
             if (runId !== (lastPayload.agent?.run_id || "")
                 || (payload.run_id && payload.run_id !== runId)
@@ -5650,6 +5666,7 @@
         try {
             const response = await requestJson(url, {
                 method: "POST",
+                headers: payload.stop_target_session_id ? agentStatusHeaders() : {},
                 body: JSON.stringify(payload),
             });
             if (epoch !== executionSessionEpoch) return;
@@ -5774,7 +5791,7 @@
         mutate("/api/agent/ask", formPayload(promptForm));
     });
     elements.resume?.addEventListener("click", () => {
-        mutate("/api/agent/resume");
+        mutate("/api/agent/resume", overlayTarget());
     });
     elements.newSessionButton?.addEventListener("click", () => {
         void beginNewSession();
@@ -5800,14 +5817,7 @@
     });
     elements.ask?.addEventListener("click", () => {
         if (elements.ask?.classList.contains("is-stop")) {
-            mutate("/api/agent/stop", {
-                stop_target_session_id: String(
-                    lastPayload.agent?.stop_target_session_id || "",
-                ),
-                stop_target_run_id: String(
-                    lastPayload.agent?.stop_target_run_id || "",
-                ),
-            });
+            mutate("/api/agent/stop", agentRunTarget());
             return;
         }
         if (!elements.ask.disabled) promptForm.requestSubmit();
@@ -5959,6 +5969,8 @@
         event.preventDefault();
         requestJson("/api/agent/open-conversation", {
             method: "POST",
+            headers: agentStatusHeaders(),
+            body: JSON.stringify(overlayTarget()),
         }).catch((error) => {
             setResponseStatusFallback(error.message);
         });
@@ -5978,7 +5990,7 @@
             return;
         }
         button.disabled = true;
-        mutate("/api/agent/doctor/recover", {action}).finally(() => {
+        mutate("/api/agent/doctor/recover", {action, ...overlayTarget()}).finally(() => {
             button.disabled = false;
         });
     });

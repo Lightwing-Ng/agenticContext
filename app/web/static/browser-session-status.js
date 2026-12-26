@@ -1,4 +1,4 @@
-/* Code version: v1.14.1-codex.0 */
+/* Code version: v1.14.2-codex.0 */
 
 (() => {
     const SESSION_CACHE_PREFIX = "cachelikes:browser-session:v8:";
@@ -159,6 +159,7 @@
         let statusRequestRevision = 0;
         let loginRequestRevision = 0;
         let busyRetryTimer = null;
+        let verificationExpiryTimer = null;
 
         if (!platform || !statusCard || !statusAccount || !statusCheckmark) return null;
 
@@ -337,9 +338,28 @@
             notify(payload, browserId, "ready");
         }
 
-        function cancelBusyRetry() {
+        function showVerification(payload, browserId, ageMs) {
+            const expire = () => {
+                loginRequestRevision += 1;
+                setStatus({
+                    platform,
+                    browser: browserId,
+                    logged_in: null,
+                    can_download: false,
+                    message: "The previous verification challenge may have expired. Choose Recheck to verify your session.",
+                }, browserId);
+            };
+            const remainingMs = SESSION_STALE_MAX_AGE_MS - ageMs;
+            if (remainingMs <= 0) return expire();
+            verificationExpiryTimer = window.setTimeout(expire, remainingMs);
+            setStatus(payload, browserId);
+        }
+
+        function cancelStatusTimers() {
             if (busyRetryTimer !== null) window.clearTimeout(busyRetryTimer);
             busyRetryTimer = null;
+            if (verificationExpiryTimer !== null) window.clearTimeout(verificationExpiryTimer);
+            verificationExpiryTimer = null;
         }
 
         function retryBusyStatus(payload, browserId, requestPlatform, requestRevision, attempt) {
@@ -396,7 +416,7 @@
         }
 
         function clearStatus() {
-            cancelBusyRetry();
+            cancelStatusTimers();
             statusCard.hidden = true;
             statusCard.removeAttribute("aria-busy");
             root.classList.remove("is-browser-status-loading", "is-browser-status-refreshing", "is-browser-ready");
@@ -412,7 +432,7 @@
         }
 
         async function load(browserId, options = {}) {
-            cancelBusyRetry();
+            cancelStatusTimers();
             activeBrowser = browserId || "";
             if (!activeBrowser) {
                 clearStatus();
@@ -428,9 +448,10 @@
             // ChatGPT catalogs. Re-opening chatgpt.com mints a new authorize
             // URL and restarts Cloudflare's Turnstile loop.
             if (cachedPayload?.human_verification && options.force !== true) {
-                setStatus(
+                showVerification(
                     clientCachedPayload(cachedStatus.payload, cachedStatus.ageMs),
                     activeBrowser,
+                    cachedStatus.ageMs,
                 );
                 return;
             }
@@ -463,6 +484,17 @@
                     || platform !== requestPlatform
                     || requestRevision !== statusRequestRevision
                 ) return;
+                if (payload.human_verification) {
+                    // Even a stale server fallback must keep automatic probes paused.
+                    const cachedAt = browserStatusCanUseClientCache(payload)
+                        ? browserStatusCacheTimestamp(payload) : 0;
+                    writeSessionValue(cacheKey, JSON.stringify({
+                        cached_at: cachedAt,
+                        payload: cachedAt ? payload : {human_verification: true},
+                    }));
+                    showVerification(payload, browserId, Date.now() - cachedAt);
+                    return;
+                }
                 // A busy browser says nothing about the account, so the last check stays cached.
                 if (!payload.busy && !payload.queue_available) {
                     if (browserStatusCanUseClientCache(payload)) {
@@ -479,7 +511,6 @@
                     payload, browserId, requestPlatform, requestRevision,
                     Number(options.busyRetryAttempt) || 0,
                 );
-                if (payload.human_verification) return;
             } catch (error) {
                 if (
                     activeBrowser !== browserId

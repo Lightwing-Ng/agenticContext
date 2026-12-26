@@ -1,6 +1,6 @@
 # Known operating constraints and behavior-change history
 
-Documentation version: `v1.30.0-codex.0`
+Documentation version: `v1.30.1-codex.0`
 
 ## Private configuration reads on 24 Dec 2026
 
@@ -144,9 +144,10 @@ Documentation version: `v1.30.0-codex.0`
   debug profiles; Windows Agent continues to use its project debug browser.
 - The current recovery copy still assumes a persistent verification window. A macOS ChatGPT
   Edge Agent check closes its temporary clone when it returns, so opening daily Edge cannot
-  complete that clone's challenge. A cached `human_verification` status also remains until a
-  manual Recheck, even after its normal 30-minute cache limit. These UI cases need a scoped
-  recovery-state change without automatically reopening a challenge.
+  complete that clone's challenge.
+- 26 Dec 2026: after 30 minutes, a cached `human_verification` result shows an expired
+  challenge warning and hides the browser action. Only Recheck requests a new account
+  check. Reloading the page does not reopen the challenge.
 
 ## Jury structured-vote normalization and round presentation on 16 Sep 2026
 

@@ -1,6 +1,6 @@
 """Bounded, independently controlled Web Agent sessions.
 
-Code version: v1.8.3-codex.1
+Code version: v1.8.4-codex.0
 """
 
 from contextlib import contextmanager
@@ -461,6 +461,18 @@ class AgentSessionPool:
                 if service.snapshot().get("running")
             ]
         return active_ids[0] if len(active_ids) == 1 else ""
+
+    @contextmanager
+    def active_overlay(self, session_id, run_id):
+        """Keep admission from replacing the displayed run during a control action."""
+        with self._lock:
+            service = None
+            if session_id and run_id and self.unique_active_session_id() == session_id:
+                candidate = self._services[session_id]
+                snapshot = candidate.snapshot()
+                if snapshot.get("running") and snapshot.get("run_id") == run_id:
+                    service = candidate
+            yield service
 
     def dismiss_failed(
         self,

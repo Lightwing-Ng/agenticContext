@@ -1,6 +1,6 @@
 """Route and service tests for Agent doctor recovery UX.
 
-Code version: v1.8.0-codex.1
+Code version: v1.8.1-codex.0
 """
 
 from __future__ import annotations
@@ -337,8 +337,8 @@ def test_agent_page_exposes_doctor_panel_and_recovery_script(client) -> None:
     assert 'id="agent_doctor_checks"' in body
     assert 'id="agent_doctor_actions"' in body
     assert 'id="agent_doctor_events"' in body
-    assert 'requestJson("/api/agent/doctor")' in script
-    assert 'mutate("/api/agent/doctor/recover", {action})' in script
+    assert 'requestJson("/api/agent/doctor" + (query ? `?${query}` : "")' in script
+    assert 'mutate("/api/agent/doctor/recover", {action, ...overlayTarget()})' in script
     assert "agentNeedsDoctor" in script
 
 
