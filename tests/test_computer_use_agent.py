@@ -1,6 +1,6 @@
 """Focused tests for the Web Computer Use controller.
 
-Code version: v3.85.4-codex.0
+Code version: v3.85.5-codex.0
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import Callable
 import venv
 
 import pytest
+from playwright.sync_api import sync_playwright
 
 from app.core.computer_use_agent import (
     AgentRunSnapshot,
@@ -143,6 +144,7 @@ from app.core.agent.event_chain import AgentEventChain, new_run_id
 from app.core.owner_only_files import owner_only_problem, owner_only_directory_problem
 from app.core.config import CrawlConfig
 from app.core.safari_automation import SafariNativeActivationError
+from tests.test_sidebar_e2e import _launch_disposable_browser
 
 
 WORKSPACE_MODULES = (
@@ -1056,6 +1058,7 @@ def test_chatgpt_delayed_effort_rebind_rejects_a_different_scope(
     ] * 2
 
 
+@pytest.mark.ui
 def test_chatgpt_effort_slider_binding_shares_one_poll_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1744,25 +1747,8 @@ def test_chatgpt_effort_slider_finder_rejects_an_unrelated_generic_slider() -> N
 @pytest.mark.integration
 def test_chatgpt_effort_slider_binding_requires_the_verified_menu_owner() -> None:
     """Exercise the browser DOM binding without accessing a provider page."""
-    playwright_sync = pytest.importorskip("playwright.sync_api")
-    with playwright_sync.sync_playwright() as playwright:
-        browser_type = playwright.chromium
-        if Path(browser_type.executable_path).is_file():
-            browser = browser_type.launch(headless=True)
-        else:
-            launch_errors: list[str] = []
-            browser = None
-            for channel in ("chrome", "msedge"):
-                try:
-                    browser = browser_type.launch(channel=channel, headless=True)
-                    break
-                except Exception as exc:  # pragma: no cover - host browser inventory
-                    launch_errors.append(f"{channel}: {exc}")
-            if browser is None:
-                pytest.skip(
-                    "A local Chromium, Chrome, or Edge executable is unavailable: "
-                    + " | ".join(launch_errors)
-                )
+    with sync_playwright() as playwright:
+        browser = _launch_disposable_browser(playwright)
         try:
             page = browser.new_page()
 
@@ -1945,27 +1931,15 @@ def test_chatgpt_effort_slider_binding_requires_the_verified_menu_owner() -> Non
 
 
 @pytest.mark.integration
+@pytest.mark.ui
 def test_safari_chatgpt_selector_accepts_select_model_and_verifies_extra_high(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the current combined ChatGPT menu through the Safari selector path."""
     import app.core.computer_use_agent as computer_use_agent
 
-    playwright_sync = pytest.importorskip("playwright.sync_api")
-    with playwright_sync.sync_playwright() as playwright:
-        browser_type = playwright.chromium
-        if Path(browser_type.executable_path).is_file():
-            browser = browser_type.launch(headless=True)
-        else:
-            browser = None
-            for channel in ("chrome", "msedge"):
-                try:
-                    browser = browser_type.launch(channel=channel, headless=True)
-                    break
-                except Exception:  # pragma: no cover - host browser inventory
-                    continue
-            if browser is None:
-                pytest.skip("A local Chromium, Chrome, or Edge executable is unavailable.")
+    with sync_playwright() as playwright:
+        browser = _launch_disposable_browser(playwright)
         try:
             page = browser.new_page()
             page.set_content(

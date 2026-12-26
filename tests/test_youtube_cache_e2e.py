@@ -1,6 +1,6 @@
 """Exercise the inline YouTube Cache controls and source switching.
 
-Code version: v1.5.1-codex.0
+Code version: v1.5.2-codex.0
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def test_youtube_cache_sidebar_submits_the_keyboard_selected_media_mode(
     older_name = "YouTube Video · " + "フィールド録音セッション" * 5 + " · Studio Sessions.mp4"
     status_path = "/api/cache/youtube/jobs/test-request"
     media_path = f"/api/cache/youtube/media/{video_id}/audio"
-    older_path = "/api/cache/youtube/media/eLDdNjQNSY8/video"
+    older_path = "/api/cache/youtube/media/FixtureB456/video"
     submitted = []
     status_requests = 0
     progress_snapshot = None

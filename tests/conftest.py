@@ -1,12 +1,13 @@
 """Shared pytest fixtures for isolated agenticContext tests.
 
-Code version: v1.2.7-codex.0
+Code version: v1.3.0-codex.0
 """
 
 from __future__ import annotations
 
-import os
 import logging
+import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,11 +20,44 @@ _TEST_HOME = TemporaryDirectory(prefix="cachelikes-pytest-home-")
 _TEST_RUNTIME_ROOT = TemporaryDirectory(prefix="cachelikes-pytest-runtime-")
 # Keep attachment/editor duplicate copies out of test collection without deleting user files.
 collect_ignore_glob = ["* 2.py"]
-os.environ["HOME"] = _TEST_HOME.name
+# Resolve the binary cache before redirecting platform-specific profile discovery.
+if sys.platform == "darwin":
+    _cache = Path.home() / "Library/Caches"
+elif sys.platform == "win32":
+    _cache = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+else:
+    _cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(_cache / "ms-playwright"))
+for key in (
+    "CODEX_HOME", "GROK_HOME", "OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "ANTHROPIC_API_KEY",
+    "CACHELIKES_RUNTIME_ROOT", "CACHELIKES_SETTINGS_PATH", "CACHELIKES_AGENT_PASSWORD",
+    "CACHELIKES_SESSION_SECRET", "AGENTIC_CONTEXT_AGENT_PASSWORD", "AGENTIC_CONTEXT_SESSION_SECRET",
+    "AGENTIC_CONTEXT_COMPUTE_JOB_RUNTIME", "AGENTIC_CONTEXT_YOUTUBE_RUNTIME",
+    "AGENTIC_CONTEXT_TUNNEL_CLIENT_BIN", "AGENTIC_CONTEXT_BETA_ENABLED",
+):
+    os.environ.pop(key, None)
+_home = Path(_TEST_HOME.name)
+os.environ.update({
+    "HOME": str(_home),
+    "USERPROFILE": str(_home),
+    "APPDATA": str(_home / "AppData/Roaming"),
+    "LOCALAPPDATA": str(_home / "AppData/Local"),
+    "XDG_CONFIG_HOME": str(_home / ".config"),
+    "XDG_CACHE_HOME": str(_home / ".cache"),
+    "XDG_DATA_HOME": str(_home / ".local/share"),
+})
 os.environ["AGENTIC_CONTEXT_RUNTIME_ROOT"] = _TEST_RUNTIME_ROOT.name
 os.environ["AGENTIC_CONTEXT_SETTINGS_PATH"] = str(
     Path(_TEST_RUNTIME_ROOT.name) / "settings" / "settings.json"
 )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Consume the switch once so nested launcher tests retain their ordinary CLI behavior.
+    if os.environ.pop("AGENTIC_CONTEXT_REQUIRE_UI", "") == "1":
+        from tests.ui_regression import UIRegressionGate
+
+        config.pluginmanager.register(UIRegressionGate())
 
 
 def pytest_sessionfinish() -> None:
