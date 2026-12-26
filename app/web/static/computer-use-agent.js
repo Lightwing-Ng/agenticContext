@@ -1,4 +1,4 @@
-/* Code version: v3.74.6-codex.0 */
+/* Code version: v3.74.7-codex.0 */
 
 (() => {
     const BOOTSTRAPPED_SOURCE_PLATFORMS = new Set(["chatgpt", "gemini", "grok", "claude"]);
@@ -1115,6 +1115,7 @@
     let geminiConfigNotice = "";
     let geminiAuthorization = emptyGeminiAuthorization();
     let geminiAuthorizationBusy = false;
+    let geminiAuthorizationNeedsStatus = false;
     let geminiAuthorizationNotice = "";
 
     function tunnelAvailability() {
@@ -1664,7 +1665,7 @@
                 : "";
         }
         elements.geminiAuthorizationButtons.forEach((button) => {
-            button.disabled = !pending || geminiAuthorizationBusy;
+            button.disabled = !pending || geminiAuthorizationBusy || geminiAuthorizationNeedsStatus;
         });
         if (elements.geminiAuthorizationStatus) {
             const notice = pending ? geminiAuthorizationNotice : "";
@@ -1692,6 +1693,7 @@
             const nextAuthorization = snapshot?.authorization || emptyGeminiAuthorization();
             if (
                 !nextAuthorization.pending
+                || nextAuthorization.reviewId !== geminiAuthorization.reviewId
                 || nextAuthorization.redirectUri !== geminiAuthorization.redirectUri
             ) geminiAuthorizationNotice = "";
             geminiAuthorization = nextAuthorization;
@@ -1941,11 +1943,22 @@
         syncTunnelStatus();
     }
 
+    function tunnelPollPaused(platform) {
+        return (platform === "chatgpt" && tunnelConnectionBusy)
+            || (platform === "gemini" && geminiAuthorizationBusy);
+    }
+
+    function suspendTunnelPolling() {
+        invalidateTunnelStatusRequest();
+        if (tunnelPollTimer !== null) window.clearTimeout(tunnelPollTimer);
+        tunnelPollTimer = null;
+    }
+
     async function refreshTunnelStatus() {
         const url = elements.tunnelField?.dataset.agentTunnelStatusUrl;
         const requestedPlatform = selectedPlatform();
         if (!url || !tunnelSupportsPlatform(requestedPlatform)) return;
-        if (tunnelProjectBusy || (requestedPlatform === "chatgpt" && tunnelConnectionBusy)) return;
+        if (tunnelProjectBusy || tunnelPollPaused(requestedPlatform)) return;
         if (tunnelPollController && tunnelPollPlatform === requestedPlatform) return;
         const revision = ++tunnelPollRevision;
         tunnelPollController?.abort();
@@ -1982,6 +1995,13 @@
             if (revision !== tunnelPollRevision || selectedPlatform() !== requestedPlatform) return;
             if (!applyTunnelStatus(payload, requestedPlatform)) {
                 markTunnelStatusUnavailable(requestedPlatform, "Tunnel returned a stale or invalid status response.");
+            } else if (
+                requestedPlatform === "gemini"
+                && geminiAuthorizationNeedsStatus
+                && typeof payload.authorization?.pending === "boolean"
+            ) {
+                geminiAuthorizationNeedsStatus = false;
+                syncGeminiAuthorizationUi();
             }
         } catch (error) {
             if (revision !== tunnelPollRevision || selectedPlatform() !== requestedPlatform) return;
@@ -2272,9 +2292,7 @@
             || tunnelProjectBusy
         ) return false;
         const operationRevision = ++tunnelConnectionRevision;
-        invalidateTunnelStatusRequest();
-        if (tunnelPollTimer !== null) window.clearTimeout(tunnelPollTimer);
-        tunnelPollTimer = null;
+        suspendTunnelPolling();
         tunnelConnectionBusy = true;
         const previous = tunnelSnapshots.get("chatgpt") || {};
         tunnelSnapshots.set("chatgpt", {
@@ -2322,7 +2340,7 @@
         if (tunnelPollTimer !== null) window.clearTimeout(tunnelPollTimer);
         tunnelPollTimer = null;
         if (selectedConnectionMode() !== "tunnel" || !tunnelSupportsPlatform(selectedPlatform())) return;
-        if (selectedPlatform() === "chatgpt" && tunnelConnectionBusy) return;
+        if (tunnelPollPaused(selectedPlatform())) return;
         const delay = tunnelPresentation?.tone === "ready" ? 10_000 : 3_000;
         tunnelPollTimer = window.setTimeout(async () => {
             tunnelPollTimer = null;
@@ -2421,47 +2439,54 @@
         const reviewId = geminiAuthorization.reviewId;
         if (
             !url
+            || selectedConnectionMode() !== "tunnel"
+            || selectedPlatform() !== "gemini"
             || !allowed.has(action)
             || !geminiAuthorization.pending
             || !reviewId
             || geminiAuthorizationBusy
+            || geminiAuthorizationNeedsStatus
         ) return false;
-        tunnelPollRevision += 1;
-        tunnelPollController?.abort();
-        tunnelPollController = null;
-        tunnelPollPlatform = "";
+        suspendTunnelPolling();
         geminiAuthorizationBusy = true;
+        geminiAuthorizationNeedsStatus = true;
         geminiAuthorizationNotice = action === "approve"
             ? "Approving this exact callback URI…"
             : "Denying this callback URI…";
         syncGeminiAuthorizationUi();
         try {
-            await requestJson(url, {
+            await tunnelRequestJson(url, {
                 method: "POST",
-                cache: "no-store",
                 body: JSON.stringify({action, review_id: reviewId}),
             });
-            geminiAuthorization = emptyGeminiAuthorization();
+            if (geminiAuthorization.reviewId === reviewId) {
+                geminiAuthorization = emptyGeminiAuthorization();
+                geminiAuthorizationNotice = "";
+                syncGeminiAuthorizationUi();
+            }
             const snapshot = tunnelSnapshots.get("gemini");
-            if (snapshot) {
+            if (snapshot?.authorization?.reviewId === reviewId) {
                 tunnelSnapshots.set("gemini", {
                     ...snapshot,
                     authorization: emptyGeminiAuthorization(),
                 });
             }
-            geminiAuthorizationNotice = "";
-            syncGeminiAuthorizationUi();
-            await refreshTunnelStatus();
-            scheduleTunnelPoll();
             return true;
         } catch (error) {
-            geminiAuthorizationNotice = String(
-                error?.message || "Unable to update this OAuth callback request.",
-            );
+            if (geminiAuthorization.reviewId === reviewId) {
+                geminiAuthorizationNotice = String(
+                    error?.message || "Unable to update this OAuth callback request.",
+                );
+            }
             return false;
         } finally {
+            // Resume reads, but never let a cached review authorize another decision.
             geminiAuthorizationBusy = false;
             syncGeminiAuthorizationUi();
+            if (selectedConnectionMode() === "tunnel" && selectedPlatform() === "gemini") {
+                await refreshTunnelStatus();
+                if (selectedPlatform() === "gemini") scheduleTunnelPoll();
+            }
         }
     }
 

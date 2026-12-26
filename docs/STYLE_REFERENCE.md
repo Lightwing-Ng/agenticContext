@@ -1,6 +1,6 @@
 # Visual Style Reference
 
-Documentation version: `v1.38.24-codex.0`
+Documentation version: `v1.38.25-codex.0`
 
 ## Authority
 
@@ -13,7 +13,10 @@ card during local media delete/restore. Its `--frosted-glass-notice-*` variant i
 the shared notification baseline in all three projects; it does not replace the
 general control material.
 
-General controls use the shared 62% tint and 12px backdrop blur. Scrolling
+General controls use the shared 62% tint and 12px backdrop blur. On WebKit
+with a coarse pointer, use a 97% base tint for controls, dropdowns, the
+sidebar, and notifications. Keep their filters and gradients in place so
+foreground text remains legible when the compositor skips a blur pass. Scrolling
 rows pass behind one continuous header surface with transparent cells. Paint
 the dock, search field, and open pagination bar on their own pseudo-elements
 so their popovers can sample the page directly. Keep loading masks stationary

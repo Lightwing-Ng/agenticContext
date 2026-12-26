@@ -1,6 +1,6 @@
 """Regression tests for synchronized sibling-project color tokens.
 
-Code version: v1.90.5-codex.0
+Code version: v1.90.6-codex.0
 """
 
 import hashlib
@@ -2401,20 +2401,17 @@ def test_global_quick_actions_reuse_the_sibling_shell_positioning_contract() -> 
     assert "right: var(--global-quick-actions-right);" in action_rule
 
     touch_contract_start = stylesheet.index("/* Keep the touch target stationary")
-    narrow_start = stylesheet.rfind(
-        "@media (max-width: 560px) {",
-        0,
-        touch_contract_start,
-    )
-    narrow_end = touch_contract_start
-    narrow_rule = stylesheet[narrow_start:narrow_end]
+    overlay_start = stylesheet.rfind("@media (max-width: 900px) {", 0, touch_contract_start)
+    overlay_rule = stylesheet[overlay_start:touch_contract_start]
+    assert overlay_rule.count("--sidebar-toggle-x: calc(") == 1
     for token in (
-        "--sidebar-toggle-x: calc(",
         "var(--layout-sidebar-overlay-inline-size)",
-        "var(--sidebar-overlay-inset-left)",
-        "var(--settings-round-icon-button-size)",
+        "left: var(--layout-global-anchor-left);",
+        "- var(--sidebar-overlay-toggle-inset)",
+        "- var(--layout-edge-gap)",
+        "- var(--settings-round-icon-button-size)",
     ):
-        assert token in narrow_rule
+        assert token in overlay_rule
 
 
 def test_browser_picker_arrow_matches_the_shared_select_arrow() -> None:
