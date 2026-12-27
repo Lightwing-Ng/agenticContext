@@ -1,17 +1,18 @@
 """Disposable-browser verification for OpenAI Site tools registration.
 
-Code version: v1.0.2-codex.1
+Code version: v1.0.3-codex.0
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from pathlib import Path
 from threading import Thread
 
 import pytest
-from playwright.sync_api import Browser, Error as PlaywrightError, sync_playwright
+from playwright.sync_api import Browser
 from werkzeug.serving import BaseWSGIServer, make_server
+
+from tests import test_sidebar_e2e
 
 
 REGISTER_TOOL_RECORDER = """
@@ -60,26 +61,7 @@ def agent_optimization_server_url(tmp_path_factory: pytest.TempPathFactory) -> I
         thread.join(timeout=5)
 
 
-@pytest.fixture(scope="module")
-def agent_optimization_browser() -> Iterator[Browser]:
-    with sync_playwright() as playwright:
-        browser_type = playwright.chromium
-        if Path(browser_type.executable_path).is_file():
-            browser = browser_type.launch(headless=True)
-        else:
-            errors = []
-            for channel in ("chrome", "msedge"):
-                try:
-                    browser = browser_type.launch(channel=channel, headless=True)
-                    break
-                except PlaywrightError as error:  # pragma: no cover - host inventory
-                    errors.append(f"{channel}: {error}")
-            else:  # pragma: no cover - host inventory
-                raise AssertionError("No disposable Chromium browser is available. " + " | ".join(errors))
-        try:
-            yield browser
-        finally:
-            browser.close()
+agent_optimization_browser = test_sidebar_e2e.disposable_browser
 
 
 @pytest.mark.integration

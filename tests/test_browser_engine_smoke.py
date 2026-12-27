@@ -1,16 +1,17 @@
 """Offline browser-engine smoke checks with explicitly simulated device viewports.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 import os
+from pathlib import Path
 import re
 from types import SimpleNamespace
 from urllib.parse import urlsplit
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from playwright.sync_api import Browser, Error as PlaywrightError, expect, sync_playwright
@@ -31,6 +32,33 @@ def smoke_browser() -> Iterator[Browser]:
             yield browser
         finally:
             browser.close()
+
+
+def test_shell_only_chromium_uses_playwright_without_a_system_channel(tmp_path: Path) -> None:
+    chromium = Mock(executable_path=str(tmp_path / "missing-headed-browser"))
+    browser = fixtures._launch_disposable_browser(SimpleNamespace(chromium=chromium))
+    assert browser is chromium.launch.return_value
+    chromium.launch.assert_called_once_with(headless=True)
+
+
+def test_chromium_channel_fallback_requires_a_missing_executable() -> None:
+    chromium = Mock()
+    chromium.launch.side_effect = PlaywrightError("Synthetic renderer error")
+    with pytest.raises(PlaywrightError, match="Synthetic renderer error"):
+        fixtures._launch_disposable_browser(SimpleNamespace(chromium=chromium))
+    chromium.launch.assert_called_once_with(headless=True)
+
+    browser = Mock()
+    chromium.launch.reset_mock()
+    chromium.launch.side_effect = [
+        PlaywrightError("Executable doesn't exist at synthetic-path"),
+        browser,
+    ]
+    assert fixtures._launch_disposable_browser(SimpleNamespace(chromium=chromium)) is browser
+    assert chromium.launch.call_args_list == [
+        call(headless=True),
+        call(headless=True, channel="chrome"),
+    ]
 
 
 def test_webkit_launch_failure_never_falls_back_to_chromium() -> None:

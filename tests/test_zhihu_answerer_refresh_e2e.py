@@ -3,7 +3,7 @@
 The real service, task state, collector, and Parquet merge run against injected
 Zhihu API pages, so no test contacts Zhihu or opens a signed-in browser profile.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -13,9 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
+from flask import has_request_context, request
 from playwright.sync_api import Browser, Dialog, Page, expect
+from werkzeug.local import LocalProxy
 from werkzeug.serving import make_server
 
 from app.core.chat_history_browser import query_chat_history
@@ -140,8 +143,17 @@ def zhihu_update_server(
         root,
         computer_use_settings_path=tmp_path / "settings" / "computer-use-agent.json",
         computer_use_runtime_root=tmp_path / "computer-use-runtime",
+        agent_external_operations_enabled=False,
     )
-    application.config.update(TESTING=True)
+    # Only the refresh route with its injected provider needs the worker gate.
+    # Keep browser probes and all other operations disabled on concurrent requests.
+    application.config.update(
+        TESTING=True,
+        AGENT_EXTERNAL_OPERATIONS_ENABLED=LocalProxy(
+            lambda: has_request_context()
+            and request.endpoint == "cache.refresh_browser_zhihu_answerer"
+        ),
+    )
     server = make_server("127.0.0.1", 0, application, threaded=True)
     assert server.server_port != 8666
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -167,6 +179,13 @@ def _open_answerer(browser: Browser, url: str, width: int = 1138) -> Page:
     context = browser.new_context(
         viewport={"width": width, "height": 959},
         reduced_motion="reduce",
+    )
+    origin = urlsplit(url)
+    context.route(
+        "**/*",
+        lambda route: route.continue_()
+        if route.request.url.startswith(f"{origin.scheme}://{origin.netloc}/")
+        else route.abort(),
     )
     page = context.new_page()
     page.goto(url, wait_until="domcontentloaded")

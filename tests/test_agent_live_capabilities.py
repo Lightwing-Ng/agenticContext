@@ -1,17 +1,18 @@
 """Regression coverage for history rendering and provider-owned capabilities.
 
-Code version: v1.0.5-codex.1
+Code version: v1.0.6-codex.0
 """
 
 import json
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from playwright.sync_api import sync_playwright
 
 from app.core.agent_model_catalog import chatgpt_live_catalog
 from app.core.computer_use_agent import _select_chatgpt_model, validate_computer_use_settings
 from app.web.presentation import render_agent_response, render_prompt_markdown
+from tests.test_sidebar_e2e import _launch_disposable_browser
 
 
 @pytest.mark.parametrize("wrapper", [
@@ -133,6 +134,7 @@ def test_new_model_is_resolved_and_verified_on_the_same_page(target, view_restor
     ("latest_available", "Latest", ""),
     ("live:gpt-5.6 sol", "GPT-5.6 Sol", "project"),
 ])
+@pytest.mark.ui
 def test_latest_selection_restores_inert_effort_view_in_browser(
     capability_page, effort, selection_closes_view, target, label, session_type, range_hydrates,
 ):
@@ -224,12 +226,8 @@ def test_latest_selection_restores_inert_effort_view_in_browser(
 
 @pytest.fixture
 def capability_page():
-    playwright_sync = pytest.importorskip("playwright.sync_api")
-    with playwright_sync.sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            headless=True,
-            **({} if Path(playwright.chromium.executable_path).is_file() else {"channel": "chrome"}),
-        )
+    with sync_playwright() as playwright:
+        browser = _launch_disposable_browser(playwright)
         try:
             yield browser.new_page()
         finally:
