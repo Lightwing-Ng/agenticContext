@@ -1,4 +1,4 @@
-/* Code version: v1.6.2-codex.0 */
+/* Code version: v1.6.3-codex.0 */
 
 (() => {
     const controllerUrl = new URL("select-controller.js?v=select-controller-v1.0.1", document.currentScript.src);
@@ -93,6 +93,10 @@
             }
         });
         if (combobox.hasAttribute("data-browser-header-filter")) {
+            // The header menu moves to body, outside the covered workspace.
+            combobox.closest(".workspace")?.addEventListener("workspace:covered", () => {
+                if (!menu.hidden) setMenuOpen(false);
+            });
             window.addEventListener("resize", () => setMenuOpen(false));
             document.addEventListener("scroll", (event) => {
                 if (!menu.contains(event.target) && !menu.hidden) setMenuOpen(false);

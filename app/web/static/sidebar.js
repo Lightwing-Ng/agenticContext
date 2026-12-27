@@ -1,4 +1,4 @@
-/* Code version: v1.31.2-codex.0 */
+/* Code version: v1.31.4-codex.0 */
 
 (function initializeSidebar() {
     "use strict";
@@ -10,6 +10,7 @@
     const sidebarDock = document.querySelector(".sidebar-dock");
     if (!appShell || !appSidebar || !sidebarToggle) return;
 
+    const workspace = appShell.querySelector(":scope > .workspace");
     const sidebarOverlayMedia = window.CACHELIKES_RESPONSIVE.media("sidebarOverlayMax");
     const sidebarMemoryKey = "cachelikes:sidebar-open";
     const dockLocationMemoryPrefix = "cachelikes:dock-location:v1:";
@@ -338,8 +339,19 @@
         appSidebar.setAttribute("aria-hidden", String(!isSidebarOpen));
         if ("inert" in appSidebar) appSidebar.inert = !isSidebarOpen;
 
+        const shouldShowBackdrop = sidebarOverlayMedia.matches && isSidebarOpen;
+        // The theme, dock and dialogs live outside this one covered workspace.
+        if (workspace) {
+            if (shouldShowBackdrop && !workspace.inert) {
+                workspace.dispatchEvent(new Event("workspace:covered"));
+            }
+            workspace.inert = shouldShowBackdrop;
+        }
+        if (sidebarDock) {
+            sidebarDock.inert = !isSidebarOpen;
+            sidebarDock.setAttribute("aria-hidden", String(!isSidebarOpen));
+        }
         if (sidebarBackdrop) {
-            const shouldShowBackdrop = sidebarOverlayMedia.matches && isSidebarOpen;
             sidebarBackdrop.hidden = !shouldShowBackdrop;
             sidebarBackdrop.setAttribute("aria-hidden", String(!shouldShowBackdrop));
             if ("inert" in sidebarBackdrop) sidebarBackdrop.inert = !shouldShowBackdrop;

@@ -1,6 +1,6 @@
 """Disposable-browser coverage for Tunnel credential save failures.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
@@ -124,6 +124,7 @@ def test_storage_refusal_is_announced_until_the_next_edit(
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
         assert "sk-" not in problem.inner_text()
 
+        fixtures._set_overlay_sidebar(page, opened=False)
         # Editing retracts the refusal; a rejected field value stays a field marker only.
         with page.expect_response("**/api/agent/tunnel/credentials"):
             tunnel_id.fill(OTHER_TUNNEL_ID)

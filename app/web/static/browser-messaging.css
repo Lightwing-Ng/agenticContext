@@ -1,4 +1,4 @@
-/* Code version: v1.32.3-codex.0 */
+/* Code version: v1.32.4-codex.0 */
 /* Human-message variants consume the existing Local resources primitives. */
 [data-wechat-refresh-copy] > p {
     white-space: pre-line;
@@ -68,7 +68,7 @@
 
 .wechat-conversation-back {
     flex: 0 0 auto;
-    margin-inline-start: calc(-1 * var(--workspace-article-pad-inline));
+    margin-inline-start: calc(var(--workspace-toggle-inline-start) - var(--workspace-article-pad-inline));
 }
 
 @media (min-width: 901px) {
@@ -83,12 +83,6 @@
     .browser-wechat-session .app-shell.is-sidebar-open .wechat-conversation-refresh,
     .browser-wechat-session .app-shell.is-sidebar-open .wechat-conversation-back {
         visibility: hidden;
-    }
-}
-
-@media (max-width: 560px) {
-    .wechat-conversation-back {
-        margin-inline-start: calc(var(--sidebar-overlay-inset-left) - var(--page-compact-edge-pad) - var(--workspace-article-pad-inline));
     }
 }
 

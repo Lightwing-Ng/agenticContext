@@ -1,4 +1,4 @@
-"""Session switching, capacity, and selected controls. Code version: v1.37.9-codex.0."""
+"""Session switching, capacity, and selected controls. Code version: v1.37.11-codex.0."""
 
 import json
 import re
@@ -1481,7 +1481,9 @@ def test_tunnel_project_folder_picker_selects_or_registers_chosen_roots(
         prompt = page.locator("[data-agent-tunnel-kickoff]")
         _assert_exact_project_kickoff(prompt, "alpha", alpha["identity"], 1)
         task = "Preserve this task while I choose a folder."
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill(prompt.input_value().replace("[describe your task].", task))
+        fixtures._set_overlay_sidebar(page, opened=True)
         project_path.fill(str(unregistered_root))
         page.locator('[data-agent-connection-mode][value="tunnel"]').dispatch_event("change")
         expect(project_path).to_have_value(str(unregistered_root))
@@ -3624,7 +3626,7 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         }),
     )
     def gemini_status(route):
-        gemini_status_requests.append(route.request.url)
+        gemini_status_requests.append(route.request)
         route.fulfill(json=_gemini_tunnel_status(
             state["origin"],
             state["authorization"],
@@ -3732,11 +3734,18 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         authorization_action = "approve" if width >= 900 else "deny"
         authorization_button = approve if authorization_action == "approve" else deny
         status_request_count = len(gemini_status_requests)
-        with page.expect_response("**/api/agent/tunnel/gemini/authorization"):
-            with page.expect_response(
-                "**/api/agent/tunnel/status?platform=gemini"
-            ):
+        # An older poll can finish during the click. Match a new request and its own response.
+        with page.expect_response("**/api/agent/tunnel/gemini/authorization") as decision:
+            with page.expect_request(
+                lambda request: decision.is_done()
+                and request.method == "GET"
+                and request.url.endswith("/api/agent/tunnel/status?platform=gemini")
+            ) as refresh:
                 authorization_button.click()
+        assert decision.value.ok
+        response = refresh.value.response()
+        assert response is not None and response.ok
+        assert refresh.value in gemini_status_requests[status_request_count:]
         assert authorization_requests == [{
             "action": authorization_action,
             "review_id": "review_frontend_0123456789abcdef",
@@ -3820,6 +3829,105 @@ def test_gemini_tunnel_switch_config_copy_and_secret_dom_boundary(
         expect(unsupported).to_contain_text("Choose ChatGPT or Gemini")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert errors == []
+    finally:
+        context.close()
+
+
+def test_gemini_tunnel_decision_pauses_polls_and_rechecks_a_replaced_review(
+    disposable_browser,
+    sidebar_server_url,
+):
+    """A delayed decision owns its review until the server explicitly confirms status."""
+    context = disposable_browser.new_context(viewport={"width": 390, "height": 900})
+    context.add_init_script(
+        """const nativeSetTimeout = window.setTimeout.bind(window);
+        window.__tunnelPollCallbacks = [];
+        window.setTimeout = (callback, delay, ...args) => {
+            if (typeof callback === 'function'
+                && String(callback).includes('refreshTunnelStatus()')
+                && String(callback).includes('scheduleTunnelPoll()')) {
+                window.__tunnelPollCallbacks.push(callback);
+            }
+            return nativeSetTimeout(callback, delay, ...args);
+        };"""
+    )
+    page = context.new_page()
+    review = {
+        "pending": True,
+        "review_id": "review_original_0123456789abcdef",
+        "redirect_uri": "https://consumer-callback.example/oauth/callback",
+        "redirect_host": "consumer-callback.example",
+        "expires_in": 599,
+    }
+    phase = "initial"
+    polls = []
+    decisions = []
+
+    def status(route):
+        polls.append(phase)
+        if phase == "unavailable":
+            route.fulfill(status=503, json={"error": "Status unavailable"})
+            return
+        payload = _gemini_tunnel_status(authorization=review)
+        if phase == "incomplete":
+            del payload["authorization"]
+        route.fulfill(json=payload)
+
+    def hold_decision(route):
+        decisions.append(route)
+        page.evaluate("window.__decisionPending = true")
+
+    page.route("**/api/agent/tunnel/status?platform=gemini", status)
+    page.route("**/api/agent/tunnel/gemini/authorization", hold_decision)
+    try:
+        page.goto(sidebar_server_url + "/agent/tunnel/gemini")
+        panel = page.locator("[data-agent-gemini-authorization]")
+        approve = panel.locator('[data-agent-gemini-authorization-action="approve"]')
+        deny = panel.locator('[data-agent-gemini-authorization-action="deny"]')
+        notice = panel.locator("[data-agent-gemini-authorization-status]")
+        expiry = panel.locator("[data-agent-gemini-authorization-expiry]")
+        state = page.locator("[data-agent-tunnel-state]")
+        expect(approve).to_be_enabled()
+        expect(expiry).to_have_text("599 seconds")
+        deny.click()
+        page.wait_for_function("window.__decisionPending === true")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+        assert len(decisions) == 1
+        assert decisions[0].request.post_data_json == {
+            "action": "deny",
+            "review_id": review["review_id"],
+        }
+        phase = "during decision"
+        poll_count = page.evaluate("window.__tunnelPollCallbacks.length")
+        assert poll_count > 0
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        assert "during decision" not in polls
+        assert page.evaluate("window.__tunnelPollCallbacks.length") == poll_count
+
+        phase = "unavailable"
+        decisions[0].fulfill(status=409, json={"error": "The review expired."})
+        expect(state).to_have_text("Status unavailable")
+        expect(notice).to_have_text("The review expired.")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+        page.wait_for_function(
+            "count => window.__tunnelPollCallbacks.length > count", arg=poll_count
+        )
+        phase = "incomplete"
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        expect(state).to_have_text("Configured")
+        expect(approve).to_be_disabled()
+        expect(deny).to_be_disabled()
+
+        phase = "replaced"
+        review.update(review_id="review_replaced_0123456789abcdef", expires_in=432)
+        page.evaluate("window.__tunnelPollCallbacks.at(-1)()")
+        expect(expiry).to_have_text("432 seconds")
+        expect(notice).to_have_text("")
+        expect(approve).to_be_enabled()
+        expect(deny).to_be_enabled()
+        assert len(decisions) == 1
     finally:
         context.close()
 
@@ -5288,10 +5396,12 @@ def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_serv
         page.locator('.agent-session-mode-combobox [data-agent-combobox-option="new"]').click()
         expect(page.locator("[data-agent-session-capacity]")).to_have_text("2")
         expect(page.locator("#agent_response_output")).to_be_hidden()
+        fixtures._set_overlay_sidebar(page, opened=False)
         ask = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(ask).to_be_disabled()
         prompt = page.locator("#agent_prompt_input")
         prompt.fill("A separate draft")
+        fixtures._set_overlay_sidebar(page, opened=True)
         page.locator("[data-execution-session-id=second]").click()
         expect(page.locator("#agent_response_question")).to_have_text("Prompt second")
         page.locator('.agent-session-mode-combobox [data-agent-combobox-trigger]').click()
@@ -5310,6 +5420,7 @@ def test_switch_sessions_and_stop_only_selected(disposable_browser, sidebar_serv
         assert geometry["scroll"] <= geometry["width"] + 1
         page.locator('.agent-session-mode-combobox [data-agent-combobox-trigger]').click()
         page.locator('.agent-session-mode-combobox [data-agent-combobox-option="new"]').click()
+        fixtures._set_overlay_sidebar(page, opened=False)
         expect(ask).to_be_enabled()
         assert not errors
     finally:
@@ -5477,6 +5588,7 @@ def test_new_session_explains_workspace_block_and_keeps_draft_until_unblocked(
         )
         page.locator("[data-agent-new-session]").click()
 
+        fixtures._set_overlay_sidebar(page, opened=False)
         status_copy = page.locator("#agent_response_status")
         ask = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(status_copy).to_have_attribute("data-status", "loading")
@@ -5745,7 +5857,9 @@ def test_new_session_inherits_selected_project_without_stopping_existing_task(
         expect(page.locator("#agent_response_question")).to_have_text(selected_agent["prompt"])
 
         prompt = page.locator("#agent_prompt_input")
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill("Start a separate task in the same project.")
+        fixtures._set_overlay_sidebar(page, opened=True)
         new_session = page.locator("[data-agent-new-session]")
         expect(new_session).to_have_class("secondary-button agent-new-session-button")
         placement = new_session.evaluate("""button => {
@@ -5786,9 +5900,8 @@ def test_new_session_inherits_selected_project_without_stopping_existing_task(
         expect(prompt).to_have_value("Start a separate task in the same project.")
         new_session.click()
         expect(prompt).to_have_value("")
+        fixtures._set_overlay_sidebar(page, opened=False)
         prompt.fill("Start the inherited project task.")
-        if width < 900:
-            page.locator("#sidebar_toggle").click()
 
         ask_button = page.get_by_role("button", name="Ask ChatGPT Web", exact=True)
         expect(ask_button).to_be_enabled()
