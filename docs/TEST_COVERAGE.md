@@ -1,6 +1,6 @@
 # Test Suite
 
-Test-suite version: `v1.14.0-codex.0`
+Test-suite version: `v1.14.1-codex.0`
 
 The authoritative test workflow, coverage baseline, isolation contract, and CI behavior are
 documented in [TESTING.md](TESTING.md). Use `./scripts/test.sh` and `./scripts/check.sh` on
@@ -99,8 +99,9 @@ This is a behavior map, not a claim of complete coverage or a current test-count
   resources `Update latest answers from Zhihu` action, its validated start route, bounded newest-first
   collection, polling, result banner, failure release, and expanded-drawer geometry over injected
   provider pages.
-- `test_demo_flight_agentic_crud.py`: controller CRUD in an ephemeral copy of an allowlisted
-  local demo fixture; source snapshots are read-only and the original is verified afterward.
+- `test_demo_flight_agentic_crud.py` checks controller CRUD, cold verification, and desktop and
+  narrow Chromium rendering in a temporary copy of a synthetic flight atlas. The test verifies
+  every allowlisted source digest again after teardown.
 
 - `test_config*.py` and `test_state.py`: persisted settings, account-name safety, startup
   hydration, task state transitions, and event retention.

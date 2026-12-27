@@ -1,6 +1,6 @@
 # Web Computer Use Agent
 
-Documentation version: `v3.78.0-claude.0`
+Documentation version: `v3.78.1-codex.0`
 
 ## Purpose
 
@@ -1105,13 +1105,14 @@ probe was not possible because the selected account is currently restricted. The
 send project content. Any live signed-in browser run must be treated as an external data transfer;
 confirm the target and data scope before sending a real project task.
 
-The local `demo_flight` controller acceptance treats the named Demo as immutable test input. It
-snapshots the SHA-256 digest of every `DEMO_FLIGHT_FILES` member, copies only that allowlist into a
-temporary workspace, exercises controller CRUD and cold verification in the copy, and recomputes
-every original allowlisted digest before returning. The automated test never modifies the original
-Demo project. A live `/agent/edge/chatgpt` task may edit that folder when it is selected as the
-current project; `demo_flight/README.md` documents that token-pool fallback, including
-`Highest available` live effort discovery rather than a hard-coded provider label.
+The `demo_flight` controller test creates a synthetic flight atlas, snapshots the SHA-256 digest
+of every `DEMO_FLIGHT_FILES` member, and copies that allowlist into a second temporary directory.
+It exercises controller CRUD, cold verification, and desktop and narrow browser acceptance in the
+copy. After teardown it rechecks the source digests. This test runs without a local demo project.
+
+A live `/agent/edge/chatgpt` task may edit a real project when the user selects it as the current
+workspace. The demo project's README documents token-pool fallback, including `Highest available`
+live effort discovery rather than a hard-coded provider label.
 
 On 27 Aug 2026, delayed Gemini hydration, Stop interruption, strict model proof, bounded diagnostic
 privacy, localized region gating, and transient navigation retry coverage passed 307 controller

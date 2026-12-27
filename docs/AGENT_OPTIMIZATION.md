@@ -1,6 +1,6 @@
 # OpenAI Site tools and Agent Optimization
 
-Documentation version: `v1.4.2-codex.0`
+Documentation version: `v1.4.3-codex.0`
 
 This project implements the shared Agent Optimization contract at
 `/Users/lightwing/Desktop/shared_docs/SHARED_AGENT_OPTIMIZATION.md`. That file owns the cross-project naming,
@@ -149,12 +149,11 @@ On Windows:
   tests/test_demo_flight_agentic_crud.py
 ```
 
-It snapshots the SHA-256 digest of every `DEMO_FLIGHT_FILES` member from the local `demo_flight`
-source, copies only that allowlist into an ephemeral workspace, exercises CRUD, cold verification,
-and the registered clean-Chromium `browser_acceptance` Action at desktop and narrow viewports there,
-then rechecks the complete original allowlist after teardown. The original Demo is read-only test
-input. Hosts without that complete local fixture skip this integration case rather than inventing
-browser evidence.
+The test creates a synthetic flight atlas with a small binary asset and a matching manifest in a
+temporary directory. It records SHA-256 digests for every `DEMO_FLIGHT_FILES` member, copies the
+allowlist into a separate workspace, and exercises CRUD and cold verification there. The registered
+`browser_acceptance` action checks the route rendered by JavaScript in clean Chromium contexts at
+desktop and narrow widths. The test verifies the source digests again after the copy is removed.
 
 Run the complete project gate with:
 
@@ -168,10 +167,8 @@ On Windows:
 $env:TZ='UTC'; .\scripts\check.ps1
 ```
 
-The suite uses pytest temporary runtime paths and disposable browser contexts where applicable. The
-local Demo acceptance additionally reads its named source project as immutable input. Tests do not
-open an authenticated profile, call a remote service, or touch the user-owned cache, logs, or
-settings.
+The suite uses temporary runtime paths and disposable browser contexts. These checks require
+no desktop project, authenticated profile, remote service, or user-owned cache, logs, or settings.
 
 Current automated evidence from 30 Aug 2026: all 9 shared Node contract cases and the focused
 registry, event-chain, Doctor, manifest, rendering, disposable-browser, and controller checks

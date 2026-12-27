@@ -1,6 +1,6 @@
 """Account and conversation-type filters share desktop and narrow UI contracts.
 
-Code version: v1.9.8-codex.0
+Code version: v1.9.9-codex.0
 """
 
 from __future__ import annotations
@@ -1319,7 +1319,7 @@ def test_conversation_back_stays_before_search_within_desktop_toolbar(
 @pytest.mark.parametrize("width", [1050, 390])
 @pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_partial_message_shadow_does_not_draw_blank_body_below_scrollport(
-    disposable_browser, wechat_server, width, color_scheme
+    disposable_browser, wechat_server, width, color_scheme, tmp_path
 ):
     """Clipped messages cannot cast a false empty bubble into the pagination rail."""
     context = disposable_browser.new_context(
@@ -1379,7 +1379,7 @@ def test_partial_message_shadow_does_not_draw_blank_body_below_scrollport(
                 """)
             difference = below_scrollport_difference()
             page.screenshot(
-                path=f"/tmp/wechat-bottom-{width}-{color_scheme}-{position}.png"
+                path=tmp_path / f"wechat-bottom-{width}-{color_scheme}-{position}.png"
             )
             if position == "end":
                 assert (
