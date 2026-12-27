@@ -1,6 +1,6 @@
 """Persist authenticated conversation summaries after full timeline validation.
 
-Code version: v1.2.12-codex.0
+Code version: v1.2.13-codex.0
 """
 
 from __future__ import annotations
@@ -460,12 +460,31 @@ def _install(connection, payload):
     return _TABLE, payload["resource_status"], tuple(accounts) if accounts is not None else None
 
 
+def _cache_key(repository, pin, key):
+    return str(repository.path.resolve()), _json(pin), hashlib.sha256(key).digest()
+
+
+def publication_snapshot(repository, pin, directory, key, unchanged):
+    """Repair a missed overview write before publishing account summaries."""
+    overview = _read_snapshot(directory, key, pin)
+    if overview is not None:
+        return overview
+    # A successful strict read can outlive a failed cache write. Only restore
+    # that exact verified generation and require an authenticated disk read.
+    cache_key = _cache_key(repository, pin, key)
+    with _LOCK:
+        payload = _SNAPSHOTS.get(cache_key)
+    if payload is None or not _write_snapshot(directory, key, payload, unchanged):
+        return None
+    return _read_snapshot(directory, key, pin)
+
+
 def load_conversation_snapshot(repository, connection, history_identity, *, live_account=None):
     """Reuse authenticated summaries; an unavailable optional cache is a miss."""
     try:
         pin = _pin(repository, history_identity)
         directory, key, key_identity = _storage(repository)
-        cache_key = str(repository.path.resolve()), _json(pin), hashlib.sha256(key).digest()
+        cache_key = _cache_key(repository, pin, key)
     except (OSError, ValueError, TypeError):
         return None
     with _LOCK:

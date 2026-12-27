@@ -1,6 +1,6 @@
 """Build exact, source-pinned browser pages outside document requests.
 
-Code version: v1.11.6-codex.0
+Code version: v1.12.0-codex.0
 """
 
 from collections import OrderedDict, deque
@@ -211,6 +211,12 @@ class WechatBrowserReadService:
 
     def _request_pin(self, parameters):
         pin = self._pin()
+        if not parameters.get("session") and parameters.get("account") and parameters.get("query"):
+            from .wechat_archive import wechat_archive_path
+            from .wechat_live_store import live_account_revision
+
+            revision = live_account_revision(wechat_archive_path(self.root), parameters["account"])
+            return (pin, revision) if revision else pin
         if not parameters.get("session") and parameters.get("chat_kind", "all") in {"all", "group"}:
             from .wechat_archive import wechat_archive_path
             from .wechat_live_store import live_group_rename_revision
@@ -348,6 +354,13 @@ class WechatBrowserReadService:
         return query_history(
             self.root, source="wechat", strict_wechat_timeline=strict_timeline, **parameters,
         )
+
+    def verified_account_page(self, parameters):
+        """Read the selected account independently of a pending global publication."""
+        if not parameters.get("account") or parameters.get("session") or parameters.get("query"):
+            raise ValueError("An unfiltered WeChat account list is required.")
+        self._validate_contacts(self.root / "messaging" / "wechat" / "contacts.sqlite3")
+        return self._load(parameters, strict_timeline=True)
 
     def _archive_replaced(self, pin):
         if not isinstance(pin, _ConversationPin) or not isinstance(pin.archive, _ArchivePin):

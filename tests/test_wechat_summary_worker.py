@@ -1,9 +1,11 @@
 """Exercise the prewarm worker's stable-input and lifetime contracts."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 from threading import Event
 from types import SimpleNamespace
+
+import pytest
 
 from app.core.storage import wechat_summary_worker as summaries
 
@@ -58,6 +60,41 @@ def test_failure_backoff_does_not_delay_a_new_publication(tmp_path, monkeypatch)
     ], prepare)
 
     assert attempted == [(5, "a"), (35, "a"), (41, "b")]
+
+
+@pytest.mark.parametrize("replaced", ("archive", "supplement"))
+def test_replaced_build_stays_pending_until_the_new_input_settles(tmp_path, monkeypatch, replaced):
+    worker = summaries.WechatSummaryWorker(tmp_path)
+    source = {"archive": "first", "supplement": "first"}
+    now = 0
+    attempts = []
+    states = []
+
+    def wait(delay):
+        nonlocal now
+        now += delay
+        states.append(worker._publication_state)
+        return len(states) <= 4, False
+
+    def prepare(identity, pin):
+        attempts.append((now, pin[replaced]))
+        if len(attempts) == 1:
+            source[replaced] = "second"
+            if replaced == "archive":
+                raise ValueError("The history changed during preparation")
+            return False
+        return True
+
+    monkeypatch.setattr(worker, "_wait", wait)
+    monkeypatch.setattr(summaries, "_file_identity", lambda _: source["archive"])
+    monkeypatch.setattr(summaries, "_pin", lambda *_: source.copy())
+    monkeypatch.setattr(summaries, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(worker, "_prepare", prepare)
+    worker._run()
+
+    assert attempts == [(5, "first"), (10, "second")]
+    assert "failed" not in states
+    assert states[-1] == "ready"
 
 
 def test_wake_stays_dormant_and_shutdown_releases_waiters(tmp_path, monkeypatch):

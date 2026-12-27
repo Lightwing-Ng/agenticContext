@@ -1,9 +1,9 @@
 """Store authenticated local changes and reader checkpoints in one transaction.
 
-Code version: v1.7.1-codex.0
+Code version: v1.8.0-codex.0
 """
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS events(
  time_basis TEXT NOT NULL, provenance TEXT NOT NULL, quality_flags TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS live_session_sequence ON events(conversation_id,sequence);
 CREATE INDEX IF NOT EXISTS live_session_time ON events(conversation_id,time_sort,ordinal,id);
+CREATE INDEX IF NOT EXISTS live_account_routes ON events(account,conversation_id,peer)
+ WHERE conversation_id<>'';
 CREATE INDEX IF NOT EXISTS live_server ON events(account,peer,server);
 CREATE INDEX IF NOT EXISTS live_sender ON events(sender_id,sequence);
 CREATE INDEX IF NOT EXISTS live_embedded ON events(sequence)
@@ -491,6 +493,136 @@ def _database_generation(path):
     return value.st_dev, value.st_ino, getattr(value, "st_birthtime_ns", 0)
 
 
+@contextmanager
+def _live_account_reader(history):
+    """Read route metadata at one WAL boundary, including on older stores."""
+    path = _path(history)
+    generation = _database_generation(path)
+    if generation is None:
+        yield None, None
+        return
+    try:
+        uri = _reader_uri(path)
+        if not uri:
+            raise LiveReadSourceChanged("The live database disappeared during the account read.")
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as live:
+            live.execute("BEGIN")
+            yield live, generation
+            if generation != _database_generation(path):
+                raise LiveReadSourceChanged("The live database changed during the account read.")
+    except (OSError, sqlite3.Error) as error:
+        raise LiveReadSourceChanged("Live account routes could not be checked.") from error
+
+
+def live_account_revision(history, account):
+    """Pin routed events and late file evidence without reading message bodies."""
+    with _live_account_reader(history) as (live, generation):
+        if live is None:
+            return ()
+        predicate = "e.conversation_id<>''" + (" AND e.account=?" if account else "")
+        args = (account.removeprefix("account:"),) if account else ()
+        count, latest = live.execute(
+            "SELECT count(*),max(sequence) FROM events e WHERE " + predicate, args,
+        ).fetchone()
+        if not count:
+            return ()
+        locator = media = 0
+        if live.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_locators'").fetchone():
+            locator = live.execute(
+                "SELECT COALESCE(MAX(l.rowid),0) FROM media_locators l "
+                "CROSS JOIN events e ON e.id=l.event_id WHERE " + predicate, args,
+            ).fetchone()[0]
+        if live.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retained_media'").fetchone():
+            media = live.execute(
+                "SELECT COALESCE(MAX(r.rowid),0) FROM retained_media r "
+                "CROSS JOIN events e ON e.id=r.event_id AND e.account=r.account AND e.peer=r.peer WHERE "
+                + predicate, args,
+            ).fetchone()[0]
+        return generation, count, latest, locator, media
+
+
+def live_account_sessions(history, account, *, peers=None):
+    """Pin all routed sessions and late file evidence at one account read boundary."""
+    owner = account.removeprefix("account:")
+    if not owner or owner == account:
+        return {}
+    with _live_account_reader(history) as (live, generation):
+        if live is None:
+            return {}
+        scope = " WHERE e.account=? AND e.conversation_id<>'' GROUP BY e.conversation_id,e.peer"
+
+        def revisions(table, binding=""):
+            if not live.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                return {}
+            return {
+                (session, peer): revision
+                for session, peer, revision in live.execute(
+                    f"SELECT e.conversation_id,e.peer,max(r.rowid) FROM {table} r "
+                    "CROSS JOIN events e ON e.id=r.event_id" + binding + scope, (owner,),
+                )
+            }
+
+        routes = {}
+        for session, peer, count, latest in live.execute(
+            "SELECT e.conversation_id,e.peer,count(*),max(e.sequence) FROM events e" + scope, (owner,),
+        ):
+            if _SESSION.fullmatch(session):
+                routes.setdefault(session, {})[peer] = count, latest
+        if not routes:
+            return {}
+        media = revisions("retained_media", " AND r.account=e.account AND r.peer=e.peer")
+        locators = revisions("media_locators")
+        pins = {}
+        for session, candidates in routes.items():
+            if peers is not None and session in peers:
+                peer = peers[session]
+            elif peers is None and len(candidates) == 1:
+                peer = next(iter(candidates))
+            else:
+                # A new room has no archive row yet. Require its exact native route.
+                peer = next((p for p in candidates if _native_group_session(owner, p) == session), None)
+            if peer not in candidates:
+                continue
+            count, latest = candidates[peer]
+            pins[session] = LiveSessionPin(
+                generation, latest, count, media_revision=media.get((session, peer), 0),
+                locator_revision=locators.get((session, peer), 0),
+            )
+        return pins
+
+
+def live_group_rows(connection, history, account, *, existing=()):
+    """Expose only new native groups that resolve through the explicit detail route."""
+    from .wechat_global_refresh import _has_verified_native_partition
+
+    owner = account.removeprefix("account:")
+    if not _has_verified_native_partition(connection, account, owner):
+        return []
+    partition = "ios-" + hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()
+    known = set(existing)
+    rows = []
+    with _live_account_reader(history) as (live, _):
+        if live is None:
+            return rows
+        routes = live.execute(
+            "SELECT DISTINCT conversation_id,peer FROM events WHERE account=? AND conversation_id<>''",
+            (owner,),
+        )
+        for session, peer in routes:
+            if session in known or session != _native_group_session(owner, peer):
+                continue
+            if connection.execute("SELECT 1 FROM main.conversations WHERE id=?", (session,)).fetchone():
+                continue
+            # Live timestamps use one fixed offset. Retain the source values at both ends.
+            stats = live.execute(
+                "SELECT count(*),min(time_sort),max(time_sort),min(timestamp_value),max(timestamp_value) "
+                "FROM events WHERE account=? AND conversation_id=? AND peer=?",
+                (owner, session, peer),
+            ).fetchone()
+            rows.append([session, partition, account, peer, peer, "group", *stats, ""])
+    return rows
+
+
 @dataclass(frozen=True)
 class _DirectRoute:
     session: str
@@ -720,6 +852,11 @@ def live_timeline(connection, history, upstream, conversation, *, verified_event
         connection.execute("ATTACH DATABASE ? AS live_capture", (uri,))
         if _database_generation(path) != read_pin.database:
             raise LiveReadSourceChanged("The live database changed while opening the conversation.")
+    # A list reader rolls back each room's temporary projection. The read-only
+    # attachment survives the savepoint, but no other room may reuse its scope.
+    if not connection.execute(
+        "SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name='live_scope'"
+    ).fetchone():
         connection.execute(
             "CREATE TEMP TABLE live_scope(session TEXT,owner TEXT,peer TEXT,revision INTEGER,"
             "native TEXT,media_revision INTEGER,locator_revision INTEGER)"
