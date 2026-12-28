@@ -1,7 +1,54 @@
-/* Code version: v1.2.0-codex.0 */
+/* Code version: v1.2.1-codex.0 */
 
 (function initializeBrowserSessionActions() {
     "use strict";
+
+    // Media sessions and text answerers use the same local cache task status.
+    async function waitForSessionRefresh(statusUrl, signal, task) {
+        let failedReads = 0;
+        while (true) {
+            signal.throwIfAborted();
+            await new Promise((resolve) => {
+                const timer = window.setTimeout(() => {
+                    signal.removeEventListener("abort", cancel);
+                    resolve();
+                }, 1_000);
+                function cancel() {
+                    window.clearTimeout(timer);
+                    resolve();
+                }
+                signal.addEventListener("abort", cancel, { once: true });
+            });
+            signal.throwIfAborted();
+            let snapshot = null;
+            try {
+                const response = await fetch(statusUrl, {
+                    signal,
+                    cache: "no-store",
+                    headers: { Accept: "application/json" },
+                });
+                if (response.ok) snapshot = await response.json();
+            } catch (_error) {
+                // A transient connection or decoding error counts as a failed read.
+            }
+            signal.throwIfAborted();
+            if (snapshot?.phase === "failed" || snapshot?.last_error) {
+                throw new Error(snapshot.last_error || `The ${task} failed.`);
+            }
+            if (snapshot?.phase === "stopped") {
+                throw new Error(`The ${task} was stopped before it finished.`);
+            }
+            if (typeof snapshot?.running !== "boolean") {
+                if (++failedReads >= 5) {
+                    throw new Error(`Lost contact with the local service during the ${task}.`);
+                }
+                continue;
+            }
+            failedReads = 0;
+            if (!snapshot.running) return snapshot;
+        }
+    }
+    window.waitForSessionRefresh = waitForSessionRefresh;
 
     const root = document.querySelector("[data-browser-session-actions]");
     if (!(root instanceof HTMLElement)) return;
@@ -39,10 +86,6 @@
         added: "answerer_added",
         changed: "answerer_changed",
         checked: "answerer_checked",
-    });
-
-    const wait = (milliseconds) => new Promise((resolve) => {
-        window.setTimeout(resolve, milliseconds);
     });
 
     const formatCount = (count) => new Intl.NumberFormat("en-US").format(count);
@@ -99,47 +142,26 @@
 
     showZhihuRefreshResult();
 
-    async function waitForZhihuRefresh(statusUrl) {
-        let failedReads = 0;
-        while (true) {
-            await wait(1_000);
-            let snapshot = null;
-            try {
-                const statusResponse = await fetch(statusUrl, {
-                    cache: "no-store",
-                    headers: { Accept: "application/json" },
-                });
-                if (statusResponse.ok) snapshot = await statusResponse.json();
-            } catch (_error) {
-                snapshot = null;
-            }
-            if (snapshot === null) {
-                failedReads += 1;
-                if (failedReads >= 5) {
-                    throw new Error("Lost contact with the local service while updating Zhihu answers.");
-                }
-                continue;
-            }
-            failedReads = 0;
-            if (snapshot.running) continue;
-            if (snapshot.last_error || snapshot.phase === "failed") {
-                throw new Error(snapshot.last_error || "The Zhihu answer update failed.");
-            }
-            if (snapshot.phase === "stopped") {
-                throw new Error("The Zhihu answer update was stopped before it finished.");
-            }
-            return snapshot.performance_metrics || {};
-        }
-    }
-
     async function refreshZhihuAnswerer(button) {
         const profileUrl = button.dataset.browserZhihuAnswererUrl || "";
         if (!profileUrl || button.disabled) return;
 
         const idleLabel = button.getAttribute("aria-label") || "";
+        const controller = new AbortController();
+        const { signal } = controller;
+        function reset() {
+            button.disabled = false;
+            button.removeAttribute("aria-busy");
+            button.setAttribute("aria-label", idleLabel);
+            button.title = idleLabel;
+        }
         const waitNotice = window.CacheWaitModal?.show({
             title: "Updating Zhihu answers",
             copy: "Checking Zhihu for this answerer’s newest answers. The browser stays in the background.",
+            onDismiss() {
+                controller.abort();
+                reset();
+            },
         });
         button.disabled = true;
         button.setAttribute("aria-busy", "true");
@@ -149,6 +171,7 @@
         try {
             const startResponse = await fetch(zhihuRefreshEndpoint, {
                 method: "POST",
+                signal,
                 cache: "no-store",
                 headers: {
                     Accept: "application/json",
@@ -161,7 +184,11 @@
                 throw new Error(startPayload.error || "Unable to start the Zhihu answer update.");
             }
 
-            const metrics = await waitForZhihuRefresh(startPayload.status_url || "/api/zhihu/status");
+            const snapshot = await waitForSessionRefresh(
+                startPayload.status_url || "/api/zhihu/status", signal, "Zhihu answer update",
+            );
+            signal.throwIfAborted();
+            const metrics = snapshot.performance_metrics || {};
             const refreshedUrl = new URL(window.location.href);
             refreshedUrl.searchParams.set(
                 zhihuRefreshResultParameters.added,
@@ -177,11 +204,9 @@
             );
             window.location.assign(refreshedUrl.toString());
         } catch (error) {
+            if (signal.aborted) return;
             waitNotice?.finish();
-            button.disabled = false;
-            button.removeAttribute("aria-busy");
-            button.setAttribute("aria-label", idleLabel);
-            button.title = idleLabel;
+            reset();
             window.alert(error instanceof Error ? error.message : "Unable to update this answerer from Zhihu.");
         }
     }

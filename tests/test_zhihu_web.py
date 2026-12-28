@@ -1,6 +1,6 @@
 """Route and asset coverage for the formal Zhihu cache source.
 
-Code version: v1.8.3-codex.0
+Code version: v1.8.4-codex.0
 """
 
 from __future__ import annotations
@@ -404,7 +404,7 @@ def test_zhihu_answerer_detail_offers_a_latest_answers_update_action(tmp_path: P
         "data-zhihu-answerer-refresh-copy",
     ):
         assert hook in detail_body
-    assert "browser-session-actions.js?v=browser-session-actions-v1.2.0-codex.0" in detail_body
+    assert "browser-session-actions.js?v=browser-session-actions-v1.2.1-codex.0" in detail_body
     assert "data-browser-zhihu-answerer-refresh" not in index_body
     assert "data-zhihu-answerer-refresh-banner" not in index_body
 
