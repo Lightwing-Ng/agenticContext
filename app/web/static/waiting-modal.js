@@ -1,4 +1,4 @@
-/* Code version: v1.6.0-codex.0 */
+/* Code version: v1.6.1-codex.0 */
 
 (function initializeWaitingModal() {
     "use strict";
@@ -102,6 +102,7 @@
             copy: normalizedText(options.copy, "Please wait while the app completes your request on this computer."),
             details: options.details,
             progress: options.progress,
+            onDismiss: options.onDismiss,
         };
         const returnFocus = options.returnFocus;
         let timeoutId = 0;
@@ -158,8 +159,11 @@
     }
 
     function hide() {
+        const dismissed = Array.from(activeWaits.values());
         activeWaits.clear();
         renderLatestWait();
+        // Only opt-in requests stop watching their result on dismissal or page exit.
+        for (const wait of dismissed) wait.onDismiss?.();
     }
 
     function closeModal() {

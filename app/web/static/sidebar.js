@@ -1,4 +1,4 @@
-/* Code version: v1.31.4-codex.0 */
+/* Code version: v1.31.5-codex.0 */
 
 (function initializeSidebar() {
     "use strict";
@@ -49,7 +49,8 @@
     const agentRoutePattern = /^\/agent\/(?:safari|edge|chrome)\/(?:chatgpt|gemini|grok|claude)$/;
     const juryRoutePattern = /^\/jury(?:\/(?:edge|chrome))?$/;
     const iphoneRoutePattern = /^\/iphone$/;
-    const settingsCategoryPattern = /^#settings-(browser|downloads|llm|chatgpt|cloud|maintenance)$/;
+    const settingsCategoryPattern = /^#settings-(browser|downloads|llm|agent|cloud|general|storage)$/;
+    const styleTokensPath = "/settings/style-tokens";
     const dockLinks = sidebarDock
         ? Array.from(sidebarDock.querySelectorAll("[data-dock-section], [data-section-link]"))
         : [];
@@ -105,6 +106,7 @@
             return cacheSelectionPathPattern.test(normalizedPath) ? normalizedPath : "";
         }
         if (section === "settings") {
+            if (targetUrl.pathname === styleTokensPath) return styleTokensPath;
             if (targetUrl.pathname !== "/settings") return "";
             const categoryHash = settingsCategoryPattern.test(targetUrl.hash) ? targetUrl.hash : "";
             return `${targetUrl.pathname}${categoryHash}`;
@@ -171,6 +173,7 @@
     }
 
     function currentSettingsLocation() {
+        if (window.location.pathname === styleTokensPath) return styleTokensPath;
         if (settingsCategoryPattern.test(window.location.hash)) {
             return `${window.location.pathname}${window.location.hash}`;
         }
@@ -199,7 +202,7 @@
         if (normalizedPath === "/agent" || agentRoutePattern.test(window.location.pathname) || juryRoutePattern.test(window.location.pathname) || iphoneRoutePattern.test(window.location.pathname)) return "agent";
         if (cacheSelectionPathPattern.test(normalizedPath)) return "cache";
         if (window.location.pathname === "/browser") return "local-resources";
-        if (window.location.pathname === "/settings") return "settings";
+        if (window.location.pathname === "/settings" || window.location.pathname === styleTokensPath) return "settings";
         return "";
     }
 
