@@ -1,18 +1,26 @@
 # Shared UI workflow
 
-Documentation version: `v1.4.10-codex.0`
+Documentation version: `v1.4.11-codex.0`
 
 ## Live frosted surfaces
 
 Follow [Live frosted surfaces](../../shared_docs/SHARED_UI_LAYOUT_CONTRACT.md#live-frosted-surfaces)
-in layout contract v1.24.1. Paint a filtered parent on a separate layer when its
+in layout contract v1.24.2. Paint a filtered parent on a separate layer when its
 popover must sample the page. Use `tests/test_popover_glass_e2e.py` and
 `tests/test_scrollable_table_glass_e2e.py` to verify color transmission and
 loss of fine detail against a control with filtering disabled.
 
+Touch WebKit uses the shared 97% safety tint for cards, menus, the sidebar,
+and notifications. Keep the original backdrop filters enabled. At up to 900px,
+opening the drawer dismisses any portaled workspace filter and makes only the
+workspace inert. The global waiting dialog must still own taps above the drawer,
+its toggle, and notices. Run `AGENTIC_CONTEXT_SMOKE_BROWSER=webkit ./scripts/test.sh
+tests/test_browser_engine_smoke.py` and repeat with Chromium. These tests use
+simulated touch viewports and check stripe contrast, safe areas, and hit targets.
+
 ## Shared spring motion
 
-The central layout contract v1.24.1 delegates finite accelerated motion to
+The central layout contract v1.24.2 delegates finite accelerated motion to
 `../../shared_docs/SHARED_UI_MOTION_CONTRACT.md` v1.0.0. AgenticContext defines the
 shared `--motion-spring-080` CSS sample in `style.css` and resolves its finite
 motion aliases through that one token. The reference spring uses mass 1,
@@ -31,7 +39,7 @@ reversal, cancellation, and the resting geometry.
 
 ## Shared pagination range selection
 
-The central layout contract v1.24.1 defines an inclusive range destination as
+The central layout contract v1.24.2 defines an inclusive range destination as
 `clamp(current_page, range_start, range_end)`. Text, Media, and Prompts link
 targets and Agent conversation history buttons apply that rule for pointer and
 keyboard activation. Closed range menus use native `hidden` so keyboard traversal

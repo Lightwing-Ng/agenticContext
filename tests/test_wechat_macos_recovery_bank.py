@@ -1,6 +1,6 @@
 """Indexed Mac recovery keeps authenticated scopes, literal roles and original bytes.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from contextlib import closing
@@ -328,6 +328,10 @@ def test_bank_publishes_new_group_only_to_the_verified_owners_timeline(new_group
     assert {row["id"]: row["title"] for row in listing["conversations"]}[session] == "Authenticated new group"
     detail = repository.query(account=account, kind="group", session=session, persist_event_cache=False)
     assert detail["current"]["title"] == "Authenticated new group"
+    pending = query_wechat_history(fixture.root, account=account, chat_kind="all", strict_timeline=True)
+    discovered = next(row for row in pending.sessions if row.stable_id == session)
+    assert discovered.conversation_title == detail["current"]["title"]
+    assert discovered.message_count == detail["count"] == 1
     assert [row["text"] for row in detail["messages"]] == [packet["messages"][0]["text"]]
     assert repository.query(account="account:wxid_other", session=session, persist_event_cache=False)["current"] is None
     assert repository.query(account=account, kind="direct", session=session, persist_event_cache=False)["current"] is None
@@ -673,6 +677,10 @@ def test_latest_group_name_includes_the_verified_mac_recovery_timeline(bank_arch
     assert new_title.stable_id == old_title.stable_id == fixture.group_session
     detail = query_wechat_history(fixture.root, session=fixture.group_session)
     assert detail.current_session.conversation_title == new_title.conversation_title
+    pending = query_wechat_history(fixture.root, account="account:" + OWNER, chat_kind="all", strict_timeline=True)
+    recovered = next(row for row in pending.sessions if row.stable_id == fixture.group_session)
+    assert recovered.conversation_title == new_title.conversation_title
+    assert recovered.message_count == detail.total_count
     changes = detail.current_session.messaging["group_name_history"]["changes"]
     assert len(changes) == 1
     notice = next(item for item in detail.items if item.stable_id == changes[0]["message_id"])

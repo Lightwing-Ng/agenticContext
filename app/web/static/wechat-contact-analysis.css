@@ -1,4 +1,4 @@
-/* Code version: v1.5.5-codex.0 */
+/* Code version: v1.5.6-codex.0 */
 /* Contact statements adapt the shared shell, metrics, and scrollable table. */
 .wechat-contact-workspace .browser-heading-copy {
     flex-direction: column;
@@ -31,21 +31,7 @@
 
 .app-shell.is-sidebar-collapsed .wechat-contact-back,
 html.sidebar-memory-collapsed .app-shell .wechat-contact-back {
-    margin-inline-start: calc(var(--sidebar-toggle-left) - var(--workspace-article-pad-inline));
-}
-
-@media (max-width: 900px) {
-    .app-shell.is-sidebar-collapsed .wechat-contact-back,
-    html.sidebar-memory-collapsed .app-shell .wechat-contact-back {
-        margin-inline-start: calc(-1 * var(--workspace-article-pad-inline));
-    }
-}
-
-@media (max-width: 560px) {
-    .app-shell.is-sidebar-collapsed .wechat-contact-back,
-    html.sidebar-memory-collapsed .app-shell .wechat-contact-back {
-        margin-inline-start: calc(var(--sidebar-overlay-inset-left) - var(--page-compact-edge-pad) - var(--workspace-article-pad-inline));
-    }
+    margin-inline-start: calc(var(--workspace-toggle-inline-start) - var(--workspace-article-pad-inline));
 }
 
 .wechat-contact-search {

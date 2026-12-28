@@ -1,6 +1,6 @@
 # Gemini Tunnel setup
 
-Documentation version: `v1.4.1-codex.0`
+Documentation version: `v1.4.2-codex.0`
 
 Last verified against the linked provider documentation: 22 Sep 2026.
 
@@ -111,6 +111,11 @@ also binds the local decision to an opaque per-request review identity, so an ex
 request cannot be approved from a stale UI. It does not assume an undocumented consumer callback
 hostname. After the first approved code, its complete redirect URI is pinned for the life of the
 process.
+
+The panel pauses Gemini status polling while it sends your decision. It then reads the current
+review before allowing another decision. If the status check fails, the controls stay disabled
+until a later check confirms the pending request. A replacement request requires a fresh review,
+even when its callback URI matches the previous one.
 
 Saving the origin means the local OAuth/MCP gateway is configured; it does not prove that the
 reverse tunnel is running or that Gemini has connected. The sidebar changes to Active only after

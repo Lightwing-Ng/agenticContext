@@ -1,6 +1,6 @@
 """Focused regression tests for the local web console."""
 
-# Code version: v1.156.17-codex.0
+# Code version: v1.156.18-codex.0
 
 from __future__ import annotations
 
@@ -1065,7 +1065,7 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("Cached media browser", browser_body)
         self.assertIn('data-browser-source-filter', browser_body)
         self.assertEqual(browser_body.count('data-browser-source-filter-option='), 6)
-        self.assertIn('browser-source-filter.js?v=browser-source-filter-v1.6.2-codex.0', browser_body)
+        self.assertIn('browser-source-filter.js?v=browser-source-filter-v1.6.3-codex.0', browser_body)
         self.assertIn('class="trade-strategy-select form-select trade-strategy-trigger browser-source-filter-trigger"', browser_body)
 
         self.assertIn('class="trade-strategy-dropdown-option browser-source-filter-option', browser_body)
