@@ -1,0 +1,37 @@
+id	label	symbol	page	controls	related_assets	family	macOS	iOS	evidence	guidance	sha256
+X001	Unlocked	lock.open.fill	4	D37	P03	access	11.0	13.0	source-context	Show only after a successful unlock.	70f9dcfa161821b123805160bcda833ec05f496c1187149261d21b02743bca89
+X002	Approval pending	lock.badge.clock.fill	4	D53	P03	access	14.0	17.0	source-context	Keep the waiting state until a reply arrives.	02908cda332cbeae5b37da25cf8cff83e099db95c9302631a6bae275cf549f80
+X003	Access denied	lock.badge.xmark.fill	4	D53	P03	access	26.0	26.0	source-context	Use for explicit rejection only.	9ff2fa0bf532c565900081c7dd8e624b3f95039eb3c0a2366bf6317b80d3486e
+X004	Missing key	key.slash.fill	4	D37	P04	access	14.0	17.0	source-context	Prompt for the missing credential.	7ffe72b0164b9e344ffe8b582af1beff9d0cff9bddf5f89bc40d3ff89e5598ac
+X005	Verified	checkmark.shield.fill	4	D53	-	access	11.0	13.0	source-context	Name the account or permission checked.	98f43d11b7b03289fb0ca0d2964bd24e4cf4c02b81122599ebfa56802e7c4d0d
+X006	Verification failed	xmark.shield.fill	4	D53	-	access	11.0	13.0	source-context	Show the reason and offer a recheck.	79642d484df213152049c2aca8629b2d4d574ad2237dc40d0161d92973941b1d
+X007	Expired	clock.badge.xmark	4	D53	-	access	13.0	16.0	proposal-only	Request a fresh verification challenge.	5d5eae9e6a7ba84c5552b1d27d1da91d35f84eea464b05c48c6217b7d3bc6224
+X009	Connect	cable.connector	5	D37 D53	E10	connection	12.0	15.0	source-context	Label the destination before connecting.	3ef64f3ba87d109cef8ef1d4352b09112b125f2e05fd0670edd31cff1e64162c
+X010	Disconnect	cable.connector.slash	5	D37 D53	E10	connection	14.0	17.0	source-context	Keep the deliberate action reversible.	173784edaea7edaa1e5c8fc2e8d1db82847ff3f4297c5ffb3ee9c6343cd5202d
+X011	Service unreachable	network.slash	5	D53 D38	E10	connection	14.0	17.0	source-context	Preserve the last known task state.	8136f5f09a1b2904fde8d266b23c2015771e7c13552b02d1fb77f59e3ab54c16
+X012	Sync interrupted	exclamationmark.arrow.trianglehead.2.clockwise.rotate.90	5	D28	E08	connection	15.0	18.0	source-context	Check the stored revision before retrying.	e16f6ee39bd353c0cb0e950c80959d6f1b23310c9d93b80db55460c7749dfa14
+X013	Local store	externaldrive.fill	5	D23 D29 D54	F04	storage	11.0	14.0	source-context	Identify the store before a status check.	dc0e1df4495074a053f28629a17ae7c3d0ac6bd420bf8aaac0e6f4c4876d9fbc
+X014	Incomplete store	externaldrive.fill.badge.exclamationmark	5	D23 D29 D54	F04	storage	13.0	16.0	source-context	Say which data is short or out of date.	60662231f475f76eb96240ead41fe90ebd9b58ca290984e8b119b2b48e73e842
+X015	Archive copies	archivebox.fill	5	D52	F01	storage	11.0	13.0	source-context	Label each copy with its source.	43b6458a760a802c462646b6b8c7f9185e6b7cc809102256d9cf5d68982e8a8f
+X016	Download failed	square.and.arrow.down.badge.xmark.fill	5	D28 D38	F09 M11	download	15.1	18.1	source-context	Distinguish failure from a requested stop.	6193ccbe81af0be3b4f1146bf4930ff317cec74e98037c135bb0fae1f152c10b
+X017	Register folder	folder.fill.badge.plus	6	D37	F01	folder	11.0	13.0	source-context	Choose a folder to register with the agent.	14bfca584a497d0edb19b2f2b4542032f06d81030621f9af706ae22539bd6810
+X018	Remove registration	folder.fill.badge.minus	6	D37	F01	folder	11.0	13.0	source-context	Leave files and folder contents intact.	da557fa3b1964208d9ff3e14575913e10239566255e2faf75645b2bb598dbb77
+X019	Unavailable folder	folder.fill.badge.questionmark	6	D37	F01	folder	11.0	14.0	source-context	Keep a read-only project selectable.	3cf6f4074055b7c5254619cc0b0ced25a983e20e83596dac7f0310df5f159d33
+X020	Save prompt	bookmark	6	D15 D52	P14	saved_prompts	11.0	13.0	source-context	Offer Save for an unsaved item.	90ecb81c3676041d42a3201dad688e9c1019a183eebf8f3dcbd2651c85980d1d
+X021	Saved prompt	bookmark.fill	6	D15 D52	P14	saved_prompts	11.0	13.0	source-context	Show membership apart from Remove.	e5f5583a8a73227618d53ec596801d6216b47fe0364896ce8676bb0a64356620
+X022	Open original	arrow.up.right.square	6	D11 D52	F16	editing	11.0	13.0	source-context	Label the source that will open.	08a40704018dc03b0a1244fe704e25adb3ce2b768ce071817dccf8321317566b
+X023	Undo	arrow.uturn.backward	6	D11	G12	editing	11.0	14.0	source-context	Reverse the last edit or local removal.	d147d0a76a6bcbecdf68a7dd6a7e72b5461c1c55d175003894f1203886b6ff47
+X025	New session	bubble.and.pencil	7	D14 D37	C12	session	15.0	18.0	source-context	Start a new conversation.	1a184c0a6e4041626761be219dd8bb24f4a198be897f9e55a4536c9f09ff3817
+X026	Session list	bubble.left.and.bubble.right.fill	7	D14 D52	C12 C13	session	11.0	13.0	source-context	Choose an existing conversation.	336c67ad19907d1e27fe0a1097ca818b051bc59208f9b218e949e6ee8188d08a
+X027	Private chat	person.crop.circle	7	D52	-	session	11.0	13.0	source-context	Show one contact with a name.	a583f9d7692a3c13182a7f311bfe0c53070a02f4e31eea903f68caa07ddf8622
+X028	Group chat	person.2.fill	7	D52	C12	session	11.0	13.0	source-context	Keep the group name on the same line.	8217328b2d072852b532c3336b9f91d447e837782d74695e76a80e7f88b15b6f
+X029	Unclassified chat	person.crop.circle.badge.questionmark	7	D52	-	session	11.0	14.0	source-context	Keep unknown participants unresolved.	2d8fd0da0673117e505f156e4034071f8a26988fd9418e3e33ede8f9b2289a11
+X030	Voice message	waveform	7	D11 D52	M09 M10	resources	11.0	13.0	source-context	Identify audio without naming a service.	2551017cd7ab9f32746adfd48c9b2a9f1c9405a67df7c09bf61ac8c1724dec59
+X031	File attachment	document	7	D52	G10	resources	15.0	18.0	source-context	Use one sheet for a single file.	8ac19675075a56117e3cc036fa054053bb742027651741c44681e43af9978227
+X032	Receive updates	tray.and.arrow.down	7	D11 D52	E07 F06	resources	11.0	13.0	source-context	Fetch a new copy from the named source.	0d06003dad6d50e110ce0f98d8d4cd02377f9296e0e937d1d92af1250023f519
+X033	Filter active	line.3.horizontal.decrease.circle.fill	8	D13 D29	-	filter	12.0	15.0	source-context	Keep the chosen value visible.	9fd73e60d393be1aefbd9a11f55561e1e964626d4512fb2416259b40eee0bfea
+X034	Page ranges	ellipsis	8	D30	V01 V02	pagination	11.0	13.0	source-context	Open hidden ranges. Select the nearest page.	87052434ef9a22321c6b021fb752cd0dfa4dc397721df4650c97bf4beca1725b
+X078	Preview failed	photo.badge.exclamationmark	13	D11	M01	preview	15.0	18.0	source-context	Offer Retry after a failed preview.	e79a3d2a11be6859ddbea29a7da2ae1dc558f8501058d5dc989cbe901160119a
+X081	CNY amount	chineseyuanrenminbisign.circle.fill	14	D43	E02	currency	14.0	17.0	source-context	Keep CNY in the label, even with a badge.	41660e343889a3ef826b7399a020c67f558bb5a789512f1a4de377d2f5e380d9
+X082	CNY transfer	chineseyuanrenminbisign.arrow.trianglehead.counterclockwise.rotate.90	14	D43	E04	currency	15.0	18.0	source-context	Distinguish renminbi from yen in the name.	b8d411694f535baf272c7a10350e2529b4c58e74ca6e8e95bf79d258f64238ac
+X096	Call record	phone.fill	15	D52	-	resources	11.0	13.0	proposal-only	Keep direction unspecified unless recorded.	376905be05781716a2da092a4fd6aeccde66a98579880371be1ef6c979b4354e
