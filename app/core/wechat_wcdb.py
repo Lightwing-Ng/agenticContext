@@ -1,10 +1,10 @@
 """Decode bounded WeChat WCDB text without opening media or attachment files.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 
-Plaintext works on Python 3.13. Compressed cells require Python 3.14's optional
-``compression.zstd`` standard-library backend and, when applicable, the exact
-dictionary identified by the frame. No backend is imported for plaintext.
+Compressed cells require the optional standard-library ``compression.zstd``
+backend and, when applicable, the exact dictionary identified by the frame.
+No backend is imported for plaintext.
 """
 
 from __future__ import annotations
@@ -39,8 +39,17 @@ def _zstd_backend() -> Any:
         return importlib.import_module("compression.zstd")
     except ImportError as error:
         raise WCDBBackendUnavailableError(
-            "Compressed WCDB text requires Python 3.14 with compression.zstd"
+            "Compressed WCDB text requires Python 3.14 or newer with compression.zstd"
         ) from error
+
+
+def zstd_available() -> bool:
+    """Check whether this Python build can decode compressed cells locally."""
+    try:
+        _zstd_backend()
+    except WCDBBackendUnavailableError:
+        return False
+    return True
 
 
 def _blob(value: Any) -> bytes:

@@ -1,12 +1,13 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.3-codex.0
+Code version: v1.4.4-codex.0
 """
 
 from importlib.metadata import version
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,25 +40,59 @@ def _environment():
     return environment
 
 
-@pytest.mark.parametrize("version,accepted", [
-    ((3, 12), False), ((3, 13), True), ((3, 14), True), ((3, 15), True), ((4, 0), True),
-])
-def test_resolver_enforces_only_the_minimum(tmp_path, version, accepted):
-    """Exercise the actual version predicate with present and future version tuples."""
-    interpreter = tmp_path / "python probe"
-    interpreter.write_text(
-        f"#!{sys.executable}\nimport sys\nsys.version_info = {version!r}\nexec(sys.argv[2])\n"
+def _write_python_probe(path, source):
+    """Use the test interpreter even when its path contains spaces."""
+    # Restore script-style argv after Python consumes the -c argument.
+    program = "import sys\nsys.argv.pop(0)\n" + source
+    command = shlex.join([sys.executable, "-c", program])
+    path.write_text(f'#!/bin/sh\nexec {command} "$0" "$@"\n', encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _write_version_probe(interpreter, version):
+    """Execute the resolver's version check and simulate installed dependencies."""
+    _write_python_probe(
+        interpreter,
+        f"sys.version_info = {version!r}\n"
+        "if sys.argv[2].startswith('import sys;'):\n"
+        "    exec(sys.argv[2])\n",
     )
-    interpreter.chmod(0o755)
-    environment = _environment()
-    environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1"; resolve_python_bin', "resolver",
-         str(PROJECT_ROOT / "scripts/resolve_python.sh")],
+
+
+def _resolve_mode(environment, mode):
+    return subprocess.run(
+        ["bash", "-c", 'source "$1"; resolve_python_bin "$2"', "resolver",
+         str(PROJECT_ROOT / "scripts/resolve_python.sh"), mode],
         env=environment, capture_output=True, text=True, timeout=10,
     )
+
+
+@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+@pytest.mark.parametrize("version", [(3, 12), (3, 13), (3, 14), (3, 15), (4, 0)])
+def test_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
+    """Run the real version probe and simulate a fully prepared environment."""
+    accepted = version == (3, 14) if mode in {"test", "quality"} else version >= (3, 14)
+    interpreter = tmp_path / "python probe"
+    _write_version_probe(interpreter, version)
+    environment = _environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
+    result = _resolve_mode(environment, mode)
     assert (result.returncode == 0) == accepted, result.stderr
     assert result.stdout.strip() == (str(interpreter) if accepted else "")
+
+
+@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+def test_resolver_can_find_python314_after_unsupported_path_defaults(tmp_path, mode):
+    for name in ("python3", "python", "python3.14"):
+        probe = tmp_path / name
+        version = (3, 14) if name == "python3.14" else (3, 13)
+        _write_version_probe(probe, version)
+    environment = _environment()
+    environment.pop("AGENTIC_CONTEXT_PYTHON")
+    environment["PATH"] = str(tmp_path) + os.pathsep + environment["PATH"]
+    result = _resolve_mode(environment, mode)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(tmp_path / "python3.14")
 
 
 def test_requirements_checker_rejects_an_installed_version_outside_the_constraint(
@@ -107,8 +142,8 @@ def test_requirements_checker_validates_required_distributions(tmp_path, distrib
 def test_quality_resolver_rejects_importable_but_incompatible_dependencies(tmp_path):
     """Import success must not hide a direct requirement-version mismatch."""
     interpreter = tmp_path / "python probe"
-    interpreter.write_text(
-        f"#!{sys.executable}\nimport sys\n"
+    _write_python_probe(
+        interpreter,
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'):\n"
         "    exec(sys.argv[2])\n"
         "if sys.argv[1] == '-c' and 'runpy.run_path' in sys.argv[2]:\n"
@@ -117,9 +152,7 @@ def test_quality_resolver_rejects_importable_but_incompatible_dependencies(tmp_p
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import '):\n"
         "    raise SystemExit(0)\n"
         "exec(sys.argv[2])\n",
-        encoding="utf-8",
     )
-    interpreter.chmod(0o755)
     environment = _environment()
     environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
     result = subprocess.run(
@@ -256,12 +289,11 @@ def test_resolver_prefers_usable_path_python3_over_homebrew_style_installation(t
     shell_python3 = shell_bin / "python3"
     homebrew_python3 = homebrew_bin / "python3"
     for path in (shell_python3, homebrew_python3):
-        path.write_text(
-            f"#!{sys.executable}\nimport sys\n"
+        _write_python_probe(
+            path,
             "if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit(0)\n"
-            "exec(sys.argv[2])\n"
+            "exec(sys.argv[2])\n",
         )
-        path.chmod(0o755)
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
     environment["PATH"] = os.pathsep.join((str(shell_bin), str(homebrew_bin), environment["PATH"]))
@@ -277,19 +309,17 @@ def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path):
     """An unprepared PATH python3 is diagnosed before a prepared PATH fallback is selected."""
     missing = tmp_path / "python3"
     ready = tmp_path / "python"
-    missing.write_text(
-        f"#!{sys.executable}\nimport sys\n"
+    _write_python_probe(
+        missing,
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'): exec(sys.argv[2])\n"
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit(1)\n"
-        "exec(sys.argv[2])\n"
+        "exec(sys.argv[2])\n",
     )
-    ready.write_text(
-        f"#!{sys.executable}\nimport sys\n"
+    _write_python_probe(
+        ready,
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit(0)\n"
-        "exec(sys.argv[2])\n"
+        "exec(sys.argv[2])\n",
     )
-    missing.chmod(0o755)
-    ready.chmod(0o755)
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
     environment["PATH"] = str(tmp_path) + os.pathsep + environment["PATH"]
@@ -313,13 +343,12 @@ def test_runtime_resolver_skips_unprepared_host_but_respects_override(tmp_path):
     missing = tmp_path / "python3"
     ready = tmp_path / "python"
     for path, available in ((missing, False), (ready, True)):
-        path.write_text(
-            f"#!{sys.executable}\nimport sys\n"
+        _write_python_probe(
+            path,
             f"if 'runpy.run_path' in sys.argv[2]: raise SystemExit({0 if available else 1})\n"
             f"if 'import flask' in sys.argv[2]: raise SystemExit({0 if available else 1})\n"
-            "exec(sys.argv[2])\n"
+            "exec(sys.argv[2])\n",
         )
-        path.chmod(0o755)
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
     environment["PATH"] = str(tmp_path) + os.pathsep + environment["PATH"]
@@ -341,14 +370,15 @@ def test_runtime_resolver_uses_prepared_platform_fallback(tmp_path):
     missing = shell_bin / "python3"
     missing_python = shell_bin / "python"
     ready = tmp_path / "platform-python3"
-    for path, available in ((missing, False), (missing_python, False), (ready, True)):
-        path.write_text(
-            f"#!{sys.executable}\nimport sys\n"
+    for path, available in (
+        (missing, False), (missing_python, False), (shell_bin / "python3.14", False), (ready, True),
+    ):
+        _write_python_probe(
+            path,
             "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'): exec(sys.argv[2])\n"
             f"if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit({0 if available else 1})\n"
-            "exec(sys.argv[2])\n"
+            "exec(sys.argv[2])\n",
         )
-        path.chmod(0o755)
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
     environment["PATH"] = str(shell_bin) + os.pathsep + environment["PATH"]
@@ -380,16 +410,15 @@ def test_app_entrypoint_falls_back_to_prepared_checkout_venv(tmp_path):
     venv_bin = project / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     for candidate, ready in ((host_bin / "python3", False), (venv_bin / "python", True)):
-        candidate.write_text(
-            f"#!{sys.executable}\nimport sys\n"
+        _write_python_probe(
+            candidate,
             "if sys.argv[1] == 'main.py': print(sys.argv[0]); raise SystemExit(0)\n"
             "if sys.argv[2].startswith('import sys;'):\n"
             "    exec(sys.argv[2])\n"
             f"raise SystemExit({0 if ready else 1})\n",
-            encoding="utf-8",
         )
-        candidate.chmod(0o755)
     shutil.copy2(host_bin / "python3", host_bin / "python")
+    shutil.copy2(host_bin / "python3", host_bin / "python3.14")
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
     environment["PATH"] = str(host_bin) + os.pathsep + environment["PATH"]
@@ -411,12 +440,12 @@ def test_app_entrypoint_checks_runtime_dependencies_before_main(tmp_path):
         shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
     interpreter = tmp_path / "python-probe"
     marker = tmp_path / "launched"
-    interpreter.write_text(
-        f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+    _write_python_probe(
+        interpreter,
+        "from pathlib import Path\n"
         f"if sys.argv[1] != '-c': Path({str(marker)!r}).touch(); raise SystemExit(0)\n"
-        "if 'import flask' in sys.argv[2]: raise SystemExit(1)\nexec(sys.argv[2])\n"
+        "if 'import flask' in sys.argv[2]: raise SystemExit(1)\nexec(sys.argv[2])\n",
     )
-    interpreter.chmod(0o755)
     environment = _environment()
     environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
     result = subprocess.run([str(scripts / "run_app.sh")], env=environment,

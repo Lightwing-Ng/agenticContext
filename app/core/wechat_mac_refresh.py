@@ -1,6 +1,6 @@
 """Run explicit, bounded Mac WeChat refreshes in background workers.
 
-Code version: v1.19.1-codex.0
+Code version: v1.19.2-codex.0
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ from .wechat_refresh_receipts import (
     WechatRefreshReceipts,
     interrupted_status,
 )
+from .wechat_wcdb import zstd_available
 
 
 MAX_PACKET_BYTES = 128 * 1024**2
@@ -595,7 +596,7 @@ class WechatMacRefreshService:
 
     def _run(self, token, scope):
         try:
-            if sys.version_info[:2] < (3, 14):
+            if not zstd_available():
                 from .wechat_mac_refresh_worker import run_compatible_worker
 
                 if self._receipts is not None:

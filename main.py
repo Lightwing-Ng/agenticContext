@@ -1,6 +1,6 @@
 """Application entrypoint for agenticContext."""
 
-# Code version: v1.9.0-codex.0
+# Code version: v1.9.1-codex.0
 
 from __future__ import annotations
 
@@ -276,6 +276,8 @@ def _start_web_console() -> None:
 
 def main() -> None:
     """Start the local web console."""
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     _configure_bytecode_cache()
     _start_web_console()
 

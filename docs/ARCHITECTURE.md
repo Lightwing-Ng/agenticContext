@@ -1,12 +1,12 @@
 # Architecture guide
 
-Documentation version: `v1.78.9-codex.0`
+Documentation version: `v1.78.10-codex.0`
 
 ## Runtime flow
 
 ```text
 scripts/run_app.sh or scripts/run_app.ps1
-  -> Python 3.13 or newer runtime resolution
+  -> Python 3.14 or newer runtime resolution
   -> main.py (reload supervisor: owns the listening socket, restarts the serving child)
   -> main.py (serving child, optional template auto-reload, HTTP debugger disabled)
   -> structured logging setup
@@ -15,8 +15,9 @@ scripts/run_app.sh or scripts/run_app.ps1
   -> app.core services, browser sessions, downloaders, and local catalogs
 ```
 
-`main.py` is the only supported application entrypoint. The shell runtime resolver accepts Python
-3.13 or newer and the module itself remains runtime-agnostic before Flask is imported.
+`main.py` is the only supported application entrypoint. The launchers and `main()` require Python
+3.14 or newer. Direct execution checks the version before configuring caches or importing Flask.
+The `app` package enforces the same minimum for module and maintenance commands.
 It runs Flask in debug mode behind its own reload supervisor. The supervisor never builds
 services, and it waits for the serving child's browser cleanup on reload, interrupt, and
 termination instead of killing it as Werkzeug's stock supervisor does. See the debug mode
@@ -1454,10 +1455,11 @@ Publication reuses the existing staged bank and all-input identity
 checks under the canonical cross-process publication lock. Missing keys, unsupported
 or undecodable sources, and source races remain explicit partial or failure states;
 one readable shard never establishes complete account coverage.
-Python 3.13 application hosts delegate the same pipeline to a probed Python 3.14 or
-newer local worker for standard-library Zstd support. The fixed module, server-owned
-root and canonical session ID define its command; keys and message bodies never
-enter arguments or the bounded, whitelisted status transport. Parent EOF and explicit
+A supported host without `compression.zstd` delegates the same pipeline to a local
+Python 3.14 or newer worker that passes the backend and pipeline probes. Workers
+cannot delegate again. The fixed module, server-owned root and canonical session ID
+define the command. Keys and message bodies never enter arguments or the bounded,
+allowlisted status transport. Parent EOF and explicit
 cancellation reach the final publication guard.
 
 ### ChatGPT image cache

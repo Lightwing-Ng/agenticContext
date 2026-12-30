@@ -1,6 +1,6 @@
 """Download media from tweet URLs with yt-dlp."""
 
-# Code version: v1.12.1-codex.0
+# Code version: v1.12.2-codex.0
 
 from __future__ import annotations
 
@@ -288,7 +288,7 @@ def resolve_yt_dlp_command() -> list[str]:
 
     if is_windows_host():
         raise RuntimeError(
-            "yt-dlp is not installed. Run `py -3.13 -m pip install -r requirements.txt`."
+            "yt-dlp is not installed. Run `py -3.14 -m pip install -r requirements.txt`."
         )
     raise RuntimeError(
         "yt-dlp is not installed. Run `python3 -m pip install -r requirements.txt` "
@@ -305,7 +305,7 @@ def ensure_yt_dlp_available() -> list[str]:
     except RuntimeError as exc:
         if is_windows_host():
             raise RuntimeError(
-                "yt-dlp is not installed. Run `py -3.13 -m pip install -r requirements.txt`."
+                "yt-dlp is not installed. Run `py -3.14 -m pip install -r requirements.txt`."
             ) from exc
         raise RuntimeError(
             "yt-dlp is not installed. Run `python3 -m pip install -r requirements.txt` "

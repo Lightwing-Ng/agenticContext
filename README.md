@@ -1,6 +1,6 @@
 # agenticContext
 
-Documentation version: `v1.37.2-codex.0`
+Documentation version: `v1.37.3-codex.0`
 
 agenticContext is a local Flask web console for preserving and using AI context
 across conversations, media, prompts, projects, and browser agents. It caches
@@ -98,9 +98,9 @@ endpoint through port forwarding, a public tunnel, or a reverse proxy.
 
 ## Requirements
 
-- macOS or Windows with a supported Python 3.13 or newer interpreter; the resolver prefers the
-  host `python3` or the Windows `py -3` launcher when it is supported, then tries unversioned
-  platform installations
+- macOS or Windows with Python 3.14 or newer. The application prefers the host `python3`
+  or the Windows `py -3` launcher.
+- Python 3.14 for tests and quality checks on every platform
 - A signed-in session for browser-backed sources such as Microsoft Copilot. Browser options
   depend on the source and include Chrome and Edge on both platforms and Safari on macOS.
 - A signed-in Chrome or Edge session for the Zhihu Cache source or the optional Beta archive;
@@ -139,14 +139,14 @@ On Windows, run the PowerShell entrypoint instead:
 ```
 
 Set `AGENTIC_CONTEXT_SKIP_PLAYWRIGHT_INSTALL=1` only for an offline test-only dependency setup.
-`AGENTIC_CONTEXT_PYTHON` is an explicit Python 3.13 or newer override intended primarily for CI or
-local runtime compatibility.
+`AGENTIC_CONTEXT_PYTHON` selects an explicit interpreter. The version requirement for the
+selected command still applies.
 
 When the host interpreter also serves unrelated applications with incompatible dependencies,
-prepare a project-local environment and keep the override for setup, checks, and launch:
+use Python 3.14 to prepare one environment for setup, checks, and launch.
 
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 ./scripts/setup_python.sh
 ```
@@ -154,7 +154,7 @@ export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 On Windows:
 
 ```powershell
-py -3 -m venv .venv
+py -3.14 -m venv .venv
 $env:AGENTIC_CONTEXT_PYTHON = (Resolve-Path .venv\Scripts\python.exe)
 .\scripts\setup_python.ps1
 ```
@@ -215,7 +215,7 @@ Start with the [documentation index](docs/README.md) to distinguish current cont
 
 ## Project Layout
 
-- `main.py`: supported Python 3.13 or newer entrypoint
+- `main.py`: Python 3.14 or newer application entrypoint
 - `app/core/`: cache services, browser automation, downloaders, state, storage, and logging
 - `app/web/`: Flask routes, templates, static assets, and the local-media browser
 - `tests/`: deterministic unit and Flask integration coverage

@@ -1,6 +1,6 @@
 """Compatible workers keep secret data out of argv and cooperate with cancellation.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from io import BytesIO, StringIO
@@ -262,6 +262,19 @@ def test_explicit_unsupported_interpreter_does_not_silently_fallback(
     assert len(calls) == 1 and calls[0][0] == str(executable)
 
 
+def test_worker_without_zstd_stops_before_starting_another_refresh(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(worker, "zstd_available", lambda: False)
+    monkeypatch.setattr(worker.sys, "argv", [
+        "worker", "--local-store", str(tmp_path), "--session", SESSION,
+    ])
+    monkeypatch.setattr(
+        refresh, "WechatMacRefreshService",
+        lambda *_args, **_kwargs: pytest.fail("A worker without Zstd started a refresh"),
+    )
+    assert worker._main() == 1
+    assert json.loads(capsys.readouterr().out)["state"] == "failed"
+
+
 def test_child_stdin_eof_cancels_instead_of_leaving_an_orphan(
     tmp_path, monkeypatch, capsys
 ):
@@ -289,6 +302,7 @@ def test_child_stdin_eof_cancels_instead_of_leaving_an_orphan(
         def shutdown(self, **_kwargs):
             stopped.set()
 
+    monkeypatch.setattr(worker, "zstd_available", lambda: True)
     monkeypatch.setattr(refresh, "WechatMacRefreshService", Service)
     monkeypatch.setattr(
         worker,
@@ -422,6 +436,7 @@ def test_child_emits_changed_safe_progress_frames_and_member_snapshot_result(
         def shutdown(self, **_kwargs):
             stopped.set()
 
+    monkeypatch.setattr(worker, "zstd_available", lambda: True)
     monkeypatch.setattr(refresh, "WechatMacRefreshService", Service)
     monkeypatch.setattr(
         worker,

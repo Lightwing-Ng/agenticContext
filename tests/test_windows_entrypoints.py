@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.0-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.1-codex.0."""
 
 import os
 from pathlib import Path
@@ -77,7 +77,7 @@ def test_windows_gate_rejects_success_without_fresh_coverage(tmp_path, stale_rep
             encoding="utf-8",
         )
     fake_python = tmp_path / "fake-python.cmd"
-    fake_python.write_text('@echo off\nif "%~1"=="-c" echo 3.13\nexit /b 0\n', encoding="utf-8")
+    fake_python.write_text('@echo off\nif "%~1"=="-c" echo 3.14\nexit /b 0\n', encoding="utf-8")
     if stale_report:
         report = tmp_path / "test-results/coverage.json"
         report.parent.mkdir()
@@ -124,7 +124,7 @@ def test_windows_gate_discovers_javascript_tests_and_rejects_empty_suites(tmp_pa
                 encoding="utf-8",
             )
     interpreter = tmp_path / "fake-python.cmd"
-    interpreter.write_text('@echo off\nif "%~1"=="-c" echo 3.13\nexit /b 0\n', encoding="utf-8")
+    interpreter.write_text('@echo off\nif "%~1"=="-c" echo 3.14\nexit /b 0\n', encoding="utf-8")
     environment = _windows_environment()
     environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
     result = subprocess.run(
@@ -193,7 +193,7 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
         "playwright": 'if "%~2"=="playwright" exit /b 23',
     }[stage]
     interpreter.write_text(
-        '@echo off\nif "%~1"=="-c" (\n echo 3.13\n exit /b 0\n)\n'
+        '@echo off\nif "%~1"=="-c" (\n echo 3.14\n exit /b 0\n)\n'
         + condition + "\nexit /b 0\n", encoding="utf-8",
     )
     environment = _windows_environment()
@@ -217,11 +217,12 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
     assert "Environment is ready." not in result.stdout
 
 
-@pytest.mark.parametrize("version,accepted", [
-    ("3.12", False), ("3.13", True), ("3.14", True), ("3.15", True), ("4.0", True),
-    ("invalid", False),
-])
-def test_windows_resolver_minimum_version(tmp_path, version, accepted):
+@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+@pytest.mark.parametrize("version", ["3.12", "3.13", "3.14", "3.15", "4.0", "invalid"])
+def test_windows_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
+    accepted = version == "3.14" or (
+        mode in {"version", "runtime"} and version in {"3.15", "4.0"}
+    )
     interpreter = tmp_path / "version-probe.cmd"
     interpreter.write_text(f"@echo off\necho {version}\nexit /b 0\n", encoding="utf-8")
     environment = _windows_environment()
@@ -232,6 +233,8 @@ def test_windows_resolver_minimum_version(tmp_path, version, accepted):
             "-NoProfile",
             "-File",
             str(PROJECT_ROOT / "scripts/resolve_python.ps1"),
+            "-Mode",
+            mode,
         ],
         env=environment,
         capture_output=True,

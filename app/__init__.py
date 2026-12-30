@@ -1,11 +1,16 @@
 """Application package.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 import sys
 
 import PIL
+
+
+# Direct module and maintenance commands can bypass the application launchers.
+if sys.version_info[:2] < (3, 14):
+    raise RuntimeError("agenticContext requires Python 3.14 or newer.")
 
 
 # CVE-2026-137940. Block both routes to the affected operators before

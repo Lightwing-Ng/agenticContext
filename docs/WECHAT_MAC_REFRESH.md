@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.9.0-codex.0`
+Documentation version: `v1.9.1-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -314,9 +314,10 @@ installation rolls back the candidate.
 
 ## Interpreter and shutdown
 
-The application still supports Python 3.13 or newer. A refresh requires the standard
-Zstandard capability provided by Python 3.14 or newer; a 3.13 application host probes
-a local compatible worker without replacing or restarting the host interpreter.
+The application requires Python 3.14 or newer. Refresh runs in process when the
+optional standard-library `compression.zstd` backend is available. A supported build
+without that backend probes a local Python 3.14 or newer worker with Zstandard.
+The worker must have the backend and cannot delegate again.
 `AGENTIC_CONTEXT_WECHAT_PYTHON` can select that worker explicitly. Only server-owned
 scope reaches its arguments, and public output is bounded and allowlisted.
 

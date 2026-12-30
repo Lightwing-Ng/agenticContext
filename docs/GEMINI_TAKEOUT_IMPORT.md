@@ -1,6 +1,6 @@
 # Gemini Takeout import and browser refresh protection
 
-Documentation version: `v2.0.2-codex.0`
+Documentation version: `v2.0.3-codex.0`
 
 The Gemini browser collector can expose only a rendered portion of a long conversation.
 An official Google Takeout export provides a separate source for recovering older text. The
@@ -20,7 +20,7 @@ them. No browser, credentials, network requests, or signed-in session is require
 
 ## Review, then apply
 
-Run the module from the repository with the supported Python 3.13 or newer interpreter:
+Run the module from the repository with the supported Python 3.14 or newer interpreter:
 
 ```bash
 python3 -m app.core.gemini_export_import "/path/to/Gemini Apps" \

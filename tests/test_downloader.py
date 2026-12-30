@@ -1,6 +1,6 @@
 """Tests for yt-dlp output classification and retry boundaries.
 
-Code version: v1.4.3-codex.0
+Code version: v1.4.4-codex.0
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from app.core.downloader import (
     build_cookies_from_browser_arg,
     count_downloaded_media_types,
     discard_oversized_downloads,
+    ensure_yt_dlp_available,
+    resolve_yt_dlp_command,
     is_existing_file_conflict,
     is_missing_media_skip_output,
     is_max_file_size_skip_output,
@@ -39,6 +41,18 @@ from app.core.downloader import (
     run_yt_dlp_with_retries,
 )
 from app.core.state import TaskState
+
+
+@pytest.mark.parametrize("resolve", [resolve_yt_dlp_command, ensure_yt_dlp_available])
+def test_missing_windows_downloader_recommends_supported_python(resolve) -> None:
+    with (
+        patch("app.core.downloader.subprocess.run") as probe,
+        patch("app.core.downloader.shutil.which", return_value=None),
+        patch("app.core.downloader.is_windows_host", return_value=True),
+        pytest.raises(RuntimeError, match=r"py -3\.14 -m pip install -r requirements\.txt"),
+    ):
+        probe.return_value.returncode = 1
+        resolve()
 
 
 def test_output_parsing_counts_media_and_classifies_skips(tmp_path) -> None:

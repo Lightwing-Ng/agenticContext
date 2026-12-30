@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.0-codex.0`
+Documentation version: `v1.54.1-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -324,7 +324,10 @@ waiting modal, while an active source journal or registry identity race stays
 `202/indexing`. Run these with `tests/test_wechat_contact_unavailable.py` and
 `tests/test_wechat_contact_analysis_routes.py`.
 
-Install the project dependencies with the supported Python 3.13 or newer workflow:
+Use Python 3.14 for every test and quality check, including direct pytest runs. Prepare
+the selected interpreter with the project setup wrapper before running the suite.
+The setup wrapper accepts newer runtimes. If the host default differs from Python 3.14,
+select a Python 3.14 environment explicitly as shown below.
 
 ```bash
 ./scripts/setup_python.sh
@@ -340,7 +343,7 @@ Use an isolated project environment when the host interpreter has dependencies o
 application:
 
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 ./scripts/setup_python.sh
 ```
@@ -348,7 +351,7 @@ export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 On Windows:
 
 ```powershell
-py -3 -m venv .venv
+py -3.14 -m venv .venv
 $env:AGENTIC_CONTEXT_PYTHON = (Resolve-Path .venv\Scripts\python.exe)
 .\scripts\setup_python.ps1
 ```
@@ -920,9 +923,10 @@ node --test tests/test_agent_optimization.mjs
   tests/test_agent_optimization_browser.py
 ```
 
-`AGENTIC_CONTEXT_PYTHON` may override the interpreter only when it resolves to Python 3.13 or newer.
-The resolver prefers a supported host `python3`, `python`, or Windows `py -3` launcher, then
-falls back to unversioned platform-specific Python installations.
+The runtime accepts Python 3.14 or newer. Tests and quality checks require Python 3.14.x.
+The POSIX test resolver tries `python3`, `python`, and `python3.14` on `PATH` before platform
+and project fallbacks. On Windows it tries `py -3.14`, then `python`. An explicit
+`AGENTIC_CONTEXT_PYTHON` must pass the same checks and disables fallback.
 
 ## Quality gate
 
@@ -999,8 +1003,8 @@ real-account completeness.
 
 ## CI portability contract
 
-GitHub Actions is the canonical clean-room gate. Linux and Windows retain complete Python 3.13
-minimum-version suites, partitioned into eight deterministic shards per platform. Linux
+GitHub Actions uses Python 3.14 for all quality jobs, including coverage aggregation.
+Linux and Windows each run the complete suite in eight deterministic shards. Linux
 `check` requires `check-shards`, `check-python314`, and `check-macos`. It does not depend on
 the Windows shards. The separate `check-windows` job requires `check-windows-shards`.
 Each aggregate requires its platform's successful shards, the exact test inventory, matching
@@ -1017,8 +1021,8 @@ required pytest case results before publishing its success receipt. The shard
 artifact includes `task-progress.xml` for review. Missing or skipped cases fail
 the gate.
 
-A separate Python 3.14 profile imports `compression.zstd` before running codec and storage tests,
-so missing dictionary support cannot silently skip that profile. The macOS profile exercises
+The codec and storage job imports `compression.zstd` before running its tests,
+so missing dictionary support fails the job. The macOS profile exercises
 native APFS compression, atomic inode swaps, AppleScript/AppKit, process locks, and isolated
 device-runtime boundaries. Its WebKit smoke checks real local rendering, theme changes, keyboard
 menus, and touch drawer hit testing at desktop, tablet, and phone sizes. Chromium remains the
@@ -1358,10 +1362,9 @@ headings. Fenced examples are not links. Remote URLs and references outside the 
 validated; shared references are printed separately because sibling files are absent in clean CI.
 The check does not claim to validate prose semantics, HTML anchors, or remote availability.
 
-The resolver checks the Python minimum version and the modules required by its runtime, test, or
-quality mode. Run the setup wrapper with the same interpreter used for tests. If the host default
-lacks dependencies, the POSIX resolver tries unversioned platform installations; set
-`AGENTIC_CONTEXT_PYTHON` only when a specific prepared Python 3.13 or newer executable is required.
+The resolver checks the selected mode's Python version, imports, and dependency constraints.
+Run the setup wrapper with the same Python 3.14 interpreter used for tests. Set
+`AGENTIC_CONTEXT_PYTHON` to select a specific prepared executable.
 A resolver pass does not establish compatibility of every future dependency release.
 
 Pinned native packet clocks are covered by `tests/test_wechat_forwarded_clocks.py`,

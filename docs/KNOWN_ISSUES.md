@@ -1,6 +1,6 @@
 # Known operating constraints and behavior-change history
 
-Documentation version: `v1.30.0-codex.0`
+Documentation version: `v1.30.1-codex.0`
 
 ## Private configuration reads on 24 Dec 2026
 
@@ -209,9 +209,9 @@ Documentation version: `v1.30.0-codex.0`
 - Windows file permissions use inherited ACLs rather than the explicit POSIX `0700`/`0600` mode
   bits applied on macOS. Local stores inherit the containing directory's ACL, except the OpenAI
   Tunnel credential and bearer files, which carry a verified owner-only DACL.
-- Prefer the `py -3` launcher on Windows; the resolver also accepts a `python` command that
-  resolves to Python 3.13 or newer. Do not assume `python3` exists. `AGENTIC_CONTEXT_PYTHON`
-  overrides the resolver on both platforms.
+- On Windows, the runtime prefers `py -3` and accepts Python 3.14 or newer. Test and quality
+  wrappers prefer `py -3.14` and require Python 3.14. Both can use `python` as a fallback.
+  `AGENTIC_CONTEXT_PYTHON` selects an explicit interpreter on both platforms.
 
 ## Safari Agent execution and source-only support on 14 Sep 2026
 

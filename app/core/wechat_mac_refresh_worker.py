@@ -1,6 +1,6 @@
-"""Delegate a Python 3.13 host refresh to a controlled compatible local worker.
+"""Run a bounded local refresh for a supported host without Zstandard.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .wechat_mac_refresh_status import (
     SAFE_FAILURE_MESSAGES,
     safe_progress,
 )
+from .wechat_wcdb import zstd_available
 
 
 MAX_OUTPUT_BYTES = 256 * 1024
@@ -318,6 +319,7 @@ def _main():
         if (
             sys.version_info[:2] < (3, 14)
             or not Path(arguments.local_store).is_absolute()
+            or not zstd_available()  # A worker must never delegate to another worker.
         ):
             raise RefreshError("The local refresh worker is unsupported.")
         from .wechat_mac_refresh import WechatMacRefreshService

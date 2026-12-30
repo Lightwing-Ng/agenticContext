@@ -1,6 +1,6 @@
 # Cache handoff and operating runbook
 
-Documentation version: `v1.35.3-codex.0`
+Documentation version: `v1.35.4-codex.0`
 
 This is the authoritative handoff document for the second Dock item, `Cache`.
 Read it before changing Cache routes, source switching, Text/Media behavior, local
@@ -45,7 +45,7 @@ separate yt-dlp and Node.js provider installation. The default location is
 `~/Library/Caches/agenticContext/youtube-runtime`. Set
 `AGENTIC_CONTEXT_YOUTUBE_RUNTIME` to use a different directory with the same
 layout. The following commands prepare the tested runtime from a new directory
-with Python 3.13 or newer, Node.js 22 or newer, and FFmpeg available.
+with Python 3.14 or newer, Node.js 22 or newer, and FFmpeg available.
 
 ```bash
 youtube_runtime="$HOME/Library/Caches/agenticContext/youtube-runtime"
@@ -904,8 +904,8 @@ cooldown, and the exact failure remains visible in the task event log.
 ## 9. Safe operator workflow
 
 Use the local Terminal (macOS) or PowerShell (Windows) as the runtime control surface. The project
-requires Python 3.13 or newer, without an upper-version cap. Use the setup, run, and
-test wrappers to resolve the host interpreter; `AGENTIC_CONTEXT_PYTHON` selects an explicit executable.
+requires Python 3.14 or newer at runtime. Test and quality wrappers require Python 3.14.
+Use `AGENTIC_CONTEXT_PYTHON` to select an explicit executable for the chosen wrapper.
 
 ### Before starting a sync
 

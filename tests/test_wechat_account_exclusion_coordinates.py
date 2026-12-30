@@ -1,12 +1,11 @@
 """Private, generation-bound native exclusion coordinates on the normal refresh path.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from contextlib import closing
 from hashlib import sha256
 import os
-from types import SimpleNamespace
 
 import pytest
 
@@ -54,7 +53,6 @@ def test_normal_refresh_retries_are_deduplicated_without_republishing_old_coordi
         return db
 
     monkeypatch.setattr(preparation, "read_database", read)
-    monkeypatch.setattr(service, "sys", SimpleNamespace(version_info=(3, 14)))
     inventory = preparation.inventory_global_refresh(root, registry, account_id=OWNER)
     previous = None
     for run in range(4):
@@ -111,7 +109,7 @@ def test_compatibility_worker_uses_only_public_receipt_digest(
 ):
     root, _history, _session, _records = refresh_archive
     registry = fixtures.Registry(tmp_path)
-    monkeypatch.setattr(service, "sys", SimpleNamespace(version_info=(3, 13)))
+    monkeypatch.setattr(service, "zstd_available", lambda: False)
     received = []
     def delegate(_root, _scope, _cancelled, *, account, account_receipt_id, on_progress):
         received.append(account_receipt_id)

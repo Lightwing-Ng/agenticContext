@@ -339,7 +339,7 @@ def _windows_metadata(monkeypatch, source, *, changed_field=None):
     def fstat(descriptor):
         state = real_os.fstat(descriptor)
         values = fields(state)
-        # This models CPython 3.13's distinct ctime semantics, even for a new file.
+        # Model a distinct ctime even for a newly created file.
         values["st_ctime_ns"] = values["st_birthtime_ns"] + 10_000
         if changed_field and (state.st_dev, state.st_ino) == source_inode:
             values["st_" + changed_field] += 1

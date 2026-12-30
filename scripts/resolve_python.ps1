@@ -1,5 +1,5 @@
 # agenticContext Python resolver.
-# Code version: v1.2.2-codex.1
+# Code version: v1.2.3-codex.0
 
 param(
     [ValidateSet("version", "runtime", "test", "quality")]
@@ -7,13 +7,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$TestMode = $Mode -in @("test", "quality")
+$PythonRequirement = if ($TestMode) { "Python 3.14" } else { "Python 3.14 or newer" }
+$LauncherArgument = if ($TestMode) { "-3.14" } else { "-3" }
 $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $null
 $env:AGENTIC_CONTEXT_RESOLVED_PYTHON_ARGS = $null
 
 function Test-SupportedPython([string]$Executable, [string[]]$Arguments = @()) {
     try {
         $version = & $Executable @Arguments -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-        if ($LASTEXITCODE -ne 0 -or ([version]$version -lt [version]'3.13')) {
+        if ($LASTEXITCODE -ne 0 -or [version]$version -lt [version]'3.14' -or
+            ($TestMode -and [version]$version -ne [version]'3.14')) {
             return $false
         }
         if ($Mode -eq "version") {
@@ -55,13 +59,13 @@ if ($ExplicitPython) {
         $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $ExplicitPython
         return
     }
-    throw "AGENTIC_CONTEXT_PYTHON must point to Python 3.13 or newer with compatible $Mode dependencies."
+    throw "AGENTIC_CONTEXT_PYTHON must point to $PythonRequirement with compatible $Mode dependencies."
 }
 
 $python = Get-Command py -ErrorAction SilentlyContinue
-if ($python -and (Test-SupportedPython $python.Source @("-3"))) {
+if ($python -and (Test-SupportedPython $python.Source @($LauncherArgument))) {
     $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python.Source
-    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON_ARGS = "-3"
+    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON_ARGS = $LauncherArgument
     return
 }
 
@@ -71,4 +75,4 @@ if ($python -and (Test-SupportedPython $python.Source)) {
     return
 }
 
-throw "Install Python 3.13 or newer, or set AGENTIC_CONTEXT_PYTHON to a supported interpreter."
+throw "Install $PythonRequirement, or set AGENTIC_CONTEXT_PYTHON to a supported interpreter."

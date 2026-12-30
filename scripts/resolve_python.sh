@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.3-codex.0
+# Code version: v1.5.4-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
@@ -48,11 +48,17 @@ _python_requirements_compatible() {
 resolve_python_bin() {
 	local mode="${1:-version}"
 	local candidate
+	local version_check='import sys; raise SystemExit(sys.version_info[:2] < (3, 14))'
 	local explicit_candidate="${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-}}"
 	local candidates=(
 		"$(command -v python3 2>/dev/null || true)"
 		"$(command -v python 2>/dev/null || true)"
+		"$(command -v python3.14 2>/dev/null || true)"
 	)
+
+	if [[ "$mode" == test || "$mode" == quality ]]; then
+		version_check='import sys; raise SystemExit(sys.version_info[:2] != (3, 14))'
+	fi
 
 	if [[ -n "$explicit_candidate" ]]; then
 		candidates=("$explicit_candidate")
@@ -77,9 +83,7 @@ resolve_python_bin() {
 			fi
 		done
 		checked_candidates+=("$candidate")
-		if ! "$candidate" -c \
-			'import sys; raise SystemExit(sys.version_info[:2] < (3, 13))' \
-			>/dev/null 2>&1; then
+		if ! "$candidate" -c "$version_check" >/dev/null 2>&1; then
 			continue
 		fi
 

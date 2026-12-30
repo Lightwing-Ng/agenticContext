@@ -1,6 +1,6 @@
 # iPhone control
 
-Documentation version: `v1.0.4-codex.0`
+Documentation version: `v1.0.5-codex.0`
 
 The Agent sidebar has three modes: Agentic, Jurors, and iPhone. Open
 `http://localhost:8666/iphone` on the Mac connected to your phone. The page provides
@@ -9,7 +9,7 @@ The implementation adapts iPhone Use 0.3.10 and its WebDriverAgent (WDA) runtime
 
 ## Requirements
 
-- macOS and the project's Python 3.13 or newer environment.
+- macOS and the project's Python 3.14 or newer environment.
 - Full Xcode, including its initial component installation and an Apple signing account.
   Command Line Tools alone cannot build and deploy WDA. Choose an Xcode release compatible
   with both this Mac and the phone's iOS version using Apple's

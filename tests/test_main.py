@@ -1,6 +1,6 @@
 """Focused regression tests for the application entrypoint.
 
-Code version: v1.6.0-codex.0
+Code version: v1.6.1-codex.0
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import main
 
 
 class MainEntrypointTests(unittest.TestCase):
-    """Validate runtime-agnostic startup and the normal Flask configuration."""
+    """Validate the runtime requirement and the normal Flask configuration."""
 
     def test_runtime_shutdown_cancels_contact_work_before_browser_cleanup(self) -> None:
         """A reloader must release executor work before Python joins its threads."""
@@ -431,14 +431,37 @@ while True:
                     process.kill()
                     process.wait(timeout=5)
 
-    def test_main_starts_web_console_with_python_314(self) -> None:
-        """The previous Python 3.14 runtime invokes the normal startup path."""
+    def test_main_rejects_unsupported_python_before_startup(self) -> None:
         with (
+            patch.object(main.sys, "version_info", (3, 13)),
+            patch.object(main, "_configure_bytecode_cache") as configure_cache,
             patch.object(main, "_start_web_console") as start_web_console,
+            self.assertRaisesRegex(SystemExit, r"Python 3\.14 or newer"),
         ):
             main.main()
 
-        start_web_console.assert_called_once_with()
+        configure_cache.assert_not_called()
+        start_web_console.assert_not_called()
+
+    def test_direct_module_import_rejects_unsupported_python(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.version_info = (3, 13); import app"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("agenticContext requires Python 3.14 or newer.", result.stderr)
+
+    def test_main_accepts_supported_python_versions(self) -> None:
+        for version in ((3, 14), (3, 15), (4, 0)):
+            with (
+                self.subTest(version=version),
+                patch.object(main.sys, "version_info", version),
+                patch.object(main, "_configure_bytecode_cache"),
+                patch.object(main, "_start_web_console") as start_web_console,
+            ):
+                main.main()
+                start_web_console.assert_called_once_with()
 
     def test_main_configures_local_bytecode_before_importing_the_application(self) -> None:
         """A cloud-backed checkout must not be the first bytecode read location."""

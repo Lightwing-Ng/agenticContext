@@ -1,6 +1,6 @@
-"""Verify faithful WCDB decoding and Python 3.13's explicit backend boundary.
+"""Verify faithful WCDB decoding with and without the optional Zstandard backend.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -79,6 +79,7 @@ def test_invalid_unicode_is_not_replaced(value, no_backend):
 
 
 def test_missing_backend_only_blocks_compressed_cells(no_backend):
+    assert not wechat_wcdb.zstd_available()
     for marker in (2, 3, 4, 5):
         with pytest.raises(WCDBBackendUnavailableError, match="Python 3.14"):
             decode_wcdb_text(b"compressed", marker)
@@ -213,11 +214,12 @@ def test_native_backend_round_trips_and_rejects_malformed_cells():
     try:
         backend = importlib.import_module("compression.zstd")
     except ImportError:
-        # Python 3.13 still verifies the explicit unsupported-runtime contract.
+        # A supported build can omit the optional Zstandard backend.
         with pytest.raises(WCDBBackendUnavailableError):
             decode_wcdb_text(bytes.fromhex("28b52ffd2000010000"), 4)
         return
 
+    assert wechat_wcdb.zstd_available()
     samples = [
         f"Synthetic archive message {index}: repeated phrase hello 中文 {index % 7}".encode()
         for index in range(200)

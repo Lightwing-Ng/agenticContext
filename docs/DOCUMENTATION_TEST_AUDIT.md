@@ -15,7 +15,7 @@ checkout were preserved. Three outdated Cache test contracts were repaired after
 
 | Finding | Result |
 | --- | --- |
-| Runnable guides still pinned a workstation-specific Python minor version | Current commands use project wrappers or unversioned host commands. Python 3.13 remains the minimum; historical commands retain their observed versions. |
+| Runnable guides still pinned a workstation-specific Python minor version | The audit moved commands to project wrappers or unversioned host commands. Python 3.13 was the minimum at the time. Historical commands retain their observed versions. |
 | Current UI entrypoints mixed the historical sibling name with the active checkout | Current references now match the shared ledger and verified `worthward` paths; historical records retain their original names. |
 | README still directed launches through PyCharm | The quick start now uses the native Terminal or PowerShell entrypoint. |
 | Current testing guidance mixed operating rules with old pass counts and incident logs | Added a documentation index and moved dated evidence into `TEST_HISTORY.md`; expanded the behavior-to-test map. |
