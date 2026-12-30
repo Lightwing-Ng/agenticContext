@@ -1,6 +1,6 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.2.0-codex.0
+Code version: v1.3.0-codex.0
 """
 
 import argparse
@@ -213,6 +213,76 @@ def test_checker_checks_physical_module_owner(checker_project, layout, conflict)
             assert "Cannot verify that Pillow" in result.stderr
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Creating symlinks can require elevated Windows privileges.")
+@pytest.mark.parametrize("layout", ["alias", "alias-only", "separate"])
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+def test_checker_counts_physical_distribution_once(checker_project, monkeypatch, layout, mode):
+    root = checker_project
+    deps = root / "deps"
+    installed = _install_synthetic_pillow(deps, "13.0.1")
+    (installed / "RECORD").write_text("PIL.py,,\n", encoding="utf-8")
+    if layout == "separate":
+        visible = _metadata(root, "Pillow", "13.0.1")
+        (visible / "RECORD").write_bytes((installed / "RECORD").read_bytes())
+    else:
+        (root / installed.name).symlink_to(installed, target_is_directory=True)
+    if layout != "alias-only":
+        (root / "PIL.py").symlink_to(deps / "PIL.py")
+    checks = [
+        _check(root, mode), _check(root, mode, "--check-imports"),
+        _resolve_posix(root, mode, monkeypatch),
+    ]
+    for result in checks:
+        assert result.returncode == int(layout == "separate"), result.stderr
+        if layout == "separate":
+            assert "Cannot verify that Pillow" in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Creating symlinks can require elevated Windows privileges.")
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+@pytest.mark.parametrize("claim", ["same-name", "other-name", "intermediate", "unrelated", "alias"])
+def test_checker_tracks_compound_package_links(checker_project, monkeypatch, mode, claim):
+    root = checker_project
+    middle = root / "package source"
+    package = middle / "PIL"
+    package.mkdir(parents=True)
+    payload = root / "implementation" / "PIL" / "__init__.py"
+    payload.parent.mkdir(parents=True)
+    conflict = claim in {"same-name", "other-name", "intermediate"}
+    version = "12.0.1" if conflict else "13.0.1"
+    payload.write_text(f"__version__ = {version!r}\n", encoding="utf-8")
+    (package / "__init__.py").symlink_to(payload)
+    if claim == "intermediate":
+        hop = root / "intermediate"
+        hop.mkdir()
+        (hop / "PIL").symlink_to(package, target_is_directory=True)
+        (root / "PIL").symlink_to(hop / "PIL", target_is_directory=True)
+        middle = hop
+    else:
+        (root / "PIL").symlink_to(package, target_is_directory=True)
+    selected = _metadata(root, "Pillow", "13.0.1")
+    (selected / "RECORD").write_text("PIL/__init__.py,,\n", encoding="utf-8")
+    if claim == "alias":
+        (middle / selected.name).symlink_to(selected, target_is_directory=True)
+    else:
+        other = _metadata(middle, "Pillow" if claim == "same-name" else "Other", "12.0.1")
+        (middle / "Other").mkdir()
+        (middle / "Other/__init__.py").touch()
+        name = "Other" if claim == "unrelated" else "PIL"
+        (other / "RECORD").write_text(f"{name}/__init__.py,,\n", encoding="utf-8")
+    observed = _run_project_python(
+        root, "-c", "import PIL, importlib.metadata as m; print(PIL.__version__, m.version('Pillow'))",
+    )
+    assert observed.stdout.strip() == f"{version} 13.0.1", observed.stderr
+    checks = [
+        _check(root, mode), _check(root, mode, "--check-imports"),
+        _resolve_posix(root, mode, monkeypatch),
+    ]
+    assert [check.returncode for check in checks] == [int(conflict)] * 3, checks
+    if conflict:
+        assert all("Cannot verify that Pillow" in check.stderr for check in checks)
+
+
 @pytest.mark.parametrize("kind", ["absent", "directory", "dangling", "link", "regular"])
 def test_checker_distinguishes_absent_and_invalid_record(checker_project, kind):
     root = checker_project
@@ -252,6 +322,23 @@ def test_posix_checks_loaded_module_location(checker_project, monkeypatch, mode,
         assert not resolved.stdout and f"Cannot import PIL for {mode}" in resolved.stderr
     else:
         assert Path(resolved.stdout.strip()).samefile(root / "probe")
+
+
+@pytest.mark.parametrize("mode,count", [("runtime", 7), ("test", 9), ("quality", 12)])
+def test_posix_probes_each_module_once(checker_project, monkeypatch, mode, count):
+    root = checker_project
+    _install_synthetic_pillow(root / "deps", "13.0.1")
+    expected = check_python_requirements.MODE_IMPORTS[mode]
+    for module in expected:
+        (root / "deps" / f"{module}.py").write_text(
+            "with open('imports', 'a', encoding='utf-8') as log: print(__name__, file=log)\n",
+            encoding="utf-8",
+        )
+    result = _resolve_posix(root, mode, monkeypatch)
+    assert result.returncode == 0, result.stderr
+    observed = (root / "imports").read_text(encoding="utf-8").splitlines()
+    assert len(observed) == count
+    assert set(observed) == set(expected)
 
 
 @pytest.mark.parametrize("mode,distribution,module", [
@@ -327,6 +414,31 @@ def test_external_checker_avoids_caller_stdlib_shadows(checker_project, shadow, 
     assert not (caller / "caller-imported").exists(), result.stderr
     assert result.returncode == expected, result.stderr
     if expected:
+        assert "Pillow 12.0.1 does not satisfy" in result.stderr
+
+
+@pytest.mark.parametrize("outside", [False, True])
+@pytest.mark.parametrize("version,status", [("13.0.1", 0), ("12.0.1", 1)])
+def test_checker_keeps_default_stdlib_with_relative_pythonpath(
+    checker_project, monkeypatch, outside, version, status,
+):
+    root = checker_project
+    caller = root.parent if outside else root
+    _install_synthetic_pillow(root / "deps", version)
+    if outside:
+        (caller / "deps").mkdir()
+        (caller / "deps/argparse.py").write_text(
+            "raise RuntimeError('caller shadow')\n", encoding="utf-8",
+        )
+    try:
+        relative = os.path.relpath(sys._stdlib_dir, caller)
+    except ValueError:
+        pytest.skip("The standard library and the temporary directory are on different drives.")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(("deps", relative)))
+    result = _check(root, "runtime", "--check-imports", cwd=caller)
+    assert result.returncode == status, result.stderr
+    assert "Traceback" not in result.stderr
+    if status:
         assert "Pillow 12.0.1 does not satisfy" in result.stderr
 
 
@@ -487,6 +599,7 @@ def test_import_probe_failure_rejects_the_candidate(tmp_path, monkeypatch, capsy
     attempts = []
 
     def unavailable(*args, **kwargs):
+        assert kwargs["timeout"] == 30
         attempts.append(args)
         raise failure
 

@@ -1,6 +1,6 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.8-codex.0
+Code version: v1.4.9-codex.0
 """
 
 from importlib.metadata import version
@@ -13,9 +13,6 @@ import subprocess
 import sys
 
 import pytest
-
-from scripts.check_python_requirements import MODE_IMPORTS
-
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Exercises POSIX executable scripts.")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -315,10 +312,14 @@ def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path, expe
     """An unprepared PATH python3 is diagnosed before a prepared PATH fallback is selected."""
     missing = tmp_path / "python3"
     ready = tmp_path / "python"
+    errors = [f"Cannot import {name} for quality" for name in expected.split()]
     _write_python_probe(
         missing,
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'): exec(sys.argv[2])\n"
-        f"raise SystemExit(sys.argv[2].removeprefix('import ') in {expected.split()!r})\n",
+        "if 'runpy.run_path' in sys.argv[2] and sys.argv[-1] == '--check-imports':\n"
+        f"    print(*{errors!r}, sep='\\n', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "raise SystemExit(91)\n",
     )
     _write_python_probe(
         ready,
@@ -333,13 +334,14 @@ def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path, expe
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0
     assert result.stdout.strip() == str(ready)
-    assert f"missing quality dependencies: {missing} ({expected})" in result.stderr
+    diagnostic = f"missing quality dependencies: {missing} ({'; '.join(errors)})"
+    assert diagnostic in result.stderr
 
     environment["AGENTIC_CONTEXT_PYTHON"] = str(missing)
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     assert result.stdout == ""
-    assert f"missing quality dependencies: {missing} ({expected})" in result.stderr
+    assert diagnostic in result.stderr
 
 
 def test_runtime_resolver_skips_unprepared_host_but_respects_override(tmp_path):
@@ -350,7 +352,6 @@ def test_runtime_resolver_skips_unprepared_host_but_respects_override(tmp_path):
         _write_python_probe(
             path,
             f"if 'runpy.run_path' in sys.argv[2]: raise SystemExit({0 if available else 1})\n"
-            f"if 'import flask' in sys.argv[2]: raise SystemExit({0 if available else 1})\n"
             "exec(sys.argv[2])\n",
         )
     environment = _environment()
@@ -380,8 +381,8 @@ def test_runtime_resolver_uses_prepared_platform_fallback(tmp_path):
         _write_python_probe(
             path,
             "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'): exec(sys.argv[2])\n"
-            f"if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit({0 if available else 1})\n"
-            "exec(sys.argv[2])\n",
+            f"if not {available}: print('Flask is not installed', file=sys.stderr)\n"
+            f"raise SystemExit({0 if available else 1})\n",
         )
     environment = _environment()
     environment.pop("AGENTIC_CONTEXT_PYTHON")
@@ -493,7 +494,7 @@ def test_iphone_mcp_probes_pillow_from_the_launch_directory(tmp_path, pillow_in_
 
 @pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
 def test_resolver_probes_project_imports_and_restores_caller(tmp_path, mode):
-    """Trace POSIX probes and compare the selected modules with the Windows checker."""
+    """Delegate all imports to the checker once, in the launch directory."""
     caller = tmp_path / "caller"
     project = tmp_path / "checkout"
     scripts = project / "scripts"
@@ -508,8 +509,8 @@ def test_resolver_probes_project_imports_and_restores_caller(tmp_path, mode):
         'case "$2" in\n'
         '  "import sys;"*) exit 0 ;;\n'
         '  "import runpy,"*) test "$3" = "$CHECKOUT/scripts/check_python_requirements.py" && '
-        'test "$5" = "$CHECKOUT/requirements.txt" && echo "$4" > checked ;;\n'
-        '  "import "*) echo "${2#import }" >> imports ;;\n'
+        'test "$5" = "$CHECKOUT/requirements.txt" && test "$6" = "--check-imports" && '
+        'echo "$4" >> checked ;;\n'
         '  *) exit 93 ;;\n'
         "esac\n",
         encoding="utf-8",
@@ -526,8 +527,7 @@ def test_resolver_probes_project_imports_and_restores_caller(tmp_path, mode):
     assert result.returncode == 0, result.stderr
     selected, after = result.stdout.splitlines()
     assert Path(selected) == probe.resolve() and Path(after) == caller.resolve()
-    assert (project / "checked").read_text().strip() == mode
-    assert set((project / "imports").read_text().splitlines()) == set(MODE_IMPORTS[mode])
+    assert (project / "checked").read_text().splitlines() == [mode]
 
 
 @pytest.mark.parametrize("wrapper,selector", [
@@ -611,6 +611,7 @@ def test_app_entrypoint_falls_back_to_prepared_checkout_venv(tmp_path):
             "if sys.argv[1] == 'main.py': print(sys.argv[0]); raise SystemExit(0)\n"
             "if sys.argv[2].startswith('import sys;'):\n"
             "    exec(sys.argv[2])\n"
+            f"if not {ready}: print('Flask is not installed', file=sys.stderr)\n"
             f"raise SystemExit({0 if ready else 1})\n",
         )
     shutil.copy2(host_bin / "python3", host_bin / "python")
@@ -640,7 +641,10 @@ def test_app_entrypoint_checks_runtime_dependencies_before_main(tmp_path):
         interpreter,
         "from pathlib import Path\n"
         f"if sys.argv[1] != '-c': Path({str(marker)!r}).touch(); raise SystemExit(0)\n"
-        "if 'import flask' in sys.argv[2]: raise SystemExit(1)\nexec(sys.argv[2])\n",
+        "if 'runpy.run_path' in sys.argv[2]:\n"
+        "    print('Flask is not installed', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "exec(sys.argv[2])\n",
     )
     environment = _environment()
     environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)

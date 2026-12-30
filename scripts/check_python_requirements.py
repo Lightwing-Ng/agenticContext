@@ -1,6 +1,6 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.2.1-codex.0
+Code version: v1.3.0-codex.0
 """
 
 import os
@@ -19,6 +19,13 @@ if __name__ == "__main__":
             for entry in os.environ["PYTHONPATH"].split(os.pathsep)
             if not os.path.isabs(entry)
         }
+        # Site initialization may have merged an explicit path with a default.
+        # Keep the interpreter's own library and extension directories available.
+        if _stdlib := getattr(sys, "_stdlib_dir", None):
+            for _directory in (_stdlib, os.path.join(_stdlib, "lib-dynload")):
+                _relative_paths.discard(os.path.normcase(os.path.abspath(_directory)))
+        if os.name == "nt":
+            _relative_paths.discard(os.path.normcase(os.path.join(sys.base_prefix, "DLLs")))
         sys.path[:] = [
             path for path in sys.path
             if os.path.normcase(os.path.abspath(path)) not in _relative_paths
@@ -26,7 +33,9 @@ if __name__ == "__main__":
 
 import argparse
 import base64
+from collections.abc import Callable, Iterator
 import csv
+from functools import cache
 import hashlib
 from importlib import metadata
 from importlib.machinery import all_suffixes
@@ -57,8 +66,7 @@ MODE_DISTRIBUTIONS = {
     | {"pip-audit", "pytest", "pytest-cov", "ruff", "beautifulsoup4"},
 }
 
-# Match the POSIX launcher's import probes, including names that differ from
-# their distribution names. The setup wrapper only checks the Python version.
+# Both resolvers use this list. The setup wrapper only checks the Python version.
 RUNTIME_IMPORTS = ("flask", "playwright", "yt_dlp", "pyarrow", "PIL", "markdown_it", "tiktoken")
 MODE_IMPORTS = {
     "runtime": RUNTIME_IMPORTS,
@@ -93,13 +101,16 @@ def _python_command() -> list[str]:
     return [sys.executable, "-B", *(arg for arg, enabled in options if enabled)]
 
 
-def _installed_record(distribution: metadata.Distribution) -> str | None:
-    """Only a genuinely absent manifest permits the conventional layout fallback."""
-    # PathDistribution.read_text suppresses access errors and broken links.
-    # Its public locate_file resolves installation files, not metadata files.
+def _metadata_path(distribution: metadata.Distribution) -> Path:
+    """Locate the metadata itself, not the installation root returned by locate_file."""
     if not isinstance(distribution, metadata.PathDistribution) or not hasattr(distribution, "_path"):
         raise ValueError("Cannot inspect the installed metadata directory")
-    info = Path(distribution._path)
+    return Path(distribution._path)
+
+
+def _installed_record(info: Path) -> str | None:
+    """Only a genuinely absent manifest permits the conventional layout fallback."""
+    # PathDistribution.read_text suppresses access errors and broken links.
     if info.suffix == ".egg-info" and info.is_file():
         return None
     manifest = info / "RECORD"
@@ -112,15 +123,15 @@ def _installed_record(distribution: metadata.Distribution) -> str | None:
     return manifest.read_text(encoding="utf-8")
 
 
-def _record_owns(record: str, root: Path, origin: Path) -> bool:
+def _record_owns(record: str, bases: set[Path], origin: Path) -> bool:
     """Require one matching installed file and honor any recorded size and digest."""
     found = False
-    basename = Path(origin.name)
+    basename = os.path.normcase(origin.name)
     for filename, checksum, size in csv.reader(io.StringIO(record), strict=True):
-        candidate = root / filename
-        if Path(candidate.name) != basename or not candidate.is_file():
+        if os.path.normcase(os.path.basename(filename)) != basename:
             continue
-        if not candidate.samefile(origin):
+        candidates = (base / filename for base in bases)
+        if not any(path.is_file() and path.samefile(origin) for path in candidates):
             continue
         if found or (size and int(size) != origin.stat().st_size):
             return False
@@ -134,14 +145,74 @@ def _record_owns(record: str, root: Path, origin: Path) -> bool:
     return found
 
 
-def _owned_origin(distribution: metadata.Distribution, module: str) -> Path | None:
+FileIdentity = tuple[int, int]
+RecordClaims = dict[FileIdentity, FileIdentity | None]
+
+
+def _identity(path: Path) -> FileIdentity:
+    status = path.stat()
+    return status.st_dev, status.st_ino
+
+
+def _record_claims(root: Path) -> RecordClaims:
+    """Map each file to its physical metadata owner, or None for conflicting claims."""
+    claims: RecordClaims = {}
+    for owner in metadata.distributions(path=[str(root)]):
+        info = _metadata_path(owner)
+        manifest = info / "RECORD"
+        if not manifest.is_file():
+            continue
+        owner_id = _identity(info)
+        with manifest.open(encoding="utf-8", newline="") as stream:
+            for row in csv.reader(stream):
+                if not row or not row[0]:
+                    continue
+                try:
+                    file_id = _identity(root / row[0])
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if claims.setdefault(file_id, owner_id) != owner_id:
+                    claims[file_id] = None
+    return claims
+
+
+def _link_chain(path: Path) -> Iterator[Path]:
+    """Retain intermediate link locations that a single resolve() would discard."""
+    while path.is_symlink():
+        yield path
+        path = path.parent / path.readlink()
+    yield path
+
+
+def _source_roots(origin: Path, package: bool) -> set[Path]:
+    roots = set()
+    for file in _link_chain(origin):
+        directory = file.parent.resolve(strict=True)
+        if not package:
+            roots.add(directory)
+            continue
+        # Walk the package directory independently of the initializer. Each
+        # can be a link into a different installation.
+        for location in _link_chain(file.parent):
+            roots.add(location.parent.resolve(strict=True))
+        roots.add(directory.parent)
+        if origin.is_symlink() or file.parent.is_symlink():
+            roots.add(directory)
+    return roots
+
+
+def _owned_origin(
+    distribution: metadata.Distribution, module: str, claims_for: Callable[[Path], RecordClaims],
+) -> Path | None:
     """Bind the visible top-level module to the selected distribution, without importing it."""
     spec = find_spec(module)
     if spec is None:
         return None
-    root = Path(distribution.locate_file("")).resolve(strict=True)
-    record = _installed_record(distribution)
-    roots = {root}
+    info = _metadata_path(distribution)
+    selected = _identity(info)
+    record = _installed_record(info)
+    bases = {link.parent.resolve(strict=True) for link in _link_chain(info)}
+    roots = bases.copy()
     if spec.origin is None:
         # Repeated search paths can expose the same namespace directory more than once.
         locations = [Path(path) for path in spec.submodule_search_locations or ()]
@@ -155,26 +226,23 @@ def _owned_origin(distribution: metadata.Distribution, module: str) -> Path | No
         return None
     if not origin.is_file():
         return None
-    # Resolve the file before walking up. Either the package directory or
-    # the file itself can link into another distribution's installation.
-    physical = origin.resolve(strict=True)
-    if spec.submodule_search_locations is None:
-        roots.update((origin.parent.resolve(strict=True), physical.parent))
-    else:
-        roots.update((origin.parent.parent.resolve(strict=True), physical.parent.parent))
-        if origin.is_symlink() or origin.parent.is_symlink():
-            roots.add(physical.parent)
+    roots.update(_source_roots(origin, spec.submodule_search_locations is not None))
     owners = metadata.distributions(name=distribution.name, path=sorted(map(str, roots)))
-    if len(list(owners)) != 1:
+    if {_identity(_metadata_path(owner)) for owner in owners} != {selected}:
+        return None
+    file_id = _identity(origin)
+    if any(claims_for(root).get(file_id, selected) != selected for root in roots):
         return None
     if record is not None:
-        if not _record_owns(record, root, origin):
+        if not _record_owns(record, bases, origin):
             return None
         return origin.parent if spec.origin is None else origin
     # A nested PYTHONPATH directory is not the distribution's installation root.
-    for suffix in all_suffixes():
-        if physical in (root / (module + suffix), root / module / ("__init__" + suffix)):
-            return physical
+    physical = origin.resolve(strict=True)
+    for root in bases:
+        for suffix in all_suffixes():
+            if physical in (root / (module + suffix), root / module / ("__init__" + suffix)):
+                return physical
     return None
 
 
@@ -210,6 +278,8 @@ def validate_installed_requirements(
     from packaging.utils import canonicalize_name
 
     selected_distributions = MODE_DISTRIBUTIONS[mode]
+    # Share the index within this check only. A later invocation may see a changed installation.
+    claims_for = cache(_record_claims)
     diagnostics: list[str] = []
     try:
         requirement_lines = requirements_path.read_text(encoding="utf-8").splitlines()
@@ -253,7 +323,7 @@ def validate_installed_requirements(
         module = IMPORT_ALIASES.get(name, name.replace("-", "_"))
         try:
             matches = canonicalize_name(distribution.name) == name
-            origin = _owned_origin(distribution, module) if matches else None
+            origin = _owned_origin(distribution, module, claims_for) if matches else None
         except (ImportError, KeyError, OSError, TypeError, ValueError, csv.Error):
             origin = None
         if origin is None:

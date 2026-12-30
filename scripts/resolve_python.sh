@@ -1,26 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.9-codex.0
-
-_python_required_modules() {
-	local mode="${1:-version}"
-	case "$mode" in
-		iphone_mcp)
-			printf '%s\n' PIL
-			;;
-		runtime|test|quality)
-			printf '%s\n' flask playwright yt_dlp pyarrow PIL markdown_it tiktoken
-			;;
-	esac
-	case "$mode" in
-		test)
-			printf '%s\n' pytest bs4
-			;;
-		quality)
-			printf '%s\n' ruff pytest pytest_cov bs4 pip_audit
-			;;
-	esac
-}
+# Code version: v1.6.0-codex.0
 
 _python_platform_candidates() {
 	case "$(uname -s 2>/dev/null || true)" in
@@ -101,27 +81,23 @@ resolve_python_bin() (
 			continue
 		fi
 
-		local missing_modules=()
-		local module
-		while IFS= read -r module; do
-			if [[ -n "$module" ]] && ! "$candidate" -c "import $module" >/dev/null 2>&1; then
-				missing_modules+=("$module")
-			fi
-		done < <(_python_required_modules "$mode")
-
-		if (( ${#missing_modules[@]} > 0 )); then
-			printf 'Skipping Python with missing %s dependencies: %s (%s)\n' \
-				"$mode" "$candidate" "${missing_modules[*]}" >&2
-			continue
-		fi
-
 		case "$mode" in
+			iphone_mcp)
+				if ! "$candidate" -c "import PIL" >/dev/null 2>&1; then
+					printf 'Skipping Python with missing iphone_mcp dependencies: %s (PIL)\n' "$candidate" >&2
+					continue
+				fi
+				;;
 			runtime|test|quality)
-				local requirements_error
+				# The checker runs each import once with a timeout and verifies its location.
+				local requirements_error category=incompatible
 				if ! requirements_error="$(_python_requirements_compatible "$candidate" "$mode" "$project_root" 2>&1)"; then
+					case "$requirements_error" in
+						*" is not installed"*|*"Cannot import "*) category=missing ;;
+					esac
 					requirements_error="${requirements_error//$'\n'/; }"
-					printf 'Skipping Python with incompatible %s dependencies: %s (%s)\n' \
-						"$mode" "$candidate" "${requirements_error:-requirements check failed}" >&2
+					printf 'Skipping Python with %s %s dependencies: %s (%s)\n' \
+						"$category" "$mode" "$candidate" "${requirements_error:-requirements check failed}" >&2
 					continue
 				fi
 				;;
