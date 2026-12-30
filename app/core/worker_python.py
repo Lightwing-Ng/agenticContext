@@ -1,6 +1,6 @@
 """Select a local Python launcher using a worker-specific capability probe.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 from collections.abc import Callable
@@ -28,7 +28,11 @@ def select_worker_python(
     checked = set()
     for candidate in candidates:
         try:
-            found = which(candidate) or configured
+            found = which(candidate)
+            # A bare name is a PATH lookup. Only an explicit path may be
+            # checked directly, including a home-relative launcher.
+            if not found and configured and os.path.dirname(configured):
+                found = configured
             if not found or os.path.basename(found) in {"", ".", ".."}:
                 continue
             # Keep the launcher symlink and let the filesystem interpret '..'

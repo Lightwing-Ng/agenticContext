@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.9.2-codex.0`
+Documentation version: `v1.9.3-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -318,8 +318,10 @@ The application requires Python 3.14 or newer. Refresh runs in process when the
 optional standard-library `compression.zstd` backend is available. A supported build
 without that backend probes a local Python 3.14 or newer worker with Zstandard.
 The worker must have the backend and cannot delegate again.
-An explicit `AGENTIC_CONTEXT_WECHAT_PYTHON` disables fallback. The probe and worker
-both use the supplied launcher path, including a virtual environment's symbolic link.
+An explicit `AGENTIC_CONTEXT_WECHAT_PYTHON` disables fallback. A bare command name
+must be found on `PATH`. To select an executable in the current directory explicitly,
+include the directory component, as in `./python`. The probe and worker both use the
+supplied launcher path, including a virtual environment's symbolic link.
 Automatic discovery tries `python3` and `python3.14` on `PATH` before the macOS
 installation paths. Only server-owned scope reaches its arguments, and public output
 is bounded and allowlisted.

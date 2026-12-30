@@ -1,6 +1,6 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 import argparse
@@ -48,6 +48,58 @@ def test_direct_requirements_check_uses_the_requested_mode(tmp_path, monkeypatch
     else:
         with pytest.raises(SystemExit, match=r"Python 3\.14"):
             check_python_requirements.main([mode, str(path)])
+
+
+@pytest.mark.parametrize("mode,broken", [
+    ("runtime", "PIL"), ("test", "bs4"), ("quality", "pytest_cov"),
+])
+def test_resolver_imports_must_work_even_with_compatible_metadata(tmp_path, monkeypatch, capsys, mode, broken):
+    """An installed distribution may still have an unloadable native extension."""
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.txt"
+    requirements.write_text("Pillow>=13,<14\n", encoding="utf-8")
+    monkeypatch.setattr(check_python_requirements.metadata, "version", lambda _: "13.0.1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (tmp_path / f"{broken}.py").write_text("# Only available to the caller\n", encoding="utf-8")
+    modules = ["flask", "playwright", "yt_dlp", "pyarrow", "PIL", "markdown_it", "tiktoken"]
+    if mode in {"test", "quality"}:
+        modules.extend(["pytest", "bs4"])
+    if mode == "quality":
+        modules.extend(["ruff", "pytest_cov"])
+    for module in modules:
+        (project / f"{module}.py").write_text("# Synthetic module\n", encoding="utf-8")
+    selected = project / f"{broken}.py"
+    selected.write_text("raise OSError('synthetic native extension failure')\n", encoding="utf-8")
+    args = [mode, str(requirements), "--check-imports"]
+    assert check_python_requirements.main(args) == 1
+    assert broken in capsys.readouterr().err
+    selected.write_text("# Repaired module\n", encoding="utf-8")
+    assert check_python_requirements.main(args) == 0
+    requirements.write_text("Pillow>=14\n", encoding="utf-8")
+    assert check_python_requirements.main(args) == 1
+    assert "does not satisfy" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", [
+    PermissionError("synthetic launch failure"),
+    subprocess.TimeoutExpired("synthetic probe", 30),
+])
+def test_import_probe_failure_rejects_the_candidate(tmp_path, monkeypatch, capsys, failure):
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(args)
+        raise failure
+
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# Synthetic metadata\n", encoding="utf-8")
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    assert check_python_requirements.main(["runtime", str(requirements), "--check-imports"]) == 1
+    assert len(attempts) == 1
+    assert type(failure).__name__ in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("mode,version", [("runtime", (3, 13)), ("quality", (3, 15))])

@@ -1,5 +1,5 @@
 # agenticContext Python resolver.
-# Code version: v1.2.4-codex.0
+# Code version: v1.2.5-codex.0
 
 param(
     [ValidateSet("version", "runtime", "test", "quality")]
@@ -42,7 +42,7 @@ function Test-SupportedPython([string]$Executable, [string[]]$Arguments = @()) {
             # Windows PowerShell can promote redirected native stderr to a
             # terminating NativeCommandError when the caller uses Stop.
             $ErrorActionPreference = "Continue"
-            $requirementOutput = & $Executable @Arguments $checker $Mode $requirements 2>&1
+            $requirementOutput = & $Executable @Arguments $checker $Mode $requirements --check-imports 2>&1
             $requirementExitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousErrorActionPreference

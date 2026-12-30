@@ -1,6 +1,6 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from importlib import metadata
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -31,6 +32,34 @@ MODE_DISTRIBUTIONS = {
     "quality": RUNTIME_DISTRIBUTIONS
     | {"pip-audit", "pytest", "pytest-cov", "ruff", "beautifulsoup4"},
 }
+
+# Match the POSIX launcher's import probes, including names that differ from
+# their distribution names. The setup wrapper only checks the Python version.
+RUNTIME_IMPORTS = ("flask", "playwright", "yt_dlp", "pyarrow", "PIL", "markdown_it", "tiktoken")
+MODE_IMPORTS = {
+    "runtime": RUNTIME_IMPORTS,
+    "test": (*RUNTIME_IMPORTS, "pytest", "bs4"),
+    "quality": (*RUNTIME_IMPORTS, "ruff", "pytest", "pytest_cov", "bs4"),
+}
+
+
+def validate_module_imports(project_root: Path, mode: str) -> list[str]:
+    """Exercise each import in a fresh process using the launch directory."""
+    diagnostics = []
+    for module in MODE_IMPORTS[mode]:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", f"import {module}"],
+                cwd=project_root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=30, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            diagnostics.append(f"Cannot probe {module} for {mode}: {type(error).__name__}")
+            break
+        if result.returncode:
+            diagnostics.append(f"Cannot import {module} for {mode}")
+    return diagnostics
 
 
 def validate_installed_requirements(
@@ -84,6 +113,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=tuple(MODE_DISTRIBUTIONS))
     parser.add_argument("requirements", type=Path)
+    parser.add_argument(
+        "--check-imports", action="store_true",
+        help="Also probe the mode's required imports from the requirements file's directory.",
+    )
     return parser.parse_args(argv)
 
 
@@ -99,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
         arguments.requirements,
         arguments.mode,
     )
+    if not diagnostics and arguments.check_imports:
+        diagnostics = validate_module_imports(arguments.requirements.parent, arguments.mode)
     if not diagnostics:
         return 0
     for diagnostic in diagnostics:

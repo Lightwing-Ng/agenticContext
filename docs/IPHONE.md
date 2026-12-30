@@ -1,6 +1,6 @@
 # iPhone control
 
-Documentation version: `v1.0.6-codex.0`
+Documentation version: `v1.0.7-codex.0`
 
 The Agent sidebar has three modes: Agentic, Jurors, and iPhone. Open
 `http://localhost:8666/iphone` on the Mac connected to your phone. The page provides
@@ -106,7 +106,9 @@ does not include upstream analytics.
 Use the absolute path to `scripts/iphone_mcp.sh` as the client's stdio server command.
 It launches the Python server from the repository root and keeps stdout reserved for JSON-RPC.
 The launcher requires Python 3.14 or newer with Pillow because application initialization
-imports `PIL`. It skips unprepared candidates during automatic discovery. An explicit
+imports `PIL`. It probes that import from the repository root, so a module available
+only in the client's working directory cannot satisfy the check. It skips unprepared
+candidates during automatic discovery. An explicit
 `AGENTIC_CONTEXT_PYTHON` must satisfy both requirements.
 No Codex plugin installation or upstream screen widget is required.
 

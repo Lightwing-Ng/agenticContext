@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.3-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.4-codex.0."""
 
 import os
 from pathlib import Path
@@ -276,8 +276,10 @@ def test_windows_automatic_launcher_arguments_and_fallback(
             + 'if "%~1"=="-c" goto version\n'
             'if "%~1"=="-m" goto module\n'
             'if "%~nx1"=="main.py" goto app\n'
+            'if "%~4"=="--check-imports" goto imports\n'
             '>>"%~dp0calls.txt" echo %caller% dependencies %~2\n'
             'exit /b 0\n'
+            ':imports\n>>"%~dp0calls.txt" echo %caller% dependencies %~2 --check-imports\nexit /b 0\n'
             ':version\n>>"%~dp0calls.txt" echo %caller% -c\n'
             f'echo {version}\nexit /b 0\n'
             ':module\n>>"%~dp0calls.txt" echo %caller% -m %~2\nexit /b 23\n'
@@ -301,7 +303,9 @@ def test_windows_automatic_launcher_arguments_and_fallback(
     expected = [f"py {argument} -c"]
     if fallback:
         expected.append("python -c")
-    expected.extend(f"{selected} dependencies {mode}" for mode in checks)
+    if checks:
+        expected.append(f"{selected} dependencies {checks[0]} --check-imports")
+        expected.extend(f"{selected} dependencies {mode}" for mode in checks[1:])
     expected.append(f"{selected} {command}")
     assert (tmp_path / "calls.txt").read_text(encoding="ascii").splitlines() == expected
 
@@ -335,6 +339,30 @@ def test_windows_resolver_enforces_python_version_by_mode(tmp_path, mode, versio
         errors="replace",
     )
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+def test_windows_resolver_rejects_broken_project_import(tmp_path):
+    """A working module in the caller's directory must not hide a broken one at launch."""
+    project = tmp_path / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("resolve_python.ps1", "check_python_requirements.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    (project / "requirements.txt").write_text("# Synthetic metadata\n", encoding="utf-8")
+    (tmp_path / "PIL.py").write_text("# Caller module\n", encoding="utf-8")
+    for module in ("flask", "playwright", "yt_dlp", "pyarrow", "markdown_it", "tiktoken"):
+        (project / f"{module}.py").write_text("# Synthetic module\n", encoding="utf-8")
+    (project / "PIL.py").write_text("raise OSError('synthetic import failure')\n", encoding="utf-8")
+    environment = _windows_environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = sys.executable
+    environment.pop("PYTHONSAFEPATH", None)
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / "resolve_python.ps1"), "-Mode", "runtime"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode != 0
+    assert "Cannot import PIL" in result.stdout + result.stderr
 
 
 def test_windows_resolver_reports_incompatible_runtime_dependencies(tmp_path):

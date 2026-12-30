@@ -1,6 +1,6 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.6-codex.0
+Code version: v1.4.7-codex.0
 """
 
 from importlib.metadata import version
@@ -13,6 +13,8 @@ import subprocess
 import sys
 
 import pytest
+
+from scripts.check_python_requirements import MODE_IMPORTS
 
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Exercises POSIX executable scripts.")
@@ -440,6 +442,90 @@ def test_iphone_mcp_requires_pillow_before_launch(tmp_path, explicit):
     else:
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == str(ready)
+
+
+@pytest.mark.parametrize("pillow_in_checkout", [False, True])
+def test_iphone_mcp_probes_pillow_from_the_launch_directory(tmp_path, pillow_in_checkout):
+    """Exercise real -c and -m import paths with only a synthetic Pillow and server."""
+    caller = tmp_path / "caller"
+    checkout = tmp_path / "project with spaces"
+    scripts = checkout / "scripts"
+    caller.mkdir()
+    scripts.mkdir(parents=True)
+    for name in ("iphone_mcp.sh", "resolve_python.sh"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    (checkout if pillow_in_checkout else caller).joinpath("PIL.py").write_text(
+        "SOURCE = 'synthetic pillow'\n", encoding="utf-8",
+    )
+    (checkout / "synthetic_mcp.py").write_text(
+        "from pathlib import Path\nPath('launched').touch()\nimport PIL\nprint(PIL.SOURCE)\n",
+        encoding="utf-8",
+    )
+    # Suppress site packages and PYTHONPATH while retaining the normal working directory.
+    probe = caller / "probe"
+    probe.write_text(
+        "#!/bin/sh\n"
+        'case "$1:$2" in\n'
+        '  "-m:app.core.iphone.mcp_server") set -- -m synthetic_mcp ;;\n'
+        '  -c:*) ;;\n'
+        '  *) exit 97 ;;\n'
+        "esac\n"
+        f'exec {shlex.quote(sys.executable)} -B -E -S "$@"\n',
+        encoding="utf-8",
+    )
+    probe.chmod(0o700)
+    environment = _environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = "./probe"
+    result = subprocess.run(
+        [str(scripts / "iphone_mcp.sh")], cwd=caller, env=environment,
+        capture_output=True, text=True, timeout=10,
+    )
+    if pillow_in_checkout:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "synthetic pillow"
+    else:
+        assert not (checkout / "launched").exists(), result.stderr
+        assert result.returncode != 0 and not result.stdout
+        assert "missing iphone_mcp dependencies" in result.stderr and "PIL" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+def test_resolver_probes_project_imports_and_restores_caller(tmp_path, mode):
+    """Trace POSIX probes and compare the selected modules with the Windows checker."""
+    caller = tmp_path / "caller"
+    project = tmp_path / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    caller.mkdir()
+    shutil.copy2(PROJECT_ROOT / "scripts/resolve_python.sh", scripts)
+    probe = caller / "probe"
+    probe.write_text(
+        "#!/bin/sh\n"
+        'test "$PWD" = "$CHECKOUT" || exit 91\n'
+        'test "$1" = "-c" || exit 92\n'
+        'case "$2" in\n'
+        '  "import sys;"*) exit 0 ;;\n'
+        '  "import runpy,"*) test "$3" = "$CHECKOUT/scripts/check_python_requirements.py" && '
+        'test "$5" = "$CHECKOUT/requirements.txt" && echo "$4" > checked ;;\n'
+        '  "import "*) echo "${2#import }" >> imports ;;\n'
+        '  *) exit 93 ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o700)
+    environment = _environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = "./probe"
+    environment["CHECKOUT"] = str(project.resolve())
+    result = subprocess.run(
+        ["bash", "-ec", 'source ../checkout/scripts/resolve_python.sh; resolve_python_bin "$1"; pwd -P',
+         "resolver", mode],
+        cwd=caller, env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    selected, after = result.stdout.splitlines()
+    assert Path(selected) == probe.resolve() and Path(after) == caller.resolve()
+    assert (project / "checked").read_text().strip() == mode
+    assert set((project / "imports").read_text().splitlines()) == set(MODE_IMPORTS[mode])
 
 
 @pytest.mark.parametrize("wrapper,selector", [

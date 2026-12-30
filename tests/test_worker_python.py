@@ -1,11 +1,12 @@
 """Exercise worker selection without importing a service or invoking a launcher.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 
 import pytest
@@ -14,6 +15,38 @@ import pytest
 # Load only the standalone selector, without application package initialization.
 _SELECTOR = Path(__file__).resolve().parents[1] / "app/core/worker_python.py"
 select_worker_python = runpy.run_path(str(_SELECTOR))["select_worker_python"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH search and home expansion.")
+@pytest.mark.parametrize("selection", ["miss", "hit", "relative", "absolute", "home"])
+def test_explicit_worker_name_needs_a_path_match(tmp_path, monkeypatch, selection):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = tmp_path / "chosen"
+    local.touch(mode=0o700)
+    search = tmp_path / "bin"
+    search.mkdir()
+    if selection == "hit":
+        (search / "chosen").touch(mode=0o700)
+    configured, expected = {
+        "miss": ("chosen", None),
+        "hit": ("chosen", str(search / "chosen")),
+        "relative": ("./chosen", str(local)),
+        "absolute": (str(local), str(local)),
+        "home": ("~/chosen", str(local)),
+    }[selection]
+    calls = []
+
+    def probe(path):
+        calls.append(path)
+        return True
+
+    result = select_worker_python(
+        configured, platform="darwin",
+        which=lambda name: shutil.which(name, path=str(search)), probe=probe,
+    )
+    assert calls == ([] if expected is None else [expected])
+    assert result == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX virtual environment symlink layout.")

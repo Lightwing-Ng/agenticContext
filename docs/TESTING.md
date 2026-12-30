@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.3-codex.0`
+Documentation version: `v1.54.4-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -1372,7 +1372,17 @@ headings. Fenced examples are not links. Remote URLs and references outside the 
 validated; shared references are printed separately because sibling files are absent in clean CI.
 The check does not claim to validate prose semantics, HTML anchors, or remote availability.
 
-The resolver checks the selected mode's Python version, imports, and dependency constraints.
+The POSIX and Windows resolvers check the Python version, selected distribution
+constraints and required module imports for `runtime`, `test` and `quality`. They
+resolve the executable from the caller's directory and probe imports from the
+project root. On Windows the resolver passes `--check-imports` to
+`check_python_requirements.py`. The checker uses the selected interpreter for
+each import in a fresh process. A standalone checker call without that flag
+checks the interpreter and distribution constraints only.
+
+Setup uses the version-only mode so it can prepare an empty environment.
+The macOS iPhone MCP launcher checks the runtime minimum and imports `PIL`
+from the same working directory as the server.
 Run the setup wrapper with the same Python 3.14 interpreter used for tests. Set
 `AGENTIC_CONTEXT_PYTHON` to select a specific prepared executable.
 A resolver pass does not establish compatibility of every future dependency release.

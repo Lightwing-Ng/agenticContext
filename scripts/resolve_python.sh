@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.6-codex.0
+# Code version: v1.5.7-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
@@ -39,17 +39,18 @@ _python_platform_candidates() {
 _python_requirements_compatible() {
 	local candidate="$1"
 	local mode="$2"
-	local scripts_dir
-	scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-	local checker="$scripts_dir/check_python_requirements.py"
-	local requirements="$scripts_dir/../requirements.txt"
+	local checker="$3/scripts/check_python_requirements.py"
+	local requirements="$3/requirements.txt"
 	"$candidate" -c \
 		'import runpy, sys; checker = sys.argv[1]; sys.argv = sys.argv[1:]; runpy.run_path(checker, run_name="__main__")' \
 		"$checker" "$mode" "$requirements"
 }
 
-resolve_python_bin() {
+resolve_python_bin() (
 	local mode="${1:-version}"
+	local project_root caller_dir
+	caller_dir="$(pwd -P)" || return 1
+	project_root="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || return 1
 	local candidate
 	local version_check='import sys; raise SystemExit(sys.version_info[:2] < (3, 14))'
 	local explicit_candidate="${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-}}"
@@ -73,15 +74,14 @@ resolve_python_bin() {
 		while IFS= read -r candidate; do
 			candidates+=("$candidate")
 		done < <(_python_platform_candidates)
-		local project_root
-		project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 		candidates+=("$project_root/.venv/bin/python")
 	fi
 
-	# The wrappers change directories before launching. Anchor both relative PATH
-	# hits and overrides here, preserving venv symlinks and any intervening '..'.
-	local caller_dir
-	caller_dir="$(pwd -P)" || return 1
+	# Resolve names in the caller's PATH, then probe imports where the wrapper
+	# will launch. The subshell keeps the caller's working directory intact.
+	if [[ "$mode" != version ]]; then
+		cd -- "$project_root" || return 1
+	fi
 	local checked_candidates=("")
 	for candidate in "${candidates[@]}"; do
 		if [[ "$candidate" != /* ]]; then
@@ -118,7 +118,7 @@ resolve_python_bin() {
 		case "$mode" in
 			runtime|test|quality)
 				local requirements_error
-				if ! requirements_error="$(_python_requirements_compatible "$candidate" "$mode" 2>&1)"; then
+				if ! requirements_error="$(_python_requirements_compatible "$candidate" "$mode" "$project_root" 2>&1)"; then
 					requirements_error="${requirements_error//$'\n'/; }"
 					printf 'Skipping Python with incompatible %s dependencies: %s (%s)\n' \
 						"$mode" "$candidate" "${requirements_error:-requirements check failed}" >&2
@@ -132,4 +132,4 @@ resolve_python_bin() {
 	done
 
 	return 1
-}
+)
