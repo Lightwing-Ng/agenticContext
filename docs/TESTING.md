@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.4-codex.0`
+Documentation version: `v1.54.5-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -1377,8 +1377,19 @@ constraints and required module imports for `runtime`, `test` and `quality`. The
 resolve the executable from the caller's directory and probe imports from the
 project root. On Windows the resolver passes `--check-imports` to
 `check_python_requirements.py`. The checker uses the selected interpreter for
-each import in a fresh process. A standalone checker call without that flag
-checks the interpreter and distribution constraints only.
+each import in a fresh process and compares the loaded location with the
+verified module location. It preserves interpreter search flags, including
+`-P` and `-S`. Direct calls from outside the project restart the checker in the
+requirements directory so relative `PYTHONPATH` entries have launch-time semantics.
+
+Even without `--check-imports`, the checker verifies the interpreter, selected
+distribution constraints, and ownership of each visible top-level module.
+An installed `RECORD` must identify the module or package initializer and match
+any supplied size and digest. This allows recorded files in a separate source
+directory. Without a manifest, only an unambiguous conventional module or
+package directly under the installation root qualifies. A namespace package
+needs a single location and a recorded `__main__.py`. Missing or conflicting
+evidence fails the check. These checks do not verify every file in a package.
 
 Setup uses the version-only mode so it can prepare an empty environment.
 The macOS iPhone MCP launcher checks the runtime minimum and imports `PIL`

@@ -1,12 +1,16 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.0.4-codex.0
+Code version: v1.1.0-codex.0
 """
 
 import argparse
 import ast
+import base64
+import hashlib
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -48,13 +52,18 @@ def checker_project(tmp_path, monkeypatch):
     return root
 
 
-def _install_synthetic_pillow(directory, version):
-    (directory / "PIL.py").write_text(f"__version__ = {version!r}\n", encoding="utf-8")
-    info = directory / f"Pillow-{version}.dist-info"
+def _metadata(directory, name, version):
+    info = directory / f"{name.replace('-', '_')}-{version}.dist-info"
     info.mkdir()
     (info / "METADATA").write_text(
-        f"Metadata-Version: 2.1\nName: Pillow\nVersion: {version}\n", encoding="utf-8",
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8",
     )
+    return info
+
+
+def _install_synthetic_pillow(directory, version):
+    (directory / "PIL.py").write_text(f"__version__ = {version!r}\n", encoding="utf-8")
+    return _metadata(directory, "Pillow", version)
 
 
 def _run_project_python(root, *args):
@@ -62,6 +71,193 @@ def _run_project_python(root, *args):
         [sys.executable, "-B", "-S", *args], cwd=root, capture_output=True, text=True,
         timeout=60, check=False,
     )
+
+
+def _check(root, mode="runtime", *flags, cwd=None, options=()):
+    return _run_project_python(
+        cwd or root, *options, str(root / "scripts/check_python_requirements.py"),
+        mode, str(root / "requirements.txt"), *flags,
+    )
+
+
+def _split_pillow(root, fragment):
+    if fragment == "metadata":
+        _metadata(root, "Pillow", "13.0.1")
+        _install_synthetic_pillow(root / "deps", "12.0.1")
+    else:
+        (root / "PIL.py").write_text("__version__ = '12.0.1'\n", encoding="utf-8")
+        _install_synthetic_pillow(root / "deps", "13.0.1")
+
+
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+@pytest.mark.parametrize("fragment", ["metadata", "module"])
+@pytest.mark.parametrize("entry", ["file", "imports", "posix"])
+def test_checker_rejects_split_pillow(checker_project, monkeypatch, mode, fragment, entry):
+    root = checker_project
+    _split_pillow(root, fragment)
+    actual = _run_project_python(
+        root, "-c", "import PIL, importlib.metadata as m; print(PIL.__version__, m.version('Pillow'))",
+    )
+    assert actual.stdout.strip() == "12.0.1 13.0.1", actual.stderr
+    if entry == "posix":
+        if os.name == "nt":
+            pytest.skip("The POSIX resolver requires Bash.")
+        resolver = Path("scripts/resolve_python.sh")
+        (root / resolver).write_bytes((ROOT / resolver).read_bytes())
+        probe = root / "probe"
+        probe.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B -S "$@"\n', encoding="utf-8",
+        )
+        probe.chmod(0o700)
+        monkeypatch.setenv("AGENTIC_CONTEXT_PYTHON", str(probe))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1" && resolve_python_bin "$2"', "resolver", str(root / resolver), mode],
+            cwd=root.parent, capture_output=True, text=True, timeout=60, check=False,
+        )
+    else:
+        flags = ["--check-imports"] if entry == "imports" else []
+        result = _check(root, mode, *flags)
+    assert result.returncode == 1, result.stderr
+    assert "Pillow" in result.stderr and "PIL" in result.stderr
+
+
+@pytest.mark.parametrize("state", [
+    "package", "split-record", "no-record", "wrong-record", "empty-record",
+    "wrong-hash", "wrong-size", "malformed-record", "missing-module", "ambiguous",
+    "split-conflict", "partial-record", "bad-version", "duplicate-record",
+])
+def test_checker_validates_module_ownership(checker_project, monkeypatch, state):
+    root = checker_project
+    sources = root / "extra modules"
+    sources.mkdir()
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["deps", "extra modules"]))
+    metadata_root = root / "deps" if state.startswith("split-") else sources
+    info = _metadata(metadata_root, "Pillow", "13.0.1")
+    package = sources / "PIL"
+    module = package / "__init__.py"
+    if state != "missing-module":
+        package.mkdir()
+        module.write_text("__version__ = '13.0.1'\n", encoding="utf-8")
+    if state == "ambiguous":
+        _metadata(sources, "Pillow", "13.0.2")
+    if state == "split-conflict":
+        _metadata(sources, "Pillow", "12.0.1")
+    if state == "bad-version":
+        (info / "METADATA").write_text("Name: Pillow\nVersion: broken\n", encoding="utf-8")
+    if state not in {"no-record", "missing-module", "ambiguous"}:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(module.read_bytes()).digest()).rstrip(b"=")
+        name = os.path.relpath(module, info.parent).replace(os.sep, "/")
+        row = f'"{name}",sha256={digest.decode()},{module.stat().st_size}\n'
+        record = {
+            "wrong-record": "PIL/other.py,,\n",
+            "empty-record": "",
+            "wrong-hash": f"{name},sha256=invalid,\n",
+            "wrong-size": f"{name},,9999\n",
+            "malformed-record": f"{name},,oops\n",
+            "partial-record": f"{name},,\n",
+            "duplicate-record": row * 2,
+        }.get(state, row)
+        (info / "RECORD").write_text(record, encoding="utf-8")
+    result = _check(root, "runtime", "--check-imports")
+    accepted = state in {"package", "split-record", "no-record", "partial-record"}
+    assert result.returncode == (0 if accepted else 1), result.stderr
+    if not accepted:
+        assert "Pillow" in result.stderr
+        if state != "bad-version":
+            assert "PIL" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Creating symlinks can require elevated Windows privileges.")
+def test_checker_accepts_explicit_symlinked_install(checker_project, monkeypatch):
+    root = checker_project
+    linked = root / "linked"
+    linked.symlink_to(root / "deps", target_is_directory=True)
+    monkeypatch.setenv("PYTHONPATH", str(linked))
+    info = _metadata(root / "deps", "Pillow", "13.0.1")
+    (linked / "source.py").touch()
+    (linked / "PIL.py").symlink_to("source.py")
+    (info / "RECORD").write_text("PIL.py,,\n", encoding="utf-8")
+    result = _check(root, "runtime", "--check-imports", cwd=root.parent)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mode,distribution,module", [
+    ("runtime", "markdown-it-py", "markdown_it"), ("runtime", "yt-dlp", "yt_dlp"),
+    ("test", "beautifulsoup4", "bs4"), ("quality", "pip-audit", "pip_audit"),
+    ("quality", "pytest-cov", "pytest_cov"),
+])
+def test_checker_verifies_distribution_aliases(checker_project, mode, distribution, module):
+    root = checker_project
+    (root / "requirements.txt").write_text(f"{distribution}>=1\n", encoding="utf-8")
+    _metadata(root / "deps", distribution, "1.0")
+    (root / "deps/PIL.py").touch()
+    normal = _check(root, mode, "--check-imports")
+    assert normal.returncode == 0, normal.stderr
+    (root / f"{module}.py").touch()
+    shadowed = _check(root, mode, "--check-imports")
+    assert shadowed.returncode == 1
+    assert distribution in shadowed.stderr and module in shadowed.stderr
+
+
+def test_checker_confirms_imported_file_matches_discovered_module(checker_project):
+    root = checker_project
+    _install_synthetic_pillow(root, "13.0.1")
+    (root / "PIL.py").write_text("__file__ = 'deps/elsewhere.py'\n", encoding="utf-8")
+    (root / "deps/elsewhere.py").touch()
+    assert _check(root).returncode == 0
+    result = _check(root, "runtime", "--check-imports")
+    assert result.returncode == 1 and "Cannot import PIL" in result.stderr
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_checker_requires_recorded_namespace_entry_point(checker_project, recorded, monkeypatch):
+    root = checker_project
+    monkeypatch.delenv("PYTHONPATH")
+    for stub in (root / "deps").glob("*.py"):
+        if stub.name != "ruff.py":
+            (root / stub.name).write_bytes(stub.read_bytes())
+    (root / "PIL.py").touch()
+    (root / "requirements.txt").write_text("ruff>=0.17\n", encoding="utf-8")
+    namespace = root / "ruff"
+    namespace.mkdir()
+    (namespace / "__main__.py").touch()
+    info = _metadata(root, "ruff", "0.17.8")
+    (info / "RECORD").write_text(
+        "ruff/__main__.py,,\n" if recorded else "ruff/other.py,,\n", encoding="utf-8",
+    )
+    result = _check(root, "quality", "--check-imports")
+    assert result.returncode == (0 if recorded else 1), result.stderr
+
+
+@pytest.mark.parametrize("flag", ["-P", "-S"])
+def test_checker_import_probes_preserve_path_flags(checker_project, flag):
+    root = checker_project
+    _install_synthetic_pillow(root / "deps", "13.0.1")
+    if flag == "-P":
+        (root / "PIL.py").write_text("raise ImportError('unexpected root')\n", encoding="utf-8")
+    else:
+        (root / "deps/PIL.py").write_text(
+            "import sys\nif not sys.flags.no_site: raise ImportError('site enabled')\n", encoding="utf-8",
+        )
+    result = _check(root, "runtime", "--check-imports", options=(flag,))
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("project,caller,expected", [
+    ("12.0.1", "13.0.1", 1), ("13.0.1", "12.0.1", 0),
+])
+def test_checker_resolves_relative_pythonpath_at_launch(checker_project, project, caller, expected):
+    root = checker_project
+    outside = root.parent / "deps"
+    outside.mkdir()
+    (outside / "packaging.py").write_bytes((root / "deps/packaging.py").read_bytes())
+    _install_synthetic_pillow(outside, caller)
+    _install_synthetic_pillow(root / "deps", project)
+    result = _check(root, "runtime", "--check-imports", cwd=root.parent)
+    assert result.returncode == expected, result.stderr
+    if expected:
+        assert "Pillow 12.0.1 does not satisfy" in result.stderr
 
 
 @pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
@@ -151,17 +347,16 @@ def test_direct_requirements_check_uses_the_requested_mode(tmp_path, monkeypatch
 @pytest.mark.parametrize("mode,broken", [
     ("runtime", "PIL"), ("test", "bs4"), ("quality", "pytest_cov"), ("quality", "pip_audit"),
 ])
-def test_resolver_imports_must_work_even_with_compatible_metadata(tmp_path, monkeypatch, capsys, mode, broken):
+def test_resolver_imports_must_work_even_with_compatible_metadata(
+    checker_project, tmp_path, monkeypatch, mode, broken,
+):
     """An installed distribution may still have an unloadable native extension."""
-    project = tmp_path / "project"
-    project.mkdir()
+    project = checker_project
     requirements = project / "requirements.txt"
     requirements.write_text("Pillow>=13,<14\npip-audit==2.10.1\n", encoding="utf-8")
-    versions = {"Pillow": "13.0.1", "pip-audit": "2.10.1"}
-    monkeypatch.setattr(check_python_requirements.metadata, "version", versions.__getitem__)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    _metadata(project, "Pillow", "13.0.1")
+    _metadata(project, "pip-audit", "2.10.1")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["deps", str(tmp_path)]))
     (tmp_path / f"{broken}.py").write_text("# Only available to the caller\n", encoding="utf-8")
     modules = ["flask", "playwright", "yt_dlp", "pyarrow", "PIL", "markdown_it", "tiktoken"]
     if mode in {"test", "quality"}:
@@ -172,14 +367,16 @@ def test_resolver_imports_must_work_even_with_compatible_metadata(tmp_path, monk
         (project / f"{module}.py").write_text("# Synthetic module\n", encoding="utf-8")
     selected = project / f"{broken}.py"
     selected.write_text("raise OSError('synthetic native extension failure')\n", encoding="utf-8")
-    args = [mode, str(requirements), "--check-imports"]
-    assert check_python_requirements.main(args) == 1
-    assert broken in capsys.readouterr().err
+    result = _check(project, mode, "--check-imports", cwd=tmp_path)
+    assert result.returncode == 1
+    assert f"Cannot import {broken}" in result.stderr
     selected.write_text("# Repaired module\n", encoding="utf-8")
-    assert check_python_requirements.main(args) == 0
+    result = _check(project, mode, "--check-imports", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
     requirements.write_text("Pillow>=14\n", encoding="utf-8")
-    assert check_python_requirements.main(args) == 1
-    assert "does not satisfy" in capsys.readouterr().err
+    result = _check(project, mode, "--check-imports", cwd=tmp_path)
+    assert result.returncode == 1
+    assert "does not satisfy" in result.stderr
 
 
 @pytest.mark.parametrize("failure", [
