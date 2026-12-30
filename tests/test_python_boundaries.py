@@ -1,6 +1,6 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.0.3-codex.0
+Code version: v1.0.4-codex.0
 """
 
 import argparse
@@ -11,6 +11,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import packaging
 import pytest
 
 from scripts import (
@@ -23,6 +24,103 @@ from scripts import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def checker_project(tmp_path, monkeypatch):
+    root = tmp_path / "sample project"
+    scripts = root / "scripts"
+    deps = root / "deps"
+    scripts.mkdir(parents=True)
+    deps.mkdir()
+    checker = Path("scripts/check_python_requirements.py")
+    (root / checker).write_bytes((ROOT / checker).read_bytes())
+    (root / "requirements.txt").write_text("Pillow>=13.0.0,<14.0.0\n", encoding="utf-8")
+    # Expose only packaging to -S without inheriting the host's Pillow metadata.
+    (deps / "packaging.py").write_text(
+        f"__path__ = {[str(Path(packaging.__file__).parent)]!r}\n", encoding="utf-8",
+    )
+    for module in check_python_requirements.MODE_IMPORTS["quality"]:
+        if module != "PIL":
+            (deps / f"{module}.py").touch()
+    monkeypatch.setenv("PYTHONPATH", "deps")
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    return root
+
+
+def _install_synthetic_pillow(directory, version):
+    (directory / "PIL.py").write_text(f"__version__ = {version!r}\n", encoding="utf-8")
+    info = directory / f"Pillow-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: Pillow\nVersion: {version}\n", encoding="utf-8",
+    )
+
+
+def _run_project_python(root, *args):
+    return subprocess.run(
+        [sys.executable, "-B", "-S", *args], cwd=root, capture_output=True, text=True,
+        timeout=60, check=False,
+    )
+
+
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+@pytest.mark.parametrize("first,second", [(".", "scripts"), (".", "deps"), ("deps", "scripts")])
+@pytest.mark.parametrize(
+    "visible,hidden,expected", [("12.0.1", "13.0.1", 1), ("13.0.1", "12.0.1", 0)],
+)
+@pytest.mark.parametrize("flags", [(), ("--check-imports",)], ids=["metadata", "imports"])
+def test_checker_follows_project_search_order(
+    checker_project, mode, first, second, visible, hidden, expected, flags,
+):
+    root = checker_project
+    _install_synthetic_pillow(root / first, visible)
+    _install_synthetic_pillow(root / second, hidden)
+    (root / "main.py").write_text(
+        "import PIL\nfrom importlib.metadata import version\nprint(PIL.__version__, version('Pillow'))\n",
+        encoding="utf-8",
+    )
+    entry = ["main.py"] if mode == "runtime" else ["-m", "main"]
+    launched = _run_project_python(root, *entry)
+    assert launched.returncode == 0, launched.stderr
+    assert launched.stdout.strip() == f"{visible} {visible}"
+    result = _run_project_python(
+        root, "scripts/check_python_requirements.py", mode, "requirements.txt", *flags,
+    )
+    assert result.returncode == expected, result.stderr
+    if expected:
+        assert f"Pillow {visible} does not satisfy" in result.stderr
+
+
+def test_checker_respects_safe_path_and_explicit_pythonpath(checker_project, monkeypatch):
+    root = checker_project
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    _install_synthetic_pillow(root, "12.0.1")
+    _install_synthetic_pillow(root / "deps", "13.0.1")
+    result = _run_project_python(
+        root, "scripts/check_python_requirements.py", "runtime", "requirements.txt", "--check-imports",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mode", ["runtime", "test", "quality"])
+@pytest.mark.parametrize("state", ["missing", "broken", "healthy"])
+def test_checker_requires_project_distribution_and_working_import(checker_project, mode, state):
+    root = checker_project
+    _install_synthetic_pillow(root / "scripts", "13.0.1")
+    if state != "missing":
+        _install_synthetic_pillow(root, "13.0.1")
+    if state != "healthy":
+        # Block fallback to any host installation even if the metadata gate regresses.
+        (root / "PIL.py").write_text("raise ImportError('synthetic failure')\n", encoding="utf-8")
+    result = _run_project_python(
+        root, "scripts/check_python_requirements.py", mode, "requirements.txt", "--check-imports",
+    )
+    assert result.returncode == (0 if state == "healthy" else 1), result.stderr
+    if state == "missing":
+        assert "Pillow is not installed" in result.stderr
+    elif state == "broken":
+        assert f"Cannot import PIL for {mode}" in result.stderr
 
 
 @pytest.mark.parametrize("module", [check_docs, check_coverage, quality_shards, audit_dependencies])

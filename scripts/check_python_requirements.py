@@ -1,6 +1,6 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.1.3-codex.0
+Code version: v1.1.4-codex.0
 """
 
 from __future__ import annotations
@@ -128,12 +128,17 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("agenticContext requires Python 3.14 or newer.")
     elif sys.version_info[:2] != (3, 14):
         raise SystemExit("Tests and quality checks require Python 3.14.")
+    project_root = arguments.requirements.absolute().parent
+    # File execution prepends scripts/ instead of the launch directory. Replace
+    # only Python's implicit entry, preserving PYTHONPATH and safe-path mode.
+    if __name__ == "__main__" and not sys.flags.safe_path:
+        sys.path[0] = str(project_root)
     diagnostics = validate_installed_requirements(
         arguments.requirements,
         arguments.mode,
     )
     if not diagnostics and arguments.check_imports:
-        diagnostics = validate_module_imports(arguments.requirements.parent, arguments.mode)
+        diagnostics = validate_module_imports(project_root, arguments.mode)
     if not diagnostics:
         return 0
     for diagnostic in diagnostics:
