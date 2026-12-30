@@ -1,6 +1,6 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.7-codex.0
+Code version: v1.4.8-codex.0
 """
 
 from importlib.metadata import version
@@ -307,15 +307,18 @@ def test_resolver_prefers_usable_path_python3_over_homebrew_style_installation(t
     assert str(homebrew_python3) not in result.stdout + result.stderr
 
 
-def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path):
+@pytest.mark.parametrize("expected", [
+    "flask playwright yt_dlp pyarrow PIL markdown_it tiktoken ruff pytest pytest_cov bs4 pip_audit",
+    "pip_audit",
+])
+def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path, expected):
     """An unprepared PATH python3 is diagnosed before a prepared PATH fallback is selected."""
     missing = tmp_path / "python3"
     ready = tmp_path / "python"
     _write_python_probe(
         missing,
         "if sys.argv[1] == '-c' and sys.argv[2].startswith('import sys;'): exec(sys.argv[2])\n"
-        "if sys.argv[1] == '-c' and sys.argv[2].startswith('import '): raise SystemExit(1)\n"
-        "exec(sys.argv[2])\n",
+        f"raise SystemExit(sys.argv[2].removeprefix('import ') in {expected.split()!r})\n",
     )
     _write_python_probe(
         ready,
@@ -330,7 +333,6 @@ def test_quality_resolver_reports_missing_modules_before_fallback(tmp_path):
     result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0
     assert result.stdout.strip() == str(ready)
-    expected = "flask playwright yt_dlp pyarrow PIL markdown_it tiktoken ruff pytest pytest_cov bs4"
     assert f"missing quality dependencies: {missing} ({expected})" in result.stderr
 
     environment["AGENTIC_CONTEXT_PYTHON"] = str(missing)

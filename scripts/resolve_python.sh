@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.7-codex.0
+# Code version: v1.5.8-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
@@ -17,7 +17,7 @@ _python_required_modules() {
 			printf '%s\n' pytest bs4
 			;;
 		quality)
-			printf '%s\n' ruff pytest pytest_cov bs4
+			printf '%s\n' ruff pytest pytest_cov bs4 pip_audit
 			;;
 	esac
 }

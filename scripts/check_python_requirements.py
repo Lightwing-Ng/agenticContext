@@ -1,6 +1,6 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ RUNTIME_IMPORTS = ("flask", "playwright", "yt_dlp", "pyarrow", "PIL", "markdown_
 MODE_IMPORTS = {
     "runtime": RUNTIME_IMPORTS,
     "test": (*RUNTIME_IMPORTS, "pytest", "bs4"),
-    "quality": (*RUNTIME_IMPORTS, "ruff", "pytest", "pytest_cov", "bs4"),
+    "quality": (*RUNTIME_IMPORTS, "ruff", "pytest", "pytest_cov", "bs4", "pip_audit"),
 }
 
 

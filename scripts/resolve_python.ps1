@@ -1,5 +1,5 @@
 # agenticContext Python resolver.
-# Code version: v1.2.5-codex.0
+# Code version: v1.2.6-codex.0
 
 param(
     [ValidateSet("version", "runtime", "test", "quality")]
@@ -36,8 +36,11 @@ function Test-SupportedPython([string]$Executable, [string[]]$Arguments = @()) {
             return $true
         }
         $checker = Join-Path $PSScriptRoot "check_python_requirements.py"
-        $requirements = Join-Path (Split-Path -Parent $PSScriptRoot) "requirements.txt"
+        $projectRoot = Split-Path -Parent $PSScriptRoot
+        $requirements = Join-Path $projectRoot "requirements.txt"
         $previousErrorActionPreference = $ErrorActionPreference
+        # Python resolves relative PYTHONPATH entries at interpreter startup.
+        Push-Location -LiteralPath $projectRoot -ErrorAction Stop
         try {
             # Windows PowerShell can promote redirected native stderr to a
             # terminating NativeCommandError when the caller uses Stop.
@@ -46,6 +49,7 @@ function Test-SupportedPython([string]$Executable, [string[]]$Arguments = @()) {
             $requirementExitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousErrorActionPreference
+            Pop-Location
         }
         if ($requirementExitCode -ne 0) {
             Write-Warning (

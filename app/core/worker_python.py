@@ -1,6 +1,6 @@
 """Select a local Python launcher using a worker-specific capability probe.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 from collections.abc import Callable
@@ -37,7 +37,11 @@ def select_worker_python(
                 continue
             # Keep the launcher symlink and let the filesystem interpret '..'
             # after traversing any symlinked directory in the supplied path.
-            executable = str(Path(found).expanduser().absolute())
+            launcher = Path(found)
+            # A literal "~" in a PATH entry is not a home-directory request.
+            if candidate.startswith("~") and os.path.dirname(candidate):
+                launcher = launcher.expanduser()
+            executable = str(launcher.absolute())
         except (OSError, ValueError, RuntimeError):
             continue
         if executable in checked:

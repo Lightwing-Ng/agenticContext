@@ -1,6 +1,6 @@
 """Exercise worker selection without importing a service or invoking a launcher.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 import os
@@ -47,6 +47,26 @@ def test_explicit_worker_name_needs_a_path_match(tmp_path, monkeypatch, selectio
     )
     assert calls == ([] if expected is None else [expected])
     assert result == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH search and home expansion.")
+@pytest.mark.parametrize("configured", [None, "python3", "~/bin/python3"])
+def test_worker_keeps_literal_tilde_in_path_hits(tmp_path, monkeypatch, configured):
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    for root in (tmp_path / "~", home):
+        (root / "bin").mkdir(parents=True)
+        (root / "bin/python3").touch(mode=0o700)
+    calls = []
+    selected = select_worker_python(
+        configured, platform="darwin",
+        which=lambda name: shutil.which(name, path="~/bin"),
+        probe=lambda path: calls.append(path) or True,
+    )
+    expected = home if configured == "~/bin/python3" else tmp_path / "~"
+    assert calls == [str(expected / "bin/python3")]
+    assert selected == calls[0]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX virtual environment symlink layout.")

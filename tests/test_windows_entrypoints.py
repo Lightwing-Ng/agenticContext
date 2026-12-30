@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.4-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.5-codex.0."""
 
 import os
 from pathlib import Path
@@ -339,6 +339,44 @@ def test_windows_resolver_enforces_python_version_by_mode(tmp_path, mode, versio
         errors="replace",
     )
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("caller,project,accepted", [
+    ("13.0.1", "12.0.1", False),
+    ("12.0.1", "13.0.1", True),
+])
+def test_windows_resolver_checks_project_metadata_and_restores_location(tmp_path, caller, project, accepted):
+    """A relative PYTHONPATH must resolve from the launch directory before Python starts."""
+    checkout = tmp_path / "project with spaces"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("resolve_python.ps1", "check_python_requirements.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    (checkout / "requirements.txt").write_text("Pillow>=13,<14\n", encoding="utf-8")
+    for root, version in ((tmp_path, caller), (checkout, project)):
+        info = root / "deps" / f"Pillow-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: Pillow\nVersion: {version}\n", encoding="utf-8",
+        )
+        (root / "deps/PIL.py").write_text(f"__version__ = '{version}'\n", encoding="utf-8")
+    for module in ("flask", "playwright", "yt_dlp", "pyarrow", "markdown_it", "tiktoken"):
+        (checkout / "deps" / f"{module}.py").touch()
+    environment = _windows_environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = sys.executable
+    environment["PYTHONPATH"] = "deps"
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-Command",
+         "$before = (Get-Location).Path; "
+         "try { . './project with spaces/scripts/resolve_python.ps1' -Mode runtime } "
+         "finally { if ((Get-Location).Path -ne $before) { exit 93 } }"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == (0 if accepted else 1), output
+    if not accepted:
+        assert "Pillow 12.0.1 does not satisfy" in output
 
 
 def test_windows_resolver_rejects_broken_project_import(tmp_path):

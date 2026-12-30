@@ -1,6 +1,6 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 """
 
 import argparse
@@ -51,15 +51,16 @@ def test_direct_requirements_check_uses_the_requested_mode(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("mode,broken", [
-    ("runtime", "PIL"), ("test", "bs4"), ("quality", "pytest_cov"),
+    ("runtime", "PIL"), ("test", "bs4"), ("quality", "pytest_cov"), ("quality", "pip_audit"),
 ])
 def test_resolver_imports_must_work_even_with_compatible_metadata(tmp_path, monkeypatch, capsys, mode, broken):
     """An installed distribution may still have an unloadable native extension."""
     project = tmp_path / "project"
     project.mkdir()
     requirements = project / "requirements.txt"
-    requirements.write_text("Pillow>=13,<14\n", encoding="utf-8")
-    monkeypatch.setattr(check_python_requirements.metadata, "version", lambda _: "13.0.1")
+    requirements.write_text("Pillow>=13,<14\npip-audit==2.10.1\n", encoding="utf-8")
+    versions = {"Pillow": "13.0.1", "pip-audit": "2.10.1"}
+    monkeypatch.setattr(check_python_requirements.metadata, "version", versions.__getitem__)
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
@@ -68,7 +69,7 @@ def test_resolver_imports_must_work_even_with_compatible_metadata(tmp_path, monk
     if mode in {"test", "quality"}:
         modules.extend(["pytest", "bs4"])
     if mode == "quality":
-        modules.extend(["ruff", "pytest_cov"])
+        modules.extend(["ruff", "pytest_cov", "pip_audit"])
     for module in modules:
         (project / f"{module}.py").write_text("# Synthetic module\n", encoding="utf-8")
     selected = project / f"{broken}.py"
