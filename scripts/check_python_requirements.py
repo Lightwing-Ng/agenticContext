@@ -1,9 +1,28 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
-from __future__ import annotations
+import os
+import sys
+
+# Only use built-in or frozen modules until the caller's relative search
+# paths are out of the way. Even argparse can otherwise load caller code
+# before we learn the requirements directory and restart there.
+if __name__ == "__main__":
+    _launch_paths = sys.path.copy()
+    if not sys.flags.safe_path:
+        sys.path.pop(0)
+    if not sys.flags.ignore_environment and os.environ.get("PYTHONPATH"):
+        _relative_paths = {
+            os.path.normcase(os.path.abspath(entry))
+            for entry in os.environ["PYTHONPATH"].split(os.pathsep)
+            if not os.path.isabs(entry)
+        }
+        sys.path[:] = [
+            path for path in sys.path
+            if os.path.normcase(os.path.abspath(path)) not in _relative_paths
+        ]
 
 import argparse
 import base64
@@ -15,7 +34,6 @@ from importlib.util import find_spec
 import io
 from pathlib import Path
 import subprocess
-import sys
 
 
 # Keep canonical distribution names here so version checks need only the standard library.
@@ -60,7 +78,7 @@ module = importlib.import_module(name)
 if expected:
     origin = getattr(module, "__file__", None)
     paths = [origin] if origin else list(module.__path__)
-    if len(paths) != 1 or not os.path.samefile(paths[0], expected[0]):
+    if not paths or not all(os.path.samefile(path, expected[0]) for path in paths):
         raise SystemExit(1)
 """
 
@@ -73,6 +91,25 @@ def _python_command() -> list[str]:
         ("-S", flags.no_site), ("-P", flags.safe_path),
     )
     return [sys.executable, "-B", *(arg for arg, enabled in options if enabled)]
+
+
+def _installed_record(distribution: metadata.Distribution) -> str | None:
+    """Only a genuinely absent manifest permits the conventional layout fallback."""
+    # PathDistribution.read_text suppresses access errors and broken links.
+    # Its public locate_file resolves installation files, not metadata files.
+    if not isinstance(distribution, metadata.PathDistribution) or not hasattr(distribution, "_path"):
+        raise ValueError("Cannot inspect the installed metadata directory")
+    info = Path(distribution._path)
+    if info.suffix == ".egg-info" and info.is_file():
+        return None
+    manifest = info / "RECORD"
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        return None
+    if not manifest.is_file():
+        raise ValueError("RECORD must resolve to a regular file")
+    return manifest.read_text(encoding="utf-8")
 
 
 def _record_owns(record: str, root: Path, origin: Path) -> bool:
@@ -103,23 +140,30 @@ def _owned_origin(distribution: metadata.Distribution, module: str) -> Path | No
     if spec is None:
         return None
     root = Path(distribution.locate_file("")).resolve(strict=True)
-    record = distribution.read_text("RECORD")
+    record = _installed_record(distribution)
+    roots = {root}
     if spec.origin is None:
-        # A namespace has no initializer. Require a single recorded executable package.
-        locations = list(spec.submodule_search_locations or ())
-        if len(locations) != 1 or record is None:
+        # Repeated search paths can expose the same namespace directory more than once.
+        locations = [Path(path) for path in spec.submodule_search_locations or ()]
+        if not locations or record is None or not all(path.samefile(locations[0]) for path in locations):
             return None
-        origin = Path(locations[0]) / "__main__.py"
+        roots.update(path.parent.resolve(strict=True) for path in locations)
+        origin = locations[0] / "__main__.py"
     elif spec.has_location:
         origin = Path(spec.origin)
     else:
         return None
     if not origin.is_file():
         return None
-    # A split RECORD may locate code elsewhere, but a second installation
-    # alongside that code makes the selected distribution's claim ambiguous.
-    source = origin.parent if spec.submodule_search_locations is None else origin.parent.parent
-    roots = {root, source.resolve(strict=True)}
+    # Resolve the file before walking up. Either the package directory or
+    # the file itself can link into another distribution's installation.
+    physical = origin.resolve(strict=True)
+    if spec.submodule_search_locations is None:
+        roots.update((origin.parent.resolve(strict=True), physical.parent))
+    else:
+        roots.update((origin.parent.parent.resolve(strict=True), physical.parent.parent))
+        if origin.is_symlink() or origin.parent.is_symlink():
+            roots.add(physical.parent)
     owners = metadata.distributions(name=distribution.name, path=sorted(map(str, roots)))
     if len(list(owners)) != 1:
         return None
@@ -128,10 +172,9 @@ def _owned_origin(distribution: metadata.Distribution, module: str) -> Path | No
             return None
         return origin.parent if spec.origin is None else origin
     # A nested PYTHONPATH directory is not the distribution's installation root.
-    origin = origin.resolve(strict=True)
     for suffix in all_suffixes():
-        if origin in (root / (module + suffix), root / module / ("__init__" + suffix)):
-            return origin
+        if physical in (root / (module + suffix), root / module / ("__init__" + suffix)):
+            return physical
     return None
 
 
@@ -253,8 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(command, cwd=project_root, check=False).returncode
     # File execution prepends scripts/ instead of the launch directory. Replace
     # only Python's implicit entry, preserving PYTHONPATH and safe-path mode.
-    if __name__ == "__main__" and not sys.flags.safe_path:
-        sys.path[0] = str(project_root)
+    if __name__ == "__main__":
+        sys.path[:] = _launch_paths
+        if not sys.flags.safe_path:
+            sys.path[0] = str(project_root)
     origins: dict[str, Path] = {}
     diagnostics = validate_installed_requirements(requirements, arguments.mode, origins)
     if not diagnostics and arguments.check_imports:
@@ -267,4 +312,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        sys.path[:] = _launch_paths

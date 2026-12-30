@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.8-codex.0
+# Code version: v1.5.9-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
@@ -43,7 +43,7 @@ _python_requirements_compatible() {
 	local requirements="$3/requirements.txt"
 	"$candidate" -c \
 		'import runpy, sys; checker = sys.argv[1]; sys.argv = sys.argv[1:]; runpy.run_path(checker, run_name="__main__")' \
-		"$checker" "$mode" "$requirements"
+		"$checker" "$mode" "$requirements" --check-imports
 }
 
 resolve_python_bin() (

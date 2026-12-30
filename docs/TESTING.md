@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.5-codex.0`
+Documentation version: `v1.54.6-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -1375,21 +1375,25 @@ The check does not claim to validate prose semantics, HTML anchors, or remote av
 The POSIX and Windows resolvers check the Python version, selected distribution
 constraints and required module imports for `runtime`, `test` and `quality`. They
 resolve the executable from the caller's directory and probe imports from the
-project root. On Windows the resolver passes `--check-imports` to
+project root. Both resolvers pass `--check-imports` to
 `check_python_requirements.py`. The checker uses the selected interpreter for
 each import in a fresh process and compares the loaded location with the
 verified module location. It preserves interpreter search flags, including
-`-P` and `-S`. Direct calls from outside the project restart the checker in the
-requirements directory so relative `PYTHONPATH` entries have launch-time semantics.
+`-P` and `-S`. The checker excludes relative `PYTHONPATH` entries while loading
+its standard library dependencies and parsing arguments. Direct calls from
+outside the project restart in the requirements directory before restoring
+the launch search paths for dependency checks.
 
 Even without `--check-imports`, the checker verifies the interpreter, selected
 distribution constraints, and ownership of each visible top-level module.
 An installed `RECORD` must identify the module or package initializer and match
 any supplied size and digest. This allows recorded files in a separate source
-directory. Without a manifest, only an unambiguous conventional module or
-package directly under the installation root qualifies. A namespace package
-needs a single location and a recorded `__main__.py`. Missing or conflicting
-evidence fails the check. These checks do not verify every file in a package.
+directory. The checker rejects conflicting distributions at the visible
+path or its symlink target. Only a genuinely absent manifest permits fallback
+to an unambiguous conventional module or package directly under the installation
+root. A directory or dangling link named `RECORD` fails the check. A namespace
+package needs a recorded `__main__.py` and one physical directory, even when
+several search paths refer to it. These checks do not verify every file in a package.
 
 Setup uses the version-only mode so it can prepare an empty environment.
 The macOS iPhone MCP launcher checks the runtime minimum and imports `PIL`
