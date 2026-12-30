@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.5-codex.0
+# Code version: v1.5.6-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
@@ -53,19 +53,23 @@ resolve_python_bin() {
 	local candidate
 	local version_check='import sys; raise SystemExit(sys.version_info[:2] < (3, 14))'
 	local explicit_candidate="${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-}}"
-	local candidates=(
-		"$(command -v python3 2>/dev/null || true)"
-		"$(command -v python 2>/dev/null || true)"
-		"$(command -v python3.14 2>/dev/null || true)"
-	)
+	local candidates=()
 
 	if [[ "$mode" == test || "$mode" == quality ]]; then
 		version_check='import sys; raise SystemExit(sys.version_info[:2] != (3, 14))'
 	fi
 
 	if [[ -n "$explicit_candidate" ]]; then
+		if [[ "$explicit_candidate" != */* ]]; then
+			explicit_candidate="$(type -P -- "$explicit_candidate")" || return 1
+		fi
 		candidates=("$explicit_candidate")
 	else
+		candidates=(
+			"$(type -P python3 || true)"
+			"$(type -P python || true)"
+			"$(type -P python3.14 || true)"
+		)
 		while IFS= read -r candidate; do
 			candidates+=("$candidate")
 		done < <(_python_platform_candidates)
@@ -74,9 +78,16 @@ resolve_python_bin() {
 		candidates+=("$project_root/.venv/bin/python")
 	fi
 
+	# The wrappers change directories before launching. Anchor both relative PATH
+	# hits and overrides here, preserving venv symlinks and any intervening '..'.
+	local caller_dir
+	caller_dir="$(pwd -P)" || return 1
 	local checked_candidates=("")
 	for candidate in "${candidates[@]}"; do
-		if [[ -z "$candidate" || ! -x "$candidate" ]]; then
+		if [[ "$candidate" != /* ]]; then
+			candidate="$caller_dir/$candidate"
+		fi
+		if [[ ! -f "$candidate" || ! -x "$candidate" ]]; then
 			continue
 		fi
 		local checked_candidate

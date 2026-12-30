@@ -1,6 +1,6 @@
 """Verify monotone signed conversation bounds and bounded local HTTP message readbacks.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 import argparse
@@ -14,7 +14,10 @@ import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from bs4 import BeautifulSoup
+if __name__ == "__main__" and sys.version_info[:2] < (3, 14):
+    raise SystemExit("agenticContext requires Python 3.14 or newer.")
+
+from bs4 import BeautifulSoup  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,7 +28,7 @@ from app.core.wechat_ipad_supplement import FILENAME
 from app.core.wechat_resources import _app_card_text, _card_label
 from scripts.inspect_wechat_backup_increment import readonly, write_new
 
-VERSION = "v1.1.0-codex.0"
+VERSION = "v1.1.1-codex.0"
 ORIGIN = "http://localhost:8666"
 FIELDS = ".wechat-message-text,.wechat-message-quote,.wechat-resource-label,.wechat-resource-status,.wechat-system-notice,.wechat-forwarded-caption"
 RICH = ".wechat-message-quote,.wechat-payment,[data-wechat-forwarded],[data-wechat-resource-link=true],[data-wechat-resource-kind=file]"

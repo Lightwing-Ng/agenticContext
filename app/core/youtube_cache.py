@@ -1,6 +1,6 @@
 """Cache a single YouTube video or its audio in the local media store."""
 
-# Code version: v1.4.2-codex.0
+# Code version: v1.4.3-codex.0
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from urllib.request import getproxies
 from .config import MEDIA_STORE_DIRNAME
 from .downloader import (
     YtDlpInterrupted,
+    YtDlpUnavailable,
     ensure_yt_dlp_available,
     is_max_file_size_skip_output,
     run_yt_dlp_with_retries,
@@ -280,7 +281,7 @@ def recent_cached_youtube_media(root: Path) -> list[tuple[str, str, YouTubeCache
     return recent
 
 
-def _supported_youtube_python(python: Path) -> bool:
+def _youtube_python_version(python: Path) -> tuple[int, int] | None:
     """Probe the provider's exact interpreter without loading its site packages."""
     try:
         result = subprocess.run(
@@ -288,23 +289,28 @@ def _supported_youtube_python(python: Path) -> bool:
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=5, check=False,
         )
-        major, minor = map(int, result.stdout.split())
+        if result.returncode or not isinstance(result.stdout, bytes):
+            return None
+        match = re.fullmatch(rb"([1-9][0-9]*) (0|[1-9][0-9]*)(?:\r?\n)?", result.stdout)
+        if match:
+            return int(match[1]), int(match[2])
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    return result.returncode == 0 and (major, minor) >= (3, 14)
+        return None
+    return None
 
 
 def _downloader_runtime() -> tuple[list[str], list[str], dict[str, str] | None]:
     """Use the optional machine-local YouTube runtime when it has been provisioned."""
     override = os.environ.get("AGENTIC_CONTEXT_YOUTUBE_RUNTIME")
     default = Path.home() / "Library" / "Caches" / "agenticContext" / "youtube-runtime"
-    runtime = Path(override).expanduser() if override else default
+    runtime = Path(override).expanduser().absolute() if override else default
     python_name = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     python = runtime / "venv" / python_name
     provider = runtime / "provider" / "server"
     runtime_args = ["--js-runtimes", "node"] if shutil.which("node") else []
     provisioned = (override or sys.platform == "darwin") and python.is_file() and (provider / "build").is_dir()
-    if provisioned and _supported_youtube_python(python):
+    version = _youtube_python_version(python) if provisioned else None
+    if version is not None and version >= (3, 14):
         if not runtime_args:
             raise YouTubeCacheError("Node.js is required by the configured YouTube downloader.")
         runtime_args += [
@@ -321,13 +327,17 @@ def _downloader_runtime() -> tuple[list[str], list[str], dict[str, str] | None]:
         env["NODE_USE_ENV_PROXY"] = "1"
         return [str(python), "-m", "yt_dlp"], runtime_args, env
     if override:
-        if provisioned:
-            raise YouTubeCacheError("The configured YouTube downloader requires Python 3.14 or newer.")
-        raise YouTubeCacheError("The configured YouTube downloader runtime is incomplete.")
+        if not provisioned:
+            raise YouTubeCacheError("The configured YouTube downloader runtime is incomplete.")
+        if version is None:
+            raise YouTubeCacheError("The configured YouTube downloader's Python version could not be verified.")
+        raise YouTubeCacheError("The configured YouTube downloader requires Python 3.14 or newer.")
     try:
         return ensure_yt_dlp_available(), runtime_args, None
-    except RuntimeError as exc:
-        raise YouTubeCacheError("Install the project's yt-dlp dependency to cache YouTube media.") from exc
+    except YtDlpUnavailable as exc:
+        raise YouTubeCacheError(str(exc)) from exc
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise YouTubeCacheError("The YouTube downloader is unavailable.") from None
 
 
 def _backfill_cached_metadata(

@@ -1,6 +1,6 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.5-codex.0
+Code version: v1.4.6-codex.0
 """
 
 from importlib.metadata import version
@@ -440,6 +440,67 @@ def test_iphone_mcp_requires_pillow_before_launch(tmp_path, explicit):
     else:
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == str(ready)
+
+
+@pytest.mark.parametrize("wrapper,selector", [
+    ("run_app", "AGENTIC_CONTEXT_PYTHON"),
+    ("iphone_mcp", "CACHELIKES_PYTHON"),
+    ("test", "PATH"),
+    ("check", "command"),
+])
+def test_launchers_keep_the_probed_python_after_changing_directory(tmp_path, wrapper, selector):
+    """The caller and checkout contain different executables with the same relative name."""
+    caller = tmp_path.resolve()
+    project = caller / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    for name in (f"{wrapper}.sh", "resolve_python.sh"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    tools = caller / "tools"
+    tools.mkdir()
+    for name in ("bash", "dirname", "mkdir"):
+        (tools / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+    (tools / "node").write_text("#!/bin/sh\nexit 1\n", encoding="ascii")
+    (tools / "node").chmod(0o755)
+
+    relative = Path("venv bin/python3")
+    if selector == "AGENTIC_CONTEXT_PYTHON":
+        # Lexically collapsing '..' before following the directory link is incorrect.
+        for root in (caller, project):
+            inner = root / "other" / "inner"
+            inner.mkdir(parents=True)
+            (root / "link").symlink_to(inner)
+        relative = Path("link/..") / relative
+    launcher = caller / relative
+    shadow = project / relative
+    launcher.parent.mkdir()
+    shadow.parent.mkdir()
+    base = caller / "base"
+    base.write_text(
+        '#!/bin/sh\necho "$0" >> "$TRACE"\n[ "$1" = "-c" ] && exit 0\nexit 23\n',
+        encoding="ascii",
+    )
+    base.chmod(0o755)
+    launcher.symlink_to(base)
+    shadow.write_text("#!/bin/sh\nexit 99\n", encoding="ascii")
+    shadow.chmod(0o755)
+    environment = _environment()
+    environment.pop("AGENTIC_CONTEXT_PYTHON")
+    environment.pop("AGENTIC_CONTEXT_COVERAGE_MINIMUM", None)
+    environment.pop("CACHELIKES_COVERAGE_MINIMUM", None)
+    environment["TRACE"] = str(caller / "calls")
+    environment["PATH"] = os.pathsep.join((str(relative.parent), str(tools)))
+    if selector == "command":
+        environment["AGENTIC_CONTEXT_PYTHON"] = relative.name
+    elif selector != "PATH":
+        environment[selector] = str(relative)
+    result = subprocess.run(
+        [str(scripts / f"{wrapper}.sh")], cwd=caller, env=environment,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+    calls = (caller / "calls").read_text(encoding="utf-8").splitlines()
+    assert len(calls) >= 2 and set(calls) == {str(launcher)}
 
 
 def test_app_entrypoint_falls_back_to_prepared_checkout_venv(tmp_path):

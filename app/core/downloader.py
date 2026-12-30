@@ -1,6 +1,6 @@
 """Download media from tweet URLs with yt-dlp."""
 
-# Code version: v1.12.3-codex.0
+# Code version: v1.12.4-codex.0
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import contextlib
 import json
 import logging
 import os
-import shlex
 import shutil
 import signal
 import subprocess
@@ -108,6 +107,10 @@ class DownloadResult:
     skipped_oversized_media_count: int = 0
     stopped: bool = False
     timed_out: bool = False
+
+
+class YtDlpUnavailable(RuntimeError):
+    """Carry a downloader setup diagnostic safe to show in cache activity."""
 
 
 class YtDlpInterrupted(RuntimeError):
@@ -273,13 +276,18 @@ def is_transient_retryable_output(command_output: str) -> bool:
 def resolve_yt_dlp_command() -> list[str]:
     """Return the preferred yt-dlp invocation for the current environment."""
     module_command = [sys.executable, "-m", "yt_dlp"]
-    probe = subprocess.run(
-        module_command + ["--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=YT_DLP_VERSION_TIMEOUT_SECONDS,
-    )
+    try:
+        probe = subprocess.run(
+            module_command + ["--version"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=False, timeout=YT_DLP_VERSION_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise YtDlpUnavailable(
+            f"yt-dlp version check timed out after {YT_DLP_VERSION_TIMEOUT_SECONDS:g} seconds."
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise YtDlpUnavailable("The yt-dlp version check could not start. Check the app's Python environment.") from None
     if probe.returncode == 0:
         return module_command
 
@@ -287,22 +295,18 @@ def resolve_yt_dlp_command() -> list[str]:
     if binary:
         return [binary]
 
-    if is_windows_host():
-        # PowerShell requires its call operator for quoted executable paths.
-        python = "& '" + sys.executable.replace("'", "''") + "'"
-    else:
-        python = shlex.quote(sys.executable)
-    raise RuntimeError(
-        f"yt-dlp is not installed. Run `{python} -m pip install -r requirements.txt`."
+    # Cache activity is visible to clients. Keep the host's interpreter path private.
+    python = "& $env:AGENTIC_CONTEXT_PYTHON" if is_windows_host() else '"$AGENTIC_CONTEXT_PYTHON"'
+    raise YtDlpUnavailable(
+        "yt-dlp is unavailable. Set AGENTIC_CONTEXT_PYTHON to the absolute path of the same Python "
+        "executable used to start the app. From the project root, run "
+        f"`{python} -m pip install -r requirements.txt`."
     )
 
 
 def ensure_yt_dlp_available() -> list[str]:
-    """Raise a clear error when yt-dlp is unavailable."""
-    try:
-        return resolve_yt_dlp_command()
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("yt-dlp version check timed out after 10 seconds.") from exc
+    """Return the selected downloader or report a safe setup diagnostic."""
+    return resolve_yt_dlp_command()
 
 
 def build_cookies_from_browser_arg(config: CrawlConfig) -> str:

@@ -1,4 +1,4 @@
-"""Verify source-preserving workstation relocation. Code version: v1.2.1-codex.0."""
+"""Verify source-preserving workstation relocation. Code version: v1.2.2-codex.0."""
 
 from __future__ import annotations
 
@@ -147,7 +147,7 @@ def test_interrupted_rename_resumes_from_sealed_receipt(tool, tmp_path, legacy_m
     moved.parent.mkdir()
     os.rename(source, moved)
     tool.atomic_json(target / tool.RECEIPT, {
-        "version": tool.VERSION, "source_root": str(root), "destination_root": str(target),
+        "version": tool.RECEIPT_VERSION, "source_root": str(root), "destination_root": str(target),
         "entries": {"recovery/receipt.json": {"status": "sealed_before_rename",
                     "source_identity": before, "sha256": checksum}},
     })

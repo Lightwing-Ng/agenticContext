@@ -1,6 +1,6 @@
 """Repeatable synthetic benchmark for the local image-analysis stage.
 
-Code version: v1.0.2-codex.1
+Code version: v1.0.3-codex.0
 """
 
 from __future__ import annotations
@@ -13,7 +13,10 @@ import sys
 import tempfile
 import time
 
-from PIL import Image
+if __name__ == "__main__" and sys.version_info[:2] < (3, 14):
+    raise SystemExit("agenticContext requires Python 3.14 or newer.")
+
+from PIL import Image  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:

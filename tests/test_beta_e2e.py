@@ -1,6 +1,6 @@
 """Disposable-browser coverage for isolated Beta experiment workflows.
 
-Code version: v0.6.1-codex.0
+Code version: v0.6.2-codex.0
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ import re
 import pytest
 from playwright.sync_api import Browser, BrowserContext, Page, Route, expect
 
-from test_sidebar_e2e import disposable_browser as disposable_browser
-from test_sidebar_e2e import sidebar_server_url as sidebar_server_url
+from tests.test_sidebar_e2e import disposable_browser as disposable_browser
+from tests.test_sidebar_e2e import sidebar_server_url as sidebar_server_url
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]

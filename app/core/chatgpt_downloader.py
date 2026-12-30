@@ -1,6 +1,6 @@
 """ChatGPT project image cache helpers."""
 
-# Code version: v1.54.1-codex.0
+# Code version: v1.54.2-codex.0
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .chatgpt_cache_io import ChatGPTCacheReadTimeoutError, read_cached_image
 from .chatgpt_history_cleanup import is_chatgpt_tool_trace
 from .chatgpt_history_merge import merge_history_rows
 from .chatgpt_markdown import normalize_chatgpt_markdown
-from .browser_sessions import browser_descriptors, launch_chromium_context
+from .browser_sessions import browser_descriptors, launch_chromium_context, playwright_setup_message
 from .compute_backend import analyze_image_paths, analyze_image_payload
 from .compute_metrics import PerformanceMetrics
 from .compute_queue import BoundedWorkQueue
@@ -3537,7 +3537,7 @@ def _launch_chatgpt_browser_context(descriptor, initial_url: str):
         return
 
     if sync_playwright is None:
-        raise RuntimeError("Playwright is not installed for Chromium ChatGPT sync.")
+        raise RuntimeError(playwright_setup_message())
     with sync_playwright() as playwright:
         with launch_chromium_context(
             playwright,
@@ -4488,10 +4488,7 @@ def sync_chatgpt_images(
     if descriptor.engine not in {"chromium", "safari"}:
         raise RuntimeError(f"ChatGPT sync does not support {descriptor.label}.")
     if descriptor.engine == "chromium" and sync_playwright is None:
-        raise RuntimeError(
-            "Playwright is not installed. Run `python3 -m pip install -r requirements.txt` "
-            "and `python3 -m playwright install chromium`."
-        )
+        raise RuntimeError(playwright_setup_message())
 
     project_name = runtime_config.chatgpt_project_name or DEFAULT_CHATGPT_PROJECT_NAME
     configured_project_url = runtime_config.chatgpt_project_url.strip()

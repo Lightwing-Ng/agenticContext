@@ -1,6 +1,6 @@
 """Relocate sealed, local workstation files without copying or downloading data.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 
 The default invocation only inspects metadata and open handles. DATALESS files
 remain in their original provider domain. This tool never releases local content
@@ -23,9 +23,10 @@ import sys
 import tempfile
 
 
+VERSION = "v1.2.3-codex.0"
 # Preserve both released receipt formats independently of implementation changes.
-VERSION = "v1.0.1-codex.0"
-SUPPORTED_RECEIPT_VERSIONS = {"v1.0.0-codex.0", VERSION}
+RECEIPT_VERSION = "v1.0.1-codex.0"
+SUPPORTED_RECEIPT_VERSIONS = {"v1.0.0-codex.0", RECEIPT_VERSION}
 DATALESS = 0x40000000
 _WINDOWS_CLOUD_FLAGS = 0x1000 | 0x40000 | 0x400000
 _WINDOWS_REPARSE_POINT = 0x400
@@ -420,7 +421,7 @@ def preserve(
         return report
     receipt_path = destination / RECEIPT
     receipt = local_json(receipt_path) if receipt_path.exists() else {
-        "version": VERSION, "source_root": str(root), "destination_root": str(destination),
+        "version": RECEIPT_VERSION, "source_root": str(root), "destination_root": str(destination),
         "cloud_upload_verified": False, "local_release_attempted": False, "entries": {},
     }
     if (
@@ -448,7 +449,7 @@ def preserve(
         receipt["updated_utc"] = datetime.now(UTC).isoformat()
         atomic_json(receipt_path, receipt)
         atomic_json(root / LOCATOR, {
-            "version": VERSION, "workstation_root": str(destination), "receipt": str(receipt_path),
+            "version": RECEIPT_VERSION, "workstation_root": str(destination), "receipt": str(receipt_path),
             "source_root": str(root),
             "cloud_upload_verified": False,
             "locations": locations,

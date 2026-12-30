@@ -1,6 +1,6 @@
 """Cover YouTube input validation, cache publication, and local HTTP access.
 
-Code version: v1.4.3-codex.0
+Code version: v1.4.4-codex.0
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def youtube_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
     return python, probe
 
 
-@pytest.mark.parametrize("version", [b"3 14", b"3 15", b"4 0"])
+@pytest.mark.parametrize("version", [b"3 14\n", b"3 15\r\n", b"4 0"])
 def test_provisioned_youtube_runtime_keeps_default_and_fallback_clients(youtube_runtime, version):
     python, probe = youtube_runtime
     probe.return_value = subprocess.CompletedProcess([], 0, stdout=version)
@@ -69,7 +69,13 @@ def test_provisioned_youtube_runtime_keeps_default_and_fallback_clients(youtube_
 
 
 @pytest.mark.parametrize("failure", [
-    subprocess.CompletedProcess([], 0, stdout=b"3 13"),
+    subprocess.CompletedProcess([], 0, stdout=None),
+    subprocess.CompletedProcess([], 0, stdout=b"4 -1"),
+    subprocess.CompletedProcess([], 0, stdout=b"3 +14"),
+    subprocess.CompletedProcess([], 0, stdout=b"3 1_4"),
+    subprocess.CompletedProcess([], 0, stdout=b"3 014"),
+    subprocess.CompletedProcess([], 0, stdout=b"3\n14"),
+    subprocess.CompletedProcess([], 0, stdout=b"3 14\n3 15\n"),
     subprocess.CompletedProcess([], 0, stdout=b""),
     subprocess.CompletedProcess([], 0, stdout=b"invalid version"),
     subprocess.CompletedProcess([], 1, stdout=b"3 14"),
@@ -81,9 +87,34 @@ def test_explicit_youtube_runtime_rejects_unverified_python(youtube_runtime, mon
     probe.side_effect = [failure]
     fallback = Mock(return_value=["generic-downloader"])
     monkeypatch.setattr("app.core.youtube_cache.ensure_yt_dlp_available", fallback)
-    with pytest.raises(YouTubeCacheError, match=r"Python 3\.14 or newer"):
+    with pytest.raises(YouTubeCacheError, match="could not be verified"):
         _downloader_runtime()
     fallback.assert_not_called()
+
+
+def test_explicit_youtube_runtime_reports_older_python(youtube_runtime, monkeypatch):
+    _, probe = youtube_runtime
+    probe.return_value = subprocess.CompletedProcess([], 0, stdout=b"3 13\n")
+    fallback = Mock(return_value=["generic-downloader"])
+    monkeypatch.setattr("app.core.youtube_cache.ensure_yt_dlp_available", fallback)
+    with pytest.raises(YouTubeCacheError, match=r"requires Python 3\.14 or newer"):
+        _downloader_runtime()
+    fallback.assert_not_called()
+
+
+def test_relative_youtube_runtime_pins_the_probed_launcher(youtube_runtime, tmp_path, monkeypatch):
+    python, probe = youtube_runtime
+    if os.name == "posix":
+        base = python.with_name("base")
+        python.rename(base)
+        python.symlink_to(base)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTIC_CONTEXT_YOUTUBE_RUNTIME", str(python.parents[2].relative_to(tmp_path)))
+    probe.return_value = subprocess.CompletedProcess([], 0, stdout=b"3 14\n")
+    command, arguments, _ = _downloader_runtime()
+    assert probe.call_args.args[0][0] == command[0] == str(python)
+    provider = python.parents[2] / "provider" / "server"
+    assert f"youtubepot-bgutilscript:server_home={provider}" in arguments
 
 
 def test_default_youtube_runtime_skips_old_python(youtube_runtime, monkeypatch):
@@ -94,6 +125,20 @@ def test_default_youtube_runtime_skips_old_python(youtube_runtime, monkeypatch):
     monkeypatch.setattr("app.core.youtube_cache.ensure_yt_dlp_available", lambda: ["generic-downloader"])
     assert _downloader_runtime() == (["generic-downloader"], ["--js-runtimes", "node"], None)
     probe.assert_called_once()
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (subprocess.TimeoutExpired("private-path", 10), "timed out"),
+    (PermissionError("private-path"), "could not start"),
+])
+def test_youtube_fallback_preserves_safe_probe_error(youtube_runtime, monkeypatch, failure, expected):
+    _, probe = youtube_runtime
+    monkeypatch.delenv("AGENTIC_CONTEXT_YOUTUBE_RUNTIME")
+    monkeypatch.setattr("app.core.youtube_cache.sys", SimpleNamespace(platform="linux"))
+    probe.side_effect = failure
+    with pytest.raises(YouTubeCacheError, match=expected) as error:
+        _downloader_runtime()
+    assert "private-path" not in str(error.value)
 
 
 @pytest.fixture

@@ -1,6 +1,6 @@
 """Tests for yt-dlp output classification and retry boundaries.
 
-Code version: v1.4.5-codex.0
+Code version: v1.4.6-codex.0
 """
 
 from __future__ import annotations
@@ -45,8 +45,8 @@ from app.core.state import TaskState
 
 @pytest.mark.parametrize("resolve", [resolve_yt_dlp_command, ensure_yt_dlp_available])
 @pytest.mark.parametrize("windows,executable,invocation", [
-    (True, r"C:\Project's Env\Scripts\python.exe", r"& 'C:\Project''s Env\Scripts\python.exe'"),
-    (False, "/Project Env/bin/python", "'/Project Env/bin/python'"),
+    (True, r"C:\Project's Env\Scripts\python.exe", "& $env:AGENTIC_CONTEXT_PYTHON"),
+    (False, "/Project Env/bin/python", '"$AGENTIC_CONTEXT_PYTHON"'),
 ])
 def test_missing_downloader_recommends_the_probed_python(resolve, windows, executable, invocation):
     with (
@@ -59,7 +59,35 @@ def test_missing_downloader_recommends_the_probed_python(resolve, windows, execu
         probe.return_value.returncode = 1
         resolve()
     assert probe.call_args.args[0] == [executable, "-m", "yt_dlp", "--version"]
-    assert f"{invocation} -m pip install -r requirements.txt" in str(error.value)
+    message = str(error.value)
+    assert "Project" not in message
+    assert "project root" in message and "same Python" in message
+    assert f"{invocation} -m pip install -r requirements.txt" in message
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (subprocess.TimeoutExpired("private-path", 2.5), "timed out after 2.5 seconds"),
+    (PermissionError("private-path"), "could not start"),
+])
+def test_downloader_probe_reports_safe_diagnostics(failure, expected):
+    with (
+        patch("app.core.downloader.YT_DLP_VERSION_TIMEOUT_SECONDS", 2.5),
+        patch("app.core.downloader.subprocess.run", side_effect=failure) as probe,
+        patch("app.core.downloader.shutil.which", return_value=None),
+        pytest.raises(RuntimeError, match=expected) as error,
+    ):
+        ensure_yt_dlp_available()
+    assert probe.call_args.kwargs["timeout"] == 2.5
+    assert "private-path" not in str(error.value)
+
+
+def test_missing_downloader_module_can_use_standalone_binary():
+    with (
+        patch("app.core.downloader.subprocess.run") as probe,
+        patch("app.core.downloader.shutil.which", return_value="/synthetic/yt-dlp"),
+    ):
+        probe.return_value.returncode = 1
+        assert ensure_yt_dlp_available() == ["/synthetic/yt-dlp"]
 
 
 def test_output_parsing_counts_media_and_classifies_skips(tmp_path) -> None:

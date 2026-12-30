@@ -1,6 +1,6 @@
 """Migrate canonical LLM Parquet stores with verified rollback and benchmarks.
 
-Code version: v1.2.2-codex.0
+Code version: v1.2.3-codex.0
 
 Only explicit canonical stores are eligible. Numbered histories, import
 evidence, media, unrelated catalogs, and browser profiles are never modified.
@@ -27,8 +27,11 @@ import tempfile
 import time
 from typing import Any, Callable
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+if __name__ == "__main__" and sys.version_info[:2] < (3, 14):
+    raise SystemExit("agenticContext requires Python 3.14 or newer.")
+
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +46,7 @@ from app.core.owner_only_files import (  # noqa: E402
 )
 
 
-VERSION = "v1.2.2-codex.0"
+VERSION = "v1.2.3-codex.0"
 
 
 def file_state(path: Path) -> dict[str, int]:

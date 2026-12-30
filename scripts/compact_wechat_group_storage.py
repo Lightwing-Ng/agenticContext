@@ -1,6 +1,6 @@
 """Inspect or reversibly share exact bodies across native group or private accounts.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import sys
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-store", type=Path, required=True)
     selection = parser.add_mutually_exclusive_group(required=True)

@@ -1,6 +1,6 @@
 """Browser coverage for Cache selection and manual browser-session recovery.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -8,8 +8,8 @@ from __future__ import annotations
 import pytest
 from playwright.sync_api import Browser, expect
 
-from test_sidebar_e2e import disposable_browser as disposable_browser
-from test_sidebar_e2e import sidebar_server_url as sidebar_server_url
+from tests.test_sidebar_e2e import disposable_browser as disposable_browser
+from tests.test_sidebar_e2e import sidebar_server_url as sidebar_server_url
 
 
 @pytest.mark.integration

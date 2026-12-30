@@ -1,6 +1,6 @@
 """Preserve, verify, and restore a complete official export without changing its source.
 
-Code version: v1.0.3-codex.0
+Code version: v1.0.4-codex.0
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import tempfile
 import zipfile
 
 
-VERSION = "v1.0.2-codex.0"
+VERSION = "v1.0.4-codex.0"
 ARCHIVE = "official-export.zip"
 MANIFEST = "source-manifest.v1.json"
 VERIFICATION = "verification.v1.json"

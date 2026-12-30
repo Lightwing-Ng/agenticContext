@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.2-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.3-codex.0."""
 
 import os
 from pathlib import Path
@@ -217,6 +217,40 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
     assert "Environment is ready." not in result.stdout
 
 
+@pytest.mark.parametrize("selector", ["AGENTIC_CONTEXT_PYTHON", "CACHELIKES_PYTHON", "command"])
+def test_windows_launches_the_checked_relative_interpreter(tmp_path, selector):
+    """The checkout's same-named command must never replace the caller's interpreter."""
+    project = tmp_path / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("run_app.ps1", "resolve_python.ps1"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    relative = Path("venv bin/probe.cmd")
+    launcher = tmp_path / relative
+    shadow = project / relative
+    launcher.parent.mkdir()
+    shadow.parent.mkdir()
+    launcher.write_text(
+        '@echo off\nif "%~1"=="-c" echo 3.14\n'
+        'if "%~nx1"=="main.py" exit /b 23\nexit /b 0\n',
+        encoding="ascii",
+    )
+    shadow.write_text("@echo off\nexit /b 99\n", encoding="ascii")
+    environment = _windows_environment()
+    environment["PATH"] = str(relative.parent)
+    environment["PATHEXT"] = ".CMD"
+    if selector == "command":
+        environment["AGENTIC_CONTEXT_PYTHON"] = relative.name
+    else:
+        environment[selector] = f".\\{relative}"
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / "run_app.ps1")],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("wrapper,argument,checks,command", [
     ("setup_python", "-3", [], "-m pip"),
     ("run_app", "-3", ["runtime"], "main.py"),
@@ -273,7 +307,9 @@ def test_windows_automatic_launcher_arguments_and_fallback(
 
 
 @pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
-@pytest.mark.parametrize("version", ["3.12", "3.13", "3.14", "3.15", "4.0", "invalid"])
+@pytest.mark.parametrize("version", [
+    "3.12", "3.13", "3.14", "3.15", "4.0", "invalid", "3.014", "3.14.0", "4.0.0",
+])
 def test_windows_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
     accepted = version == "3.14" or (
         mode in {"version", "runtime"} and version in {"3.15", "4.0"}

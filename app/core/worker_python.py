@@ -1,6 +1,6 @@
 """Select a local Python launcher using a worker-specific capability probe.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from collections.abc import Callable
@@ -27,19 +27,21 @@ def select_worker_python(
 
     checked = set()
     for candidate in candidates:
-        found = which(candidate) or configured
-        if not found:
+        try:
+            found = which(candidate) or configured
+            if not found or os.path.basename(found) in {"", ".", ".."}:
+                continue
+            # Keep the launcher symlink and let the filesystem interpret '..'
+            # after traversing any symlinked directory in the supplied path.
+            executable = str(Path(found).expanduser().absolute())
+        except (OSError, ValueError, RuntimeError):
             continue
-        # Distinct venv launchers can share a symlink target but load different packages.
-        executable = os.path.abspath(os.path.expanduser(found))
         if executable in checked:
             continue
         checked.add(executable)
-        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
-            continue
         try:
-            if probe(executable):
+            if Path(executable).is_file() and os.access(executable, os.X_OK) and probe(executable):
                 return executable
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             continue
     return None

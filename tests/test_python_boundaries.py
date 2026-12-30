@@ -1,10 +1,12 @@
 """Exercise direct interpreter boundaries with synthetic versions and no live inputs.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
+import argparse
 import ast
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -66,21 +68,26 @@ def test_requirements_checker_reports_version_even_without_packaging(mode, versi
     assert "ModuleNotFoundError" not in result.stderr
 
 
+@pytest.mark.parametrize("module", ["tests.test_main", "test_main"])
 @pytest.mark.parametrize("version", [(3, 13), (3, 14), (3, 15), (4, 0)])
-def test_direct_unittest_collection_requires_python_314(version):
-    # Isolate the import from pytest's already populated module cache.
+def test_direct_unittest_collection_requires_python_314(tmp_path, module, version):
+    # Even a lower-priority installed package wins against a namespace package.
+    foreign = tmp_path / "tests"
+    foreign.mkdir()
+    (foreign / "__init__.py").write_text("raise AssertionError('foreign tests package')\n")
     code = (
         "import sys, unittest\n"
-        "sys.path.insert(0, sys.argv[1])\n"
+        "sys.path[:0] = sys.argv[1:]\n"
         f"sys.version_info = {version!r}\n"
         "loader = unittest.defaultTestLoader\n"
-        "suite = loader.loadTestsFromName('tests.test_main.MainEntrypointTests')\n"
+        f"suite = loader.loadTestsFromName('{module}.MainEntrypointTests')\n"
         "assert not loader.errors and suite.countTestCases() > 0, loader.errors\n"
     )
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-S", "-c", code, str(ROOT)],
-        capture_output=True, text=True, timeout=10,
+        [sys.executable, "-I", "-B", "-S", "-c", code, str(ROOT / "tests"), str(ROOT), str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
     )
+    assert "foreign tests package" not in result.stderr
     if version == (3, 14):
         assert result.returncode == 0, result.stderr
     else:
@@ -88,24 +95,130 @@ def test_direct_unittest_collection_requires_python_314(version):
         assert "requires Python 3.14" in result.stderr
 
 
-@pytest.mark.parametrize("name", [
-    "official_export_archive", "archive_wechat_rollbacks", "compact_wechat_sqlite",
-    "publish_wechat_compaction", "preserve_wechat_workstations", "verify_wechat_onedrive",
-    "build_web_fonts", "tmp_probe_chrome_tab",
+@pytest.mark.parametrize("relative", [
+    "scripts/official_export_archive.py", "scripts/archive_wechat_rollbacks.py",
+    "scripts/compact_wechat_sqlite.py", "scripts/publish_wechat_compaction.py",
+    "scripts/preserve_wechat_workstations.py", "scripts/verify_wechat_onedrive.py",
+    "scripts/build_web_fonts.py", "scripts/tmp_probe_chrome_tab.py",
+    "scripts/compact_wechat_group_storage.py", "scripts/import_wechat_archive.py",
+    "scripts/index_wechat_resources.py", "scripts/benchmark_wechat_browser.py",
+    "app/core/iphone/wda_setup.py", "app/core/tunnel_check_runner.py",
 ])
-def test_standalone_maintenance_rejects_old_python_before_any_work(name):
+def test_standalone_maintenance_rejects_old_python_before_any_work(relative):
     # Copy only the leading version check into an inert stub. Never import the
     # command, parse its arguments, or execute any of its operational code.
-    source = ROOT / "scripts" / f"{name}.py"
+    source = ROOT / relative
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    main = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "main")
+    if source.name == "tunnel_check_runner.py":
+        main = tree.body[-1]
+        assert isinstance(main, ast.If) and "__main__" in ast.unparse(main.test)
+    else:
+        main = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "main")
     guard = main.body[0]
+    _exercise_runtime_guard(source, guard)
+
+
+def _exercise_runtime_guard(source, guard):
     assert isinstance(guard, ast.If)
     stub = compile(ast.Module(body=[guard], type_ignores=[]), str(source), "exec")
     for version in ((3, 13), (3, 14), (3, 15), (4, 0)):
-        scope = {"__builtins__": {}, "SystemExit": SystemExit, "sys": SimpleNamespace(version_info=version)}
+        scope = {
+            "__builtins__": {}, "__name__": "__main__", "SystemExit": SystemExit,
+            "sys": SimpleNamespace(version_info=version),
+        }
         if version < (3, 14):
             with pytest.raises(SystemExit, match=r"Python 3\.14 or newer"):
                 exec(stub, scope)
         else:
             exec(stub, scope)
+
+
+@pytest.mark.parametrize("name", [
+    "benchmark_compute", "benchmark_media_sqlite", "migrate_llm_sqlite", "migrate_media_sqlite",
+])
+def test_benchmark_and_migration_version_errors_precede_missing_dependencies(tmp_path, name):
+    source = ROOT / "scripts" / f"{name}.py"
+    code = (
+        "import runpy, sys\n"
+        "sys.argv.pop(0)\n"
+        "sys.modules.update(dict.fromkeys(('app', 'PIL', 'pyarrow')))\n"
+        "sys.version_info = (3, 13)\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c", code, str(source), "--help"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == "agenticContext requires Python 3.14 or newer."
+
+
+def test_readback_guard_precedes_external_imports():
+    # Stop at the first external import without loading any project dependencies.
+    source = ROOT / "scripts/verify_wechat_ipad_readback.py"
+    tree = ast.parse(source.read_bytes())
+    for item in tree.body:
+        if isinstance(item, (ast.Import, ast.ImportFrom)):
+            module = item.module if isinstance(item, ast.ImportFrom) else item.names[0].name
+            if module.split(".")[0] not in sys.stdlib_module_names:
+                break
+        if isinstance(item, ast.If) and "sys.version_info" in ast.unparse(item.test):
+            _exercise_runtime_guard(source, item)
+            return
+    pytest.fail("External dependency imported before the runtime check")
+
+
+@pytest.mark.parametrize("name,previous", [
+    ("archive_wechat_rollbacks", "v1.1.0-codex.0"),
+    ("compact_wechat_sqlite", "v1.2.4-codex.0"),
+    ("preserve_wechat_workstations", "v1.0.1-codex.0"),
+    ("publish_wechat_compaction", None),
+    ("verify_wechat_onedrive", None),
+    ("official_export_archive", None),
+    ("migrate_llm_sqlite", None),
+    ("migrate_media_sqlite", None),
+    ("verify_wechat_ipad_readback", None),
+])
+def test_maintenance_output_version_and_prior_receipts(name, previous):
+    # Parse only source literals. Never load a maintenance module or a receipt.
+    text = (ROOT / "scripts" / f"{name}.py").read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    constants = {
+        target.id: node.value
+        for node in tree.body if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+    }
+    version = ast.literal_eval(constants["VERSION"])
+    assert version == re.search(r"Code version: (\S+)", text)[1]
+    if previous:
+        supported = constants.get("SUPPORTED_RECEIPT_VERSIONS") or constants["_SUPPORTED_VERSIONS"]
+        assert isinstance(supported, ast.Set)
+        accepted = {
+            ast.literal_eval(constants[item.id] if isinstance(item, ast.Name) else item)
+            for item in supported.elts
+        }
+        current = ast.literal_eval(constants.get("RECEIPT_VERSION", constants["VERSION"]))
+        assert {current, previous, "v1.0.0-codex.0"} <= accepted
+
+
+@pytest.mark.parametrize("name", ["archive_wechat_rollbacks", "verify_wechat_onedrive"])
+def test_maintenance_version_flag_matches_code_marker(name, capsys):
+    # Feed only the version option's literal metadata to a synthetic CLI.
+    text = (ROOT / "scripts" / f"{name}.py").read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    option = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and node.args
+        and isinstance(node.args[0], ast.Constant) and node.args[0].value == "--version"
+    )
+    values = {kw.arg: kw.value for kw in option.keywords}
+    version = next(
+        node.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == values["version"].id for target in node.targets)
+    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--version", action=ast.literal_eval(values["action"]), version=ast.literal_eval(version))
+    with pytest.raises(SystemExit) as result:
+        parser.parse_args(["--version"])
+    assert result.value.code == 0
+    assert capsys.readouterr().out.strip() == re.search(r"Code version: (\S+)", text)[1]

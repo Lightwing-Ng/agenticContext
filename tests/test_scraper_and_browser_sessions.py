@@ -1,6 +1,6 @@
 """Tests for browser-independent X parsing and session helpers.
 
-Code version: v1.14.6-codex.0
+Code version: v1.14.7-codex.0
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ from app.core.scraper import (
     build_likes_request_template,
     build_x_likes_url,
     collect_liked_tweet_urls_via_safari,
+    ensure_playwright_available,
     extract_account_handle_from_urlish,
     normalize_status_url,
     parse_likes_timeline_page,
@@ -58,10 +59,20 @@ from app.core.scraper import (
 from app.core.state import TaskState
 
 
-def test_sync_playwright_error_uses_open_ended_python_support_message(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("windows,launcher", [
+    (False, "./scripts/setup_python.sh"),
+    (True, r".\scripts\setup_python.ps1"),
+])
+def test_sync_playwright_error_uses_open_ended_python_support_message(monkeypatch, windows, launcher):
     monkeypatch.setattr("app.core.browser_sessions.sync_playwright", None)
-    with pytest.raises(RuntimeError, match=r"Python 3\.14 or newer"):
-        sync_playwright_or_error()
+    monkeypatch.setattr("app.core.browser_sessions.is_windows_host", lambda: windows)
+    monkeypatch.setattr("app.core.scraper.sync_playwright", None)
+    for check in (sync_playwright_or_error, ensure_playwright_available):
+        with pytest.raises(RuntimeError, match=r"Python 3\.14 or newer") as error:
+            check()
+        assert "AGENTIC_CONTEXT_PYTHON" in str(error.value)
+        assert launcher in str(error.value)
+        assert "python3 -m" not in str(error.value)
 
 
 def test_zhihu_status_requires_a_verified_account_token() -> None:

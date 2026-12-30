@@ -1,5 +1,5 @@
 # agenticContext Python resolver.
-# Code version: v1.2.3-codex.0
+# Code version: v1.2.4-codex.0
 
 param(
     [ValidateSet("version", "runtime", "test", "quality")]
@@ -13,10 +13,22 @@ $LauncherArgument = if ($TestMode) { "-3.14" } else { "-3" }
 $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $null
 $env:AGENTIC_CONTEXT_RESOLVED_PYTHON_ARGS = $null
 
+function Resolve-PythonApplication([string]$Name) {
+    # Pin path and command-name overrides before a wrapper changes location.
+    $application = $ExecutionContext.InvokeCommand.GetCommand(
+        $Name, [System.Management.Automation.CommandTypes]::Application
+    )
+    if ($application) {
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($application.Path)
+    }
+}
+
 function Test-SupportedPython([string]$Executable, [string[]]$Arguments = @()) {
     try {
         $version = & $Executable @Arguments -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-        if ($LASTEXITCODE -ne 0 -or [version]$version -lt [version]'3.14' -or
+        if ($LASTEXITCODE -ne 0 -or $version -isnot [string] -or
+            $version -notmatch '\A[1-9][0-9]*\.(0|[1-9][0-9]*)\z' -or
+            [version]$version -lt [version]'3.14' -or
             ($TestMode -and [version]$version -ne [version]'3.14')) {
             return $false
         }
@@ -55,23 +67,24 @@ $ExplicitPython = if ($env:AGENTIC_CONTEXT_PYTHON) {
 }
 
 if ($ExplicitPython) {
-    if (Test-SupportedPython $ExplicitPython) {
-        $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $ExplicitPython
+    $python = Resolve-PythonApplication $ExplicitPython
+    if ($python -and (Test-SupportedPython $python)) {
+        $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python
         return
     }
     throw "AGENTIC_CONTEXT_PYTHON must point to $PythonRequirement with compatible $Mode dependencies."
 }
 
-$python = Get-Command py -ErrorAction SilentlyContinue
-if ($python -and (Test-SupportedPython $python.Source @($LauncherArgument))) {
-    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python.Source
+$python = Resolve-PythonApplication py
+if ($python -and (Test-SupportedPython $python @($LauncherArgument))) {
+    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python
     $env:AGENTIC_CONTEXT_RESOLVED_PYTHON_ARGS = $LauncherArgument
     return
 }
 
-$python = Get-Command python -ErrorAction SilentlyContinue
-if ($python -and (Test-SupportedPython $python.Source)) {
-    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python.Source
+$python = Resolve-PythonApplication python
+if ($python -and (Test-SupportedPython $python)) {
+    $env:AGENTIC_CONTEXT_RESOLVED_PYTHON = $python
     return
 }
 

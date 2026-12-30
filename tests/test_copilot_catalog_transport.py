@@ -1,6 +1,6 @@
 """Microsoft frontend-derived Copilot catalog transport and loader contracts."""
 
-# Code version: v1.2.0-codex.0
+# Code version: v1.2.1-codex.0
 
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import pytest
 from playwright.sync_api import Error as PlaywrightError
 
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 from app.core import copilot_history as history
 from app.core.safari_automation import SafariResponse
 

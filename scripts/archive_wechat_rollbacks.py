@@ -1,6 +1,6 @@
 """Preserve one resident rollback as a verified Zstandard artifact without deleting its source.
 
-Code version: v1.1.1-codex.0
+Code version: v1.1.2-codex.0
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ import tempfile
 import uuid
 
 
-VERSION = "v1.1.0-codex.0"
-SUPPORTED_RECEIPT_VERSIONS = {"v1.0.0-codex.0", VERSION}
+VERSION = "v1.1.2-codex.0"
+SUPPORTED_RECEIPT_VERSIONS = {"v1.0.0-codex.0", "v1.1.0-codex.0", VERSION}
 CHUNK_BYTES = 8 * 1024 * 1024
 DATALESS = 0x40000000
 UPLOAD_FIELDS = (

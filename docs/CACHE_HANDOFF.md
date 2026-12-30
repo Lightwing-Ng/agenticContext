@@ -1,6 +1,6 @@
 # Cache handoff and operating runbook
 
-Documentation version: `v1.35.5-codex.0`
+Documentation version: `v1.35.6-codex.0`
 
 This is the authoritative handoff document for the second Dock item, `Cache`.
 Read it before changing Cache routes, source switching, Text/Media behavior, local
@@ -45,8 +45,14 @@ separate yt-dlp and Node.js provider installation. The default location is
 `~/Library/Caches/agenticContext/youtube-runtime`. Set
 `AGENTIC_CONTEXT_YOUTUBE_RUNTIME` to use a different directory with the same
 layout. The provider's own Python executable must report version 3.14 or newer.
-If the probe fails, an explicit override produces an error. Automatic discovery
-falls back to the standard downloader. The following commands prepare the runtime from a new directory
+An explicit override distinguishes an incomplete installation, an unverifiable
+interpreter, and an unsupported version. Automatic discovery falls back to the
+standard downloader if the Python probe fails. Dependency diagnostics refer to
+the application's Python environment without exposing its local path. Set
+`AGENTIC_CONTEXT_PYTHON` to that interpreter's absolute path before following a
+setup instruction from the project root.
+
+The following commands prepare the runtime from a new directory
 with Python 3.14 or newer, Node.js 22 or newer, and FFmpeg available.
 
 ```bash

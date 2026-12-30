@@ -1,6 +1,6 @@
 """Focused tests for Gemini session history SQLite persistence."""
 
-# Code version: v1.14.1-codex.0
+# Code version: v1.14.2-codex.0
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlencode
 import pytest
 from playwright.sync_api import Browser
 
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 
 from app.core.browser_sessions import TRANSIENT_BROWSER_ERROR_MARKERS
 from app.core.gemini_downloader import (

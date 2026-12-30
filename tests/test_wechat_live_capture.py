@@ -1,6 +1,6 @@
 """Verify the native file notification, commit reader, and durable sink together.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.5-codex.0
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +25,7 @@ from app.core.wechat_live_store import LiveStore
 from app.core.wechat_mac_refresh_projection import ConversationScope
 from app.core.wechat_mac_refresh_source import SourceSnapshotChanged
 from tests import test_wechat_live_source as source_fixture
-from test_wechat_mac_refresh_cipher import make_wal
+from tests.test_wechat_mac_refresh_cipher import make_wal
 
 
 native = source_fixture.native

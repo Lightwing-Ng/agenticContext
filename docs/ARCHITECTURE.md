@@ -1,6 +1,6 @@
 # Architecture guide
 
-Documentation version: `v1.78.11-codex.0`
+Documentation version: `v1.78.12-codex.0`
 
 ## Runtime flow
 
@@ -19,6 +19,9 @@ scripts/run_app.sh or scripts/run_app.ps1
 3.14 or newer. Direct execution checks the version before configuring caches or importing Flask.
 The `app` package checks this minimum before importing Pillow. Standalone maintenance
 commands that run independently of `app` enforce the same minimum before dispatch.
+The detached tunnel check runner and iPhone setup worker check the minimum themselves
+because launching their files directly bypasses package initialization. Standalone
+benchmark and migration commands check the version before importing optional dependencies.
 The application runs Flask in debug mode behind its own reload supervisor. The supervisor never builds
 services, and it waits for the serving child's browser cleanup on reload, interrupt, and
 termination instead of killing it as Werkzeug's stock supervisor does. See the debug mode

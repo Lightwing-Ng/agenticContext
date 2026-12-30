@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.2-codex.0`
+Documentation version: `v1.54.3-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -932,6 +932,8 @@ Direct invocations of the documentation checker, coverage checker, dependency au
 shard runner also require Python 3.14. The requirements checker applies the version rule
 for the requested mode. Test modules that use unittest import it through
 `tests.unittest_runtime` so direct discovery checks the interpreter before running cases.
+Keep imports of shared test helpers qualified with `tests.`. The local package marker
+keeps unrelated installed packages named `tests` from taking precedence during discovery.
 Use pytest through the test wrapper for the suite's isolated home and runtime fixtures.
 
 ## Quality gate

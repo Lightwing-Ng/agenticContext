@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.70.3-codex.0`
+Documentation version: `v1.70.4-codex.0`
 
 ## Bounded native resource details
 
@@ -776,8 +776,9 @@ descending into a subtree. Its exclusive rename backend supports macOS, Windows,
 Linux; unsupported platforms reject `--apply` before creating destination files.
 Successive batches retain each earlier locator entry's workstation and receipt. A new
 file at an already preserved relative path requires conflict review before any move;
-it never silently replaces the earlier mapping. Legacy preservation receipts remain
-readable.
+it never silently replaces the earlier mapping. The report identifies the running tool.
+The receipt and locator retain their independent `v1.0.1-codex.0` format, and
+`v1.0.0-codex.0` files remain readable.
 
 [OneDrive inspection](../scripts/verify_wechat_onedrive.py) uses the current user's
 Personal sync root, rejects traversal and symlink escapes, and leaves unavailable
@@ -866,7 +867,10 @@ contact caches were rebuilt against the current identity; old proofs were not
 accepted by merely replacing their fingerprints.
 
 Use Python 3.14 or newer for the application. Choose Python 3.14 if the same
-environment will run tests or quality checks.
+environment will run tests or quality checks. The launchers resolve interpreter
+paths relative to the caller's directory and look up bare command names on `PATH`.
+They use the same absolute launcher path for checks and execution after changing
+directories. A virtual environment's launcher symlink stays intact.
 
 ```bash
 ./scripts/setup_python.sh

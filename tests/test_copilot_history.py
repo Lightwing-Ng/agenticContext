@@ -1,6 +1,6 @@
 """Copilot extraction, completeness, authenticated readiness, and sync regressions."""
 
-# Code version: v1.3.0-codex.0
+# Code version: v1.3.1-codex.0
 
 from contextlib import nullcontext
 from pathlib import Path
@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 from app.core import copilot_history as history
 from app.core.config import CrawlConfig
 from app.core.copilot_history_store import CopilotHistoryStore

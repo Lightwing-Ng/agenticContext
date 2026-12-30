@@ -1,6 +1,6 @@
 """Reject source drift while building an interrupted exchange rollback.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import json
@@ -10,8 +10,8 @@ import pytest
 
 from app.core import wechat_exchange_import as exchange
 from app.core import wechat_exchange_recovery as recovery
-import test_wechat_exchange_crash_recovery as crash
-import test_wechat_exchange_import as fixtures
+from tests import test_wechat_exchange_crash_recovery as crash
+from tests import test_wechat_exchange_import as fixtures
 
 
 pytestmark = pytest.mark.slow

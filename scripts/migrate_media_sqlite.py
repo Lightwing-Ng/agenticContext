@@ -1,6 +1,6 @@
 """Migrate canonical media metadata with verified rollback and comparable timings.
 
-Code version: v1.1.0
+Code version: v1.1.1
 
 The migration excludes media payloads, numbered copies, browser profiles, LLM
 histories, deleted-resource records, saved prompts, and recovery evidence.
@@ -19,8 +19,11 @@ import sys
 import tempfile
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+if __name__ == "__main__" and sys.version_info[:2] < (3, 14):
+    raise SystemExit("agenticContext requires Python 3.14 or newer.")
+
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +53,7 @@ from scripts.migrate_llm_sqlite import (  # noqa: E402
 )
 
 
-VERSION = "v1.1.0"
+VERSION = "v1.1.1"
 SPECS = {
     ".chatgpt_catalog.parquet": (
         CHATGPT_CATALOG_SCHEMA,
