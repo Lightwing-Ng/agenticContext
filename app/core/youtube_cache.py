@@ -1,6 +1,6 @@
 """Cache a single YouTube video or its audio in the local media store."""
 
-# Code version: v1.4.1-codex.0
+# Code version: v1.4.2-codex.0
 
 from __future__ import annotations
 
@@ -280,6 +280,20 @@ def recent_cached_youtube_media(root: Path) -> list[tuple[str, str, YouTubeCache
     return recent
 
 
+def _supported_youtube_python(python: Path) -> bool:
+    """Probe the provider's exact interpreter without loading its site packages."""
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-S", "-B", "-c", "import sys; print(*sys.version_info[:2])"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=False,
+        )
+        major, minor = map(int, result.stdout.split())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return result.returncode == 0 and (major, minor) >= (3, 14)
+
+
 def _downloader_runtime() -> tuple[list[str], list[str], dict[str, str] | None]:
     """Use the optional machine-local YouTube runtime when it has been provisioned."""
     override = os.environ.get("AGENTIC_CONTEXT_YOUTUBE_RUNTIME")
@@ -289,7 +303,8 @@ def _downloader_runtime() -> tuple[list[str], list[str], dict[str, str] | None]:
     python = runtime / "venv" / python_name
     provider = runtime / "provider" / "server"
     runtime_args = ["--js-runtimes", "node"] if shutil.which("node") else []
-    if (override or sys.platform == "darwin") and python.is_file() and (provider / "build").is_dir():
+    provisioned = (override or sys.platform == "darwin") and python.is_file() and (provider / "build").is_dir()
+    if provisioned and _supported_youtube_python(python):
         if not runtime_args:
             raise YouTubeCacheError("Node.js is required by the configured YouTube downloader.")
         runtime_args += [
@@ -306,6 +321,8 @@ def _downloader_runtime() -> tuple[list[str], list[str], dict[str, str] | None]:
         env["NODE_USE_ENV_PROXY"] = "1"
         return [str(python), "-m", "yt_dlp"], runtime_args, env
     if override:
+        if provisioned:
+            raise YouTubeCacheError("The configured YouTube downloader requires Python 3.14 or newer.")
         raise YouTubeCacheError("The configured YouTube downloader runtime is incomplete.")
     try:
         return ensure_yt_dlp_available(), runtime_args, None

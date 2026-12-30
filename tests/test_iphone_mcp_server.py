@@ -6,7 +6,7 @@ tests/test_tool_loading.py, tests/test_recovery.py and tests/test_readiness_cli.
 The MCP-Apps widget, analytics and Codex packaging cases were dropped or adapted:
 agenticContext serves the live preview at /iphone and sends no telemetry.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 # ruff: noqa: E701
 import contextlib
@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import Mock, patch
 
 import pytest

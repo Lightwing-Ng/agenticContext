@@ -1,6 +1,6 @@
 """Run a bounded local refresh for a supported host without Zstandard.
 
-Code version: v1.2.3-codex.0
+Code version: v1.2.4-codex.0
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from .wechat_mac_refresh_status import (
     safe_progress,
 )
 from .wechat_wcdb import zstd_available
+from .worker_python import select_worker_python
 
 
 MAX_OUTPUT_BYTES = 256 * 1024
@@ -56,48 +57,33 @@ def _worker_environment(project_root):
 
 
 def _compatible_python(project_root, environment):
-    configured = os.environ.get("AGENTIC_CONTEXT_WECHAT_PYTHON")
-    candidates = [configured] if configured else [shutil.which("python3")]
-    if not configured and sys.platform == "darwin":
-        candidates.extend(
-            (
-                "/usr/local/bin/python3",
-                "/opt/homebrew/bin/python3",
-                "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
-            )
+    def probe(executable):
+        result = subprocess.run(
+            [
+                executable,
+                "-B",
+                "-c",
+                "import sys; sys.exit(1) if sys.version_info[:2] < (3, 14) else None; import compression.zstd; "
+                "from app.core.wechat_mac_refresh import WechatMacRefreshService",
+            ],
+            cwd=project_root,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
         )
-    checked = set()
-    for candidate in candidates:
-        if not candidate:
-            continue
-        found = shutil.which(candidate) or candidate
-        try:
-            executable = str(Path(found).expanduser().resolve(strict=True))
-            if executable in checked:
-                continue
-            checked.add(executable)
-            if not os.access(executable, os.X_OK):
-                continue
-            probe = subprocess.run(
-                [
-                    executable,
-                    "-B",
-                    "-c",
-                    "import sys; sys.exit(1) if sys.version_info[:2] < (3, 14) else None; import compression.zstd; "
-                    "from app.core.wechat_mac_refresh import WechatMacRefreshService",
-                ],
-                cwd=project_root,
-                env=environment,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-            if probe.returncode == 0:
-                return executable
-        except (OSError, subprocess.SubprocessError):
-            continue
-    raise RefreshNotice(RefreshIssue.INTERPRETER_UNAVAILABLE)
+        return result.returncode == 0
+
+    selected = select_worker_python(
+        os.environ.get("AGENTIC_CONTEXT_WECHAT_PYTHON"),
+        platform=sys.platform,
+        which=shutil.which,
+        probe=probe,
+    )
+    if selected is None:
+        raise RefreshNotice(RefreshIssue.INTERPRETER_UNAVAILABLE)
+    return selected
 
 
 def _safe_result(raw):

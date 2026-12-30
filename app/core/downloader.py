@@ -1,6 +1,6 @@
 """Download media from tweet URLs with yt-dlp."""
 
-# Code version: v1.12.2-codex.0
+# Code version: v1.12.3-codex.0
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -287,12 +288,12 @@ def resolve_yt_dlp_command() -> list[str]:
         return [binary]
 
     if is_windows_host():
-        raise RuntimeError(
-            "yt-dlp is not installed. Run `py -3.14 -m pip install -r requirements.txt`."
-        )
+        # PowerShell requires its call operator for quoted executable paths.
+        python = "& '" + sys.executable.replace("'", "''") + "'"
+    else:
+        python = shlex.quote(sys.executable)
     raise RuntimeError(
-        "yt-dlp is not installed. Run `python3 -m pip install -r requirements.txt` "
-        "or `brew install yt-dlp`."
+        f"yt-dlp is not installed. Run `{python} -m pip install -r requirements.txt`."
     )
 
 
@@ -302,15 +303,6 @@ def ensure_yt_dlp_available() -> list[str]:
         return resolve_yt_dlp_command()
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("yt-dlp version check timed out after 10 seconds.") from exc
-    except RuntimeError as exc:
-        if is_windows_host():
-            raise RuntimeError(
-                "yt-dlp is not installed. Run `py -3.14 -m pip install -r requirements.txt`."
-            ) from exc
-        raise RuntimeError(
-            "yt-dlp is not installed. Run `python3 -m pip install -r requirements.txt` "
-            "or `brew install yt-dlp`."
-        ) from exc
 
 
 def build_cookies_from_browser_arg(config: CrawlConfig) -> str:

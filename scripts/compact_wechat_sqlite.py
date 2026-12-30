@@ -1,6 +1,6 @@
 """Prepare and verify one lossless SQLite compaction outside the runtime directory.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.5-codex.0
 
 This tool never publishes, removes, or backs up a live database. The caller must
 preserve an independently verified external rollback before an atomic pathname
@@ -553,6 +553,8 @@ def rebind_sidecar(receipt, history_receipt):
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     stage = actions.add_parser("prepare")

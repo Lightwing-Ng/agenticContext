@@ -1,6 +1,6 @@
 """Validate local Markdown navigation without network access or sibling dependencies.
 
-Code version: v1.1.0-codex.1
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -8,9 +8,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import sys
 from urllib.parse import unquote, urlsplit
-
-from markdown_it import MarkdownIt
 
 
 def document_anchors(tokens) -> set[str]:
@@ -36,6 +35,8 @@ def document_anchors(tokens) -> set[str]:
 
 def check_documents(root: Path) -> tuple[list[str], list[str], int]:
     """Check repository links and report optional cross-repository references separately."""
+    from markdown_it import MarkdownIt
+
     root = root.resolve()
     shared_root = (root.parent / "shared_docs").resolve()
     paths = sorted({*root.glob("*.md"), *(root / "docs").rglob("*.md")})
@@ -80,6 +81,8 @@ def check_documents(root: Path) -> tuple[list[str], list[str], int]:
 
 def main() -> int:
     """Expose the same check to local operators and both CI entrypoints."""
+    if sys.version_info[:2] != (3, 14):
+        raise SystemExit("Quality checks require Python 3.14.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()

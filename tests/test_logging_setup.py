@@ -1,6 +1,6 @@
 """Focused regression tests for structured logging setup.
 
-Code version: v1.2.0-codex.0
+Code version: v1.2.1-codex.0
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 import stat
 import sys
 import tempfile
-import unittest
+from tests.unittest_runtime import unittest
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import patch

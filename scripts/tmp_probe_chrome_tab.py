@@ -1,5 +1,7 @@
 """Inspect the ChatGPT tab inside a project debug Chromium over CDP.
 
+Code version: v1.0.1-codex.0
+
 Windows verified this against a live debug Chrome. Pass the current CDP HTTP
 endpoint from that browser's `debug_port` or `DevToolsActivePort`. Do not reuse
 a previous session's port.
@@ -9,10 +11,12 @@ from __future__ import annotations
 
 import sys
 
-from playwright.sync_api import sync_playwright
-
 
 def main(argv: list[str]) -> int:
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
+    from playwright.sync_api import sync_playwright
+
     endpoint = str(argv[1] if len(argv) > 1 else "").strip()
     if not endpoint:
         raise SystemExit(

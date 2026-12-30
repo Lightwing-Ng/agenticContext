@@ -1,6 +1,6 @@
 """Preserve exact source scopes when projecting retained contact names.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.3-codex.0
 All registries are in memory. No production data or raw source is opened.
 """
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 import sqlite3
-import unittest
+from tests.unittest_runtime import unittest
 
 from app.core import wechat_contacts as C
 

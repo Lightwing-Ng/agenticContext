@@ -1,6 +1,6 @@
 """Behavioral checks for the POSIX test and quality entrypoints.
 
-Code version: v1.4.4-codex.0
+Code version: v1.4.5-codex.0
 """
 
 from importlib.metadata import version
@@ -67,7 +67,7 @@ def _resolve_mode(environment, mode):
     )
 
 
-@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+@pytest.mark.parametrize("mode", ["version", "runtime", "iphone_mcp", "test", "quality"])
 @pytest.mark.parametrize("version", [(3, 12), (3, 13), (3, 14), (3, 15), (4, 0)])
 def test_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
     """Run the real version probe and simulate a fully prepared environment."""
@@ -81,7 +81,7 @@ def test_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
     assert result.stdout.strip() == (str(interpreter) if accepted else "")
 
 
-@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+@pytest.mark.parametrize("mode", ["version", "runtime", "iphone_mcp", "test", "quality"])
 def test_resolver_can_find_python314_after_unsupported_path_defaults(tmp_path, mode):
     for name in ("python3", "python", "python3.14"):
         probe = tmp_path / name
@@ -393,6 +393,53 @@ def test_runtime_resolver_uses_prepared_platform_fallback(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(ready)
     assert f"missing runtime dependencies: {missing}" in result.stderr
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_iphone_mcp_requires_pillow_before_launch(tmp_path, explicit):
+    """A bare versioned interpreter must not displace a usable MCP environment."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("iphone_mcp.sh", "resolve_python.sh"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    with (scripts / "resolve_python.sh").open("a", encoding="utf-8") as resolver:
+        resolver.write('\n_python_platform_candidates() { echo "$PLATFORM_PYTHON"; }\n')
+
+    for name in ("python3", "python"):
+        candidate = tmp_path / name
+        candidate.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        candidate.chmod(0o755)
+    bare = tmp_path / "python3.14"
+    ready = tmp_path / "prepared python"
+    for candidate in (bare, ready):
+        candidate.write_text(
+            "#!/bin/sh\n"
+            'case "$1:$2" in\n'
+            '    "-c:import sys;"*) exit 0 ;;\n'
+            '    "-c:import PIL") test "$0" = "$PLATFORM_PYTHON" ;;\n'
+            '    "-m:app.core.iphone.mcp_server") echo "$0" ;;\n'
+            "    *) exit 2 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        candidate.chmod(0o755)
+    environment = _environment()
+    environment.pop("AGENTIC_CONTEXT_PYTHON")
+    environment["PATH"] = str(tmp_path) + os.pathsep + environment["PATH"]
+    environment["PLATFORM_PYTHON"] = str(ready)
+    if explicit:
+        environment["AGENTIC_CONTEXT_PYTHON"] = str(bare)
+    result = subprocess.run(
+        [str(scripts / "iphone_mcp.sh")], cwd=tmp_path, env=environment,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert "PIL" in result.stderr and str(bare) in result.stderr
+    if explicit:
+        assert result.returncode != 0
+        assert result.stdout == ""
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(ready)
 
 
 def test_app_entrypoint_falls_back_to_prepared_checkout_venv(tmp_path):

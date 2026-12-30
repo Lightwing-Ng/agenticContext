@@ -1,6 +1,6 @@
 # Cache handoff and operating runbook
 
-Documentation version: `v1.35.4-codex.0`
+Documentation version: `v1.35.5-codex.0`
 
 This is the authoritative handoff document for the second Dock item, `Cache`.
 Read it before changing Cache routes, source switching, Text/Media behavior, local
@@ -44,12 +44,14 @@ When the default yt-dlp client cannot retrieve a public video, macOS can use a
 separate yt-dlp and Node.js provider installation. The default location is
 `~/Library/Caches/agenticContext/youtube-runtime`. Set
 `AGENTIC_CONTEXT_YOUTUBE_RUNTIME` to use a different directory with the same
-layout. The following commands prepare the tested runtime from a new directory
+layout. The provider's own Python executable must report version 3.14 or newer.
+If the probe fails, an explicit override produces an error. Automatic discovery
+falls back to the standard downloader. The following commands prepare the runtime from a new directory
 with Python 3.14 or newer, Node.js 22 or newer, and FFmpeg available.
 
 ```bash
 youtube_runtime="$HOME/Library/Caches/agenticContext/youtube-runtime"
-python3 -m venv "$youtube_runtime/venv"
+python3.14 -m venv "$youtube_runtime/venv"
 "$youtube_runtime/venv/bin/python" -m pip install \
   'yt-dlp[default]==2026.11.23' 'bgutil-ytdlp-pot-provider==2.0.2'
 git clone --depth 1 --branch 2.0.2 \

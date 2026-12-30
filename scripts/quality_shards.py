@@ -1,6 +1,6 @@
 """Partition offline tests and verify complete, fresh branch-coverage artifacts.
 
-Code version: v1.4.0-codex.0
+Code version: v1.4.1-codex.0
 """
 
 from __future__ import annotations
@@ -349,6 +349,8 @@ def aggregate(
 
 
 def main(arguments: list[str] | None = None) -> int:
+    if sys.version_info[:2] != (3, 14):
+        raise SystemExit("Quality checks require Python 3.14.")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     minimum = commands.add_parser("minimum")

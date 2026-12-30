@@ -1,6 +1,6 @@
 """Inspect one explicit OneDrive workstation without downloading or evicting payloads.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -289,6 +289,8 @@ def inspect_workspace(root, report, *, max_workers=4):
 
 
 def main(argv=None):
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("root", type=Path)

@@ -1,10 +1,10 @@
-"""Dependency-free local MCP stdio entrypoint for the agenticContext iPhone runtime.
+"""Local MCP stdio entrypoint for the agenticContext iPhone runtime.
 
-Run it from the repository root as ``python3 -m app.core.iphone.mcp_server``. It shares
-its state directory and operation lock with the agenticContext /iphone page.
+Use ``scripts/iphone_mcp.sh`` to select Python 3.14 or newer with Pillow.
+The server shares its state directory and operation lock with the agenticContext /iphone page.
 """
 # Vendored from iPhone Use 0.3.10 (MIT, Copyright (c) 2026 ZHONG XIN); see LICENSE-iphone-use.txt.
-# Code version: v1.0.1-codex.0
+# Code version: v1.0.2-codex.0
 # ruff: noqa: E701, E702
 import argparse
 import base64

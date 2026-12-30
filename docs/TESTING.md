@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.1-codex.0`
+Documentation version: `v1.54.2-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -324,7 +324,7 @@ waiting modal, while an active source journal or registry identity race stays
 `202/indexing`. Run these with `tests/test_wechat_contact_unavailable.py` and
 `tests/test_wechat_contact_analysis_routes.py`.
 
-Use Python 3.14 for every test and quality check, including direct pytest runs. Prepare
+Use Python 3.14 for every test and quality check, including direct pytest and unittest runs. Prepare
 the selected interpreter with the project setup wrapper before running the suite.
 The setup wrapper accepts newer runtimes. If the host default differs from Python 3.14,
 select a Python 3.14 environment explicitly as shown below.
@@ -928,6 +928,12 @@ The POSIX test resolver tries `python3`, `python`, and `python3.14` on `PATH` be
 and project fallbacks. On Windows it tries `py -3.14`, then `python`. An explicit
 `AGENTIC_CONTEXT_PYTHON` must pass the same checks and disables fallback.
 
+Direct invocations of the documentation checker, coverage checker, dependency audit, and
+shard runner also require Python 3.14. The requirements checker applies the version rule
+for the requested mode. Test modules that use unittest import it through
+`tests.unittest_runtime` so direct discovery checks the interpreter before running cases.
+Use pytest through the test wrapper for the suite's isolated home and runtime fixtures.
+
 ## Quality gate
 
 Jury behavior and UI coverage run with `./scripts/test.sh tests/test_jury.py
@@ -973,7 +979,8 @@ or lower the threshold to mask a gap.
 Both launchers run `python -m scripts.audit_dependencies local` against installed packages.
 The wrapper uses `pip-audit --local --strict` and saves the original JSON in
 `test-results/pip-audit-local.json`. The hosted jobs retain this report as an artifact.
-For a separate review of the installation plan, run `python -m scripts.audit_dependencies requirements`.
+For a separate review of the installation plan, run `python3.14 -m scripts.audit_dependencies requirements`
+or `py -3.14 -m scripts.audit_dependencies requirements` on Windows.
 
 Until 7 Jan 2027 at 00:00 UTC, the only permitted finding is
 [CVE-2026-137940](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
@@ -1355,8 +1362,9 @@ On Windows:
  Native Windows cases are skipped on other hosts and must pass on Windows CI;
 POSIX launcher cases are skipped on Windows. A skip is not platform execution evidence.
 
-Run `python3 scripts/check_docs.py` on macOS/Linux or `py -3 scripts/check_docs.py` on Windows
-with the prepared interpreter for the documentation-only check.
+Run `python3.14 scripts/check_docs.py` on macOS/Linux or `py -3.14 scripts/check_docs.py` on Windows
+for the documentation-only check. When using a virtual environment, invoke its Python 3.14
+executable directly. These commands do not consult the launcher override.
 It parses Markdown links, reference links, images, and ordinary heading anchors, including repeated
 headings. Fenced examples are not links. Remote URLs and references outside the checkout are not
 validated; shared references are printed separately because sibling files are absent in clean CI.

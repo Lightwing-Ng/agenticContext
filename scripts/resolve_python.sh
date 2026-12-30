@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.4-codex.0
+# Code version: v1.5.5-codex.0
 
 _python_required_modules() {
 	local mode="${1:-version}"
 	case "$mode" in
+		iphone_mcp)
+			printf '%s\n' PIL
+			;;
 		runtime|test|quality)
 			printf '%s\n' flask playwright yt_dlp pyarrow PIL markdown_it tiktoken
 			;;

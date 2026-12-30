@@ -1,6 +1,6 @@
 """Relocate sealed, local workstation files without copying or downloading data.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 
 The default invocation only inspects metadata and open handles. DATALESS files
 remain in their original provider domain. This tool never releases local content
@@ -506,6 +506,8 @@ def preserve(
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-root", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)

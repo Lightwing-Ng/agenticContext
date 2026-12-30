@@ -3,14 +3,14 @@
 Ported from iPhone Use 0.3.10 tests/test_client.py
 (MIT, Copyright (c) 2026 ZHONG XIN); see app/core/iphone/LICENSE-iphone-use.txt.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 import time
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import patch
 
 import pytest

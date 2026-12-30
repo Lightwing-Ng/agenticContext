@@ -1,13 +1,13 @@
 """Focused regression tests for startup state hydration.
 
-Code version: v1.0.1-codex.2
+Code version: v1.0.2-codex.0
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
-import unittest
+from tests.unittest_runtime import unittest
 from pathlib import Path
 from unittest.mock import patch
 

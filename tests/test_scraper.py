@@ -1,11 +1,11 @@
 """Focused regression tests for likes timeline URL extraction.
 
-Code version: v1.0.0-codex.1
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
 
-import unittest
+from tests.unittest_runtime import unittest
 
 from app.core.scraper import normalize_status_url, parse_likes_timeline_page
 

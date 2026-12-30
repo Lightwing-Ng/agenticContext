@@ -1,6 +1,6 @@
 """Preserve one resident rollback as a verified Zstandard artifact without deleting its source.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -367,6 +367,8 @@ def check_upload(receipt):
 
 
 def main(argv=None):
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="command", required=True)

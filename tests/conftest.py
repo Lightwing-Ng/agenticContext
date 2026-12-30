@@ -1,6 +1,6 @@
 """Shared pytest fixtures for isolated agenticContext tests.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -12,12 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from flask import Flask
-from flask.testing import FlaskClient
-
 
 if sys.version_info[:2] != (3, 14):
     raise pytest.UsageError("The agenticContext test suite requires Python 3.14.")
+
+from flask import Flask  # noqa: E402
+from flask.testing import FlaskClient  # noqa: E402
 
 
 _TEST_HOME = TemporaryDirectory(prefix="cachelikes-pytest-home-")

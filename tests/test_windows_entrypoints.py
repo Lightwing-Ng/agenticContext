@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.1-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.2-codex.0."""
 
 import os
 from pathlib import Path
@@ -215,6 +215,61 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
     )
     assert result.returncode == 23, result.stdout + result.stderr
     assert "Environment is ready." not in result.stdout
+
+
+@pytest.mark.parametrize("wrapper,argument,checks,command", [
+    ("setup_python", "-3", [], "-m pip"),
+    ("run_app", "-3", ["runtime"], "main.py"),
+    ("test", "-3.14", ["test"], "-m pytest"),
+    ("check", "-3.14", ["quality", "quality"], "-m pip"),
+])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_windows_automatic_launcher_arguments_and_fallback(
+    tmp_path, wrapper, argument, checks, command, fallback,
+):
+    """Trace version, dependency, and final calls using only synthetic PATH commands."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("resolve_python.ps1", f"{wrapper}.ps1"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    # The quality wrapper repeats the resolver's dependency check before pip check.
+    # Stop at the first non-probe call, before any installation or application work.
+    for name in ("py", "python"):
+        prefix = 'set "caller=py %~1"\nshift /1\n' if name == "py" else 'set "caller=python"\n'
+        version = "3.13" if name == "py" and fallback else "3.14"
+        (tmp_path / f"{name}.cmd").write_text(
+            "@echo off\nsetlocal\n" + prefix
+            + 'if "%~1"=="-c" goto version\n'
+            'if "%~1"=="-m" goto module\n'
+            'if "%~nx1"=="main.py" goto app\n'
+            '>>"%~dp0calls.txt" echo %caller% dependencies %~2\n'
+            'exit /b 0\n'
+            ':version\n>>"%~dp0calls.txt" echo %caller% -c\n'
+            f'echo {version}\nexit /b 0\n'
+            ':module\n>>"%~dp0calls.txt" echo %caller% -m %~2\nexit /b 23\n'
+            ':app\n>>"%~dp0calls.txt" echo %caller% main.py\nexit /b 23\n',
+            encoding="ascii",
+        )
+    environment = _windows_environment()
+    environment["PATH"] = str(tmp_path)
+    environment["PATHEXT"] = ".CMD"
+    environment.pop("AGENTIC_CONTEXT_TEST_SHARD", None)
+    environment.pop("AGENTIC_CONTEXT_TEST_SHARD_COUNT", None)
+    environment.pop("AGENTIC_CONTEXT_COVERAGE_MINIMUM", None)
+    environment.pop("CACHELIKES_COVERAGE_MINIMUM", None)
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / f"{wrapper}.ps1")],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+    selected = "python" if fallback else f"py {argument}"
+    expected = [f"py {argument} -c"]
+    if fallback:
+        expected.append("python -c")
+    expected.extend(f"{selected} dependencies {mode}" for mode in checks)
+    expected.append(f"{selected} {command}")
+    assert (tmp_path / "calls.txt").read_text(encoding="ascii").splitlines() == expected
 
 
 @pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])

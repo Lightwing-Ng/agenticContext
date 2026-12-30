@@ -1,6 +1,6 @@
 """Enforce independent statement and branch floors for critical application paths.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -101,6 +101,8 @@ def check_coverage(report: dict, policy: dict) -> tuple[list[str], list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.version_info[:2] != (3, 14):
+        raise SystemExit("Quality checks require Python 3.14.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--policy", type=Path, required=True)

@@ -1,6 +1,6 @@
 """Publish verified WeChat SQLite candidates with reversible atomic macOS swaps.
 
-Code version: v1.1.2-codex.0
+Code version: v1.1.3-codex.0
 
 Each pathname pair is exchanged atomically. The operation receipt journals the
 ordered multi-file publication; it is not a filesystem-wide transaction. Writers
@@ -295,6 +295,8 @@ def publish(receipts, backup_receipts, operation_receipt):
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path, action="append", required=True)
     parser.add_argument("--backup-receipt", type=Path, action="append", required=True)

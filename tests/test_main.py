@@ -1,6 +1,6 @@
 """Focused regression tests for the application entrypoint.
 
-Code version: v1.6.1-codex.0
+Code version: v1.6.2-codex.0
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import types
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import Mock, patch
 
 import main
@@ -445,7 +445,9 @@ while True:
 
     def test_direct_module_import_rejects_unsupported_python(self) -> None:
         result = subprocess.run(
-            [sys.executable, "-c", "import sys; sys.version_info = (3, 13); import app"],
+            # With no site packages, the version diagnostic must precede Pillow.
+            [sys.executable, "-I", "-B", "-S", "-c",
+             "import sys; sys.path.insert(0, '.'); sys.version_info = (3, 13); import app"],
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True, text=True, timeout=10,
         )

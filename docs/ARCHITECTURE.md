@@ -1,6 +1,6 @@
 # Architecture guide
 
-Documentation version: `v1.78.10-codex.0`
+Documentation version: `v1.78.11-codex.0`
 
 ## Runtime flow
 
@@ -17,8 +17,9 @@ scripts/run_app.sh or scripts/run_app.ps1
 
 `main.py` is the only supported application entrypoint. The launchers and `main()` require Python
 3.14 or newer. Direct execution checks the version before configuring caches or importing Flask.
-The `app` package enforces the same minimum for module and maintenance commands.
-It runs Flask in debug mode behind its own reload supervisor. The supervisor never builds
+The `app` package checks this minimum before importing Pillow. Standalone maintenance
+commands that run independently of `app` enforce the same minimum before dispatch.
+The application runs Flask in debug mode behind its own reload supervisor. The supervisor never builds
 services, and it waits for the serving child's browser cleanup on reload, interrupt, and
 termination instead of killing it as Werkzeug's stock supervisor does. See the debug mode
 section of [OPERATIONS.md](OPERATIONS.md).

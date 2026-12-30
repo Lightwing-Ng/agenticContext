@@ -1,6 +1,6 @@
 """Validate installed distributions against the project's declared constraints.
 
-Code version: v1.1.0-codex.0
+Code version: v1.1.1-codex.0
 """
 
 from __future__ import annotations
@@ -10,18 +10,15 @@ from importlib import metadata
 from pathlib import Path
 import sys
 
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.utils import canonicalize_name
 
-
+# Keep canonical distribution names here so version checks need only the standard library.
 RUNTIME_DISTRIBUTIONS = frozenset(
-    canonicalize_name(name)
-    for name in (
-        "Flask",
+    (
+        "flask",
         "playwright",
         "yt-dlp",
         "pyarrow",
-        "Pillow",
+        "pillow",
         "markdown-it-py",
         "packaging",
         "tiktoken",
@@ -30,16 +27,9 @@ RUNTIME_DISTRIBUTIONS = frozenset(
 )
 MODE_DISTRIBUTIONS = {
     "runtime": RUNTIME_DISTRIBUTIONS,
-    "test": RUNTIME_DISTRIBUTIONS
-    | {canonicalize_name("pytest"), canonicalize_name("beautifulsoup4")},
+    "test": RUNTIME_DISTRIBUTIONS | {"pytest", "beautifulsoup4"},
     "quality": RUNTIME_DISTRIBUTIONS
-    | {
-        canonicalize_name("pip-audit"),
-        canonicalize_name("pytest"),
-        canonicalize_name("pytest-cov"),
-        canonicalize_name("ruff"),
-        canonicalize_name("beautifulsoup4"),
-    },
+    | {"pip-audit", "pytest", "pytest-cov", "ruff", "beautifulsoup4"},
 }
 
 
@@ -48,6 +38,9 @@ def validate_installed_requirements(
     mode: str,
 ) -> list[str]:
     """Return deterministic diagnostics for missing or incompatible distributions."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+
     selected_distributions = MODE_DISTRIBUTIONS[mode]
     diagnostics: list[str] = []
     try:
@@ -97,6 +90,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Print actionable version diagnostics and fail closed on any mismatch."""
     arguments = parse_args(sys.argv[1:] if argv is None else argv)
+    if arguments.mode == "runtime":
+        if sys.version_info[:2] < (3, 14):
+            raise SystemExit("agenticContext requires Python 3.14 or newer.")
+    elif sys.version_info[:2] != (3, 14):
+        raise SystemExit("Tests and quality checks require Python 3.14.")
     diagnostics = validate_installed_requirements(
         arguments.requirements,
         arguments.mode,
