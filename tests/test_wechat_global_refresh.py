@@ -1,6 +1,6 @@
 """Global preparation preserves source isolation, sender proof, and idempotency.
 
-Code version: v1.7.4-codex.0
+Code version: v1.7.5-codex.0
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -291,7 +291,6 @@ def test_account_refresh_reads_one_owner_once_and_publishes_all_eligible_chats(
     assert len(other_before) == 2
     registry = Registry(tmp_path)
     service = refresh_service.WechatMacRefreshService(root, key_registry=registry, platform="darwin")
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
     opened = []
     source_rows = []
     update = service._update
@@ -359,7 +358,6 @@ def test_account_refresh_receipt_preserves_safe_exclusion_reasons(
     service = refresh_service.WechatMacRefreshService(
         root, key_registry=registry, platform="darwin", durable_status=True,
     )
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
     monkeypatch.setattr(global_refresh, "read_database", lambda *_a, **_kw: refresh_fixtures._database(scope, rows))
     try:
         token = service.start_account(OWNER)["task_id"]
@@ -397,7 +395,6 @@ def test_account_refresh_captures_complete_member_lists_independently_of_new_mes
     service = refresh_service.WechatMacRefreshService(
         root, key_registry=registry, platform="darwin", durable_status=True,
     )
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
     monkeypatch.setattr(
         global_refresh, "read_database",
         lambda *_args, **_kwargs: refresh_fixtures._database(scope, records if new_messages else records[:2]),
@@ -542,7 +539,6 @@ def test_account_refresh_fails_when_every_configured_source_is_skipped(
     service = refresh_service.WechatMacRefreshService(
         root, key_registry=Registry(tmp_path), platform="darwin", durable_status=True,
     )
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
 
     reads = 0
 
@@ -600,13 +596,13 @@ def test_account_refresh_retries_changed_encrypted_snapshot(
     assert progress[-1]["reason_codes"] == {}
 
 
-def test_account_scope_delegates_from_python_313_without_loading_keys(
+def test_account_scope_delegates_without_zstd_or_loading_keys(
     refresh_archive, tmp_path, monkeypatch,
 ):
     root, _history, _session, _records = refresh_archive
     registry = Registry(tmp_path)
     service = refresh_service.WechatMacRefreshService(root, key_registry=registry, platform="darwin")
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 13)))
+    monkeypatch.setattr(refresh_service, "zstd_available", lambda: False)
     requests = []
 
     def delegate(store, owner, cancelled, *, account, on_progress):
@@ -844,7 +840,6 @@ def test_account_refresh_fails_without_staging_when_its_archive_timeline_is_unve
     service = refresh_service.WechatMacRefreshService(
         root, key_registry=Registry(tmp_path), platform="darwin",
     )
-    monkeypatch.setattr(refresh_service, "sys", SimpleNamespace(version_info=(3, 14)))
     monkeypatch.setattr(
         global_refresh,
         "read_database",

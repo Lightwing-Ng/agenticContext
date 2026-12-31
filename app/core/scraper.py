@@ -1,6 +1,6 @@
 """Collect liked tweet URLs from the logged-in X account."""
 
-# Code version: v1.7.0-codex.0
+# Code version: v1.7.1-codex.0
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .browser_sessions import (
     extract_x_account_from_source,
     fetch_safari_page_snapshot,
     launch_chromium_context,
+    playwright_setup_message,
 )
 from .config import CrawlConfig
 from .safari_automation import SafariContext
@@ -81,10 +82,7 @@ def build_x_likes_url(account_handle: str) -> str:
 def ensure_playwright_available() -> None:
     """Raise a clear error when Playwright is not installed."""
     if sync_playwright is None:
-        raise RuntimeError(
-            "Playwright is not installed. Run `python3 -m pip install -r requirements.txt` "
-            "and then `python3 -m playwright install chromium`."
-        )
+        raise RuntimeError(playwright_setup_message())
 
 
 def clone_profile_for_playwright(config: CrawlConfig) -> tuple[Path, tempfile.TemporaryDirectory[str]]:

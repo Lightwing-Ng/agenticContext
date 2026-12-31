@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.3.0-codex.0
+# Code version: v1.3.1-codex.0
 
 set -euo pipefail
 
@@ -9,7 +9,7 @@ source "$ROOT_DIR/scripts/resolve_python.sh"
 TEST_MARK_EXPRESSION="${AGENTIC_CONTEXT_TEST_MARK_EXPRESSION:-${CACHELIKES_TEST_MARK_EXPRESSION:-not live}}"
 
 if ! PYTHON_BIN="$(resolve_python_bin test)"; then
-	echo "Supported Python 3.13 or newer interpreter not found: ${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-host python3}}" >&2
+	echo "Python 3.14 with the required test dependencies not found: ${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-host python3}}" >&2
 	echo "Run $ROOT_DIR/scripts/setup_python.sh first." >&2
 	exit 1
 fi

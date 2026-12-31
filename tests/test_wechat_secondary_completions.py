@@ -1,6 +1,6 @@
 """Derived completion catalogs preserve originals and serve one consistent timeline.
 
-Code version: v1.3.2-codex.0
+Code version: v1.3.3-codex.0
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -1645,7 +1645,6 @@ def test_verified_generation_cache_survives_rename_but_rejects_target_and_pin_dr
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-@pytest.mark.skipif(sys.version_info < (3, 14), reason="The proof pool requires worker termination.")
 def test_cold_full_completion_read_uses_spawned_range_validation(
     completion_fixture, monkeypatch, corrupt
 ):

@@ -1,6 +1,6 @@
 # Operations guide
 
-Documentation version: `v1.70.2-codex.0`
+Documentation version: `v1.70.4-codex.0`
 
 ## Bounded native resource details
 
@@ -160,8 +160,8 @@ account. Account refresh shares the conversation refresh job guard and stages
 one atomic recovery bank update for the selected account; other accounts and
 original source databases remain intact.
 
-On a Python 3.13 server, the task automatically selects a local Python 3.14 or newer
-worker after probing both `compression.zstd` and the refresh pipeline. The optional
+If the supported server build lacks `compression.zstd`, the task probes a local
+Python 3.14 or newer worker for the backend and the refresh pipeline. The optional
 server environment variable `AGENTIC_CONTEXT_WECHAT_PYTHON` selects a specific
 compatible interpreter. Only server-resolved archive scope enters its arguments;
 the in-memory transport carries bounded public status. Cancellation and parent EOF
@@ -776,8 +776,9 @@ descending into a subtree. Its exclusive rename backend supports macOS, Windows,
 Linux; unsupported platforms reject `--apply` before creating destination files.
 Successive batches retain each earlier locator entry's workstation and receipt. A new
 file at an already preserved relative path requires conflict review before any move;
-it never silently replaces the earlier mapping. Legacy preservation receipts remain
-readable.
+it never silently replaces the earlier mapping. The report identifies the running tool.
+The receipt and locator retain their independent `v1.0.1-codex.0` format, and
+`v1.0.0-codex.0` files remain readable.
 
 [OneDrive inspection](../scripts/verify_wechat_onedrive.py) uses the current user's
 Personal sync root, rejects traversal and symlink escapes, and leaves unavailable
@@ -865,7 +866,11 @@ full inventory, assessment, and publication reproduced the same counts before
 contact caches were rebuilt against the current identity; old proofs were not
 accepted by merely replacing their fingerprints.
 
-Prepare the supported local runtime:
+Use Python 3.14 or newer for the application. Choose Python 3.14 if the same
+environment will run tests or quality checks. The launchers resolve interpreter
+paths relative to the caller's directory and look up bare command names on `PATH`.
+They use the same absolute launcher path for checks and execution after changing
+directories. A virtual environment's launcher symlink stays intact.
 
 ```bash
 ./scripts/setup_python.sh
@@ -969,8 +974,8 @@ Tunnel. Requests that arrive during a restart wait in the socket backlog.
   HTTP errors return a plain response; private traceback diagnostics stay in the server log.
 - Set `DEBUG = False` in `main.py` to return to a single process without automatic restarts.
 
-On macOS, the launcher prefers `python3` from `PATH`, then tries unversioned platform Python
-installations. It skips an otherwise supported interpreter when required application modules are
+On macOS, the launcher tries `python3`, `python`, and `python3.14` on `PATH` before
+unversioned platform installations. It skips an otherwise supported interpreter when required application modules are
 missing, so an already prepared platform installation can still start the app without a manual
 interpreter override.
 
@@ -2035,7 +2040,7 @@ you intend to discard that cache. Do not use reset operations as a routine troub
 ## Troubleshooting
 
 - Missing Playwright Chromium: on macOS run `./scripts/setup_python.sh`, or run
-  `python3 -m playwright install chromium` with the same Python 3.13 or newer interpreter
+  `python3 -m playwright install chromium` with the same Python 3.14 or newer interpreter
   used by the application. On Windows run `.\scripts\setup_python.ps1` or `py -3 -m playwright install chromium`.
 - Missing downloader: install the project requirements so `yt-dlp` is available to the selected
   supported interpreter.

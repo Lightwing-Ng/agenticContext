@@ -1,6 +1,6 @@
 """Kill a real publisher across coordinated WeChat replacement boundaries.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from contextlib import closing, contextmanager
@@ -15,7 +15,7 @@ import pytest
 
 from app.core import wechat_exchange_import as exchange
 from app.core.wechat_archive import _file_identity, wechat_archive_path
-import test_wechat_exchange_import as fixtures
+from tests import test_wechat_exchange_import as fixtures
 
 
 pytestmark = pytest.mark.slow

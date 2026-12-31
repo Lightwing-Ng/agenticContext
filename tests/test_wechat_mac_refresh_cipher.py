@@ -1,6 +1,6 @@
 """Synthetic-only tests for mac_sqlcipher_read_v1; no secret or database I/O.
 
-Code version: v1.2.0-codex.0. All fixtures use synthetic keys and pages.
+Code version: v1.2.1-codex.0. All fixtures use synthetic keys and pages.
 """
 
 import hashlib
@@ -9,7 +9,7 @@ import sqlite3
 import struct
 import sys
 from unittest.mock import patch
-import unittest
+from tests.unittest_runtime import unittest
 
 from app.core import wechat_mac_refresh_cipher as reader
 

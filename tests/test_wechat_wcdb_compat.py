@@ -1,6 +1,6 @@
 """Compatible WCDB decoding retains framing, hashes and bounded private transport.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 
 import base64
@@ -44,7 +44,7 @@ def _response(raw=FRAME, text=TEXT, **extra):
 
 
 def has_real_compatible_decoder():
-    """Detect a capability without requiring Python 3.14 on every CI machine."""
+    """Check for a local or delegated Zstandard backend."""
     try:
         importlib.import_module("compression.zstd")
     except ImportError:
@@ -64,7 +64,7 @@ def test_real_compressed_cell_uses_available_backend_or_fails_explicitly():
         assert not compatible._CACHE
 
 
-def test_python_3_13_with_no_configured_compatible_worker_fails_closed(
+def test_missing_backend_with_no_compatible_worker_fails_closed(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(compatible, "decode_wcdb_text", _missing_backend)

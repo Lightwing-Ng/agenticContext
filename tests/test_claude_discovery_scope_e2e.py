@@ -1,6 +1,6 @@
 """Exercise Claude Chats discovery with independent and virtualized scroll owners."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 from unittest.mock import patch
 
@@ -12,7 +12,7 @@ from app.core.claude_history import (
     _scroll_claude_navigation,
     discover_claude_conversations,
 )
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 
 
 disposable_browser = test_sidebar_e2e.disposable_browser

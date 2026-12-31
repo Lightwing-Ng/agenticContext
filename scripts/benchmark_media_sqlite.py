@@ -1,6 +1,6 @@
 """Benchmark deterministic synthetic media metadata without account data.
 
-Code version: v1.0.0
+Code version: v1.0.1
 """
 
 from __future__ import annotations
@@ -12,8 +12,11 @@ import sqlite3
 import sys
 import tempfile
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+if __name__ == "__main__" and sys.version_info[:2] < (3, 14):
+    raise SystemExit("agenticContext requires Python 3.14 or newer.")
+
+import pyarrow as pa  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -71,7 +74,7 @@ def synthetic_rows(schema: pa.Schema, key: str, count: int) -> list[dict]:
 
 def run(counts: list[int], repeats: int, report: Path) -> dict:
     result = {
-        "version": "v1.0.0",
+        "version": "v1.0.1",
         "dataset": "deterministic synthetic metadata; no account data; not a production size forecast",
         "runtime": {
             "python": platform.python_version(),

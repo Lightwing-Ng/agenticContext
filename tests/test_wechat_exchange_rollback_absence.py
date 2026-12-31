@@ -1,6 +1,6 @@
 """Rollback staging preserves both present and absent trusted input states.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 import json
@@ -12,9 +12,9 @@ import pytest
 from app.core import wechat_exchange_import as exchange
 from app.core import wechat_exchange_recovery as recovery
 from app.core.wechat_archive import wechat_archive_path
-import test_wechat_exchange_crash_recovery as crash
-import test_wechat_exchange_import as fixtures
-from test_wechat_exchange_rollback_transition import _snapshot
+from tests import test_wechat_exchange_crash_recovery as crash
+from tests import test_wechat_exchange_import as fixtures
+from tests.test_wechat_exchange_rollback_transition import _snapshot
 
 
 pytestmark = pytest.mark.slow

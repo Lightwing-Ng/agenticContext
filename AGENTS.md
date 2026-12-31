@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Code policy version: v1.4.1-agent-contract.0
+Code policy version: v1.4.2-agent-contract.0
 
 This file defines mandatory collaboration rules for all coding agents in this repository (Claude, Codex, Antigravity, Trae, and future agents).
 
@@ -86,9 +86,10 @@ This file defines mandatory collaboration rules for all coding agents in this re
   and log observation: the built-in Terminal on macOS, or PowerShell on Windows.
 - Do not use PyCharm as a runtime entrypoint or process-control interface.
 - Do not close or disrupt the user's existing Terminal or PowerShell windows unless explicitly requested.
-- Use Python 3.13 or newer for project execution, with no fixed minor version or upper-version cap.
-  The resolver prefers the host `python3` on macOS and the `py -3` launcher on Windows;
-  set `AGENTIC_CONTEXT_PYTHON` to override with any interpreter meeting the minimum version.
+- Run the application on Python 3.14 or newer, with no upper-version cap. Run tests and
+  quality checks only on Python 3.14. The runtime resolver prefers the host `python3` on macOS
+  and `py -3` on Windows. The Windows test and quality wrappers request `py -3.14`.
+  An explicit `AGENTIC_CONTEXT_PYTHON` must satisfy the selected mode's version and dependency checks.
 - On macOS, treat `python3` as the valid Python alias. On Windows, prefer the `py` launcher and do
   not assume `python3` is available.
 - Store WeChat extraction, reconciliation, and recovery workstations in

@@ -1,6 +1,6 @@
 """Import a previously verified text archive into Local resources."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 
 def main() -> None:
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--local-store", type=Path, required=True)

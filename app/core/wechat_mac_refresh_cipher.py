@@ -1,6 +1,6 @@
 """Read supplied SQLCipher 4 bytes using authenticated pages and committed WAL.
 
-Code version: v1.3.0-codex.0. Python 3.13+; AES uses macOS CommonCrypto only.
+Code version: v1.3.0-codex.0. AES uses macOS CommonCrypto only.
 Derived from the locally verified mac_sqlcipher_read_v1 v1.0.1 reader.
 This module performs no file, database, process, network, or key discovery I/O.
 Callers must provide a stable main/WAL snapshot and a derived 32-byte page key.

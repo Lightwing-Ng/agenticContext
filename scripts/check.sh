@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.9.1-codex.0
+# Code version: v1.9.2-codex.0
 
 set -euo pipefail
 
@@ -9,7 +9,7 @@ source "$ROOT_DIR/scripts/resolve_python.sh"
 COVERAGE_MINIMUM="${AGENTIC_CONTEXT_COVERAGE_MINIMUM:-${CACHELIKES_COVERAGE_MINIMUM:-55}}"
 
 if ! PYTHON_BIN="$(resolve_python_bin quality)"; then
-	echo "Supported Python 3.13 or newer interpreter not found: ${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-host python3}}" >&2
+	echo "Python 3.14 with the required quality dependencies not found: ${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-host python3}}" >&2
 	exit 1
 fi
 

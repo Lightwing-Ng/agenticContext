@@ -1,12 +1,11 @@
 """Exercise durable web refresh status without reading native WeChat data.
 
-Code version: v1.0.5-codex.0
+Code version: v1.0.6-codex.0
 """
 
 from hashlib import sha256
 from io import BytesIO
 from threading import Event
-from types import SimpleNamespace
 
 from flask import Blueprint, Flask
 import pytest
@@ -21,6 +20,7 @@ _ACCOUNT = "synthetic_refresh_scope"
 
 
 def _service(root, monkeypatch, *, durable=True):
+    monkeypatch.setattr(refresh, "zstd_available", lambda: True)
     service = refresh.WechatMacRefreshService(root, platform="darwin", durable_status=durable)
     monkeypatch.setattr(service, "account_available", lambda owner: owner == _ACCOUNT)
     return service
@@ -125,7 +125,6 @@ def test_restarted_route_reports_orphaned_receipts_without_rerunning(
 
 
 def test_completed_receipt_preserves_verified_outcome_and_counts(tmp_path, monkeypatch):
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
     service = _service(tmp_path, monkeypatch)
 
     def finish(token, _owner):
@@ -166,7 +165,6 @@ def test_legacy_completed_receipt_does_not_invent_known_conflict_counts(tmp_path
 
 
 def test_live_worker_refuses_to_publish_without_durable_checkpoint(tmp_path, monkeypatch):
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
     service = _service(tmp_path, monkeypatch)
     write = service._receipts.write
 
@@ -189,7 +187,6 @@ def test_live_worker_refuses_to_publish_without_durable_checkpoint(tmp_path, mon
 
 
 def test_graceful_shutdown_preserves_interrupted_outcome(tmp_path, monkeypatch):
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
     service = _service(tmp_path, monkeypatch)
     saving = Event()
 
@@ -212,7 +209,6 @@ def test_graceful_shutdown_preserves_interrupted_outcome(tmp_path, monkeypatch):
 
 
 def test_worker_instances_keep_status_in_memory(tmp_path, monkeypatch):
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
     service = _service(tmp_path, monkeypatch, durable=False)
 
     def finish(token, _owner):
@@ -228,7 +224,6 @@ def test_worker_instances_keep_status_in_memory(tmp_path, monkeypatch):
 
 
 def test_publication_failure_logs_only_bounded_diagnostics(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 14)))
     service = _service(tmp_path, monkeypatch)
 
     def fail(token, _owner):

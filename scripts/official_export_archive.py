@@ -1,6 +1,6 @@
 """Preserve, verify, and restore a complete official export without changing its source.
 
-Code version: v1.0.2-codex.0
+Code version: v1.0.4-codex.0
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import tempfile
 import zipfile
 
 
-VERSION = "v1.0.2-codex.0"
+VERSION = "v1.0.4-codex.0"
 ARCHIVE = "official-export.zip"
 MANIFEST = "source-manifest.v1.json"
 VERIFICATION = "verification.v1.json"
@@ -468,6 +468,8 @@ def restore_archive(archive_directory: Path, destination: Path) -> dict:
 
 
 def main(argv=None) -> int:
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="Create and fully restore-test an export archive")

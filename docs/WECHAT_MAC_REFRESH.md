@@ -1,6 +1,6 @@
 # Mac WeChat conversation refresh
 
-Documentation version: `v1.9.0-codex.0`
+Documentation version: `v1.9.3-codex.0`
 
 Local resources shows Refresh chat history immediately before Share on a private
 or group conversation when local, owner-private database-key metadata matches its
@@ -314,11 +314,17 @@ installation rolls back the candidate.
 
 ## Interpreter and shutdown
 
-The application still supports Python 3.13 or newer. A refresh requires the standard
-Zstandard capability provided by Python 3.14 or newer; a 3.13 application host probes
-a local compatible worker without replacing or restarting the host interpreter.
-`AGENTIC_CONTEXT_WECHAT_PYTHON` can select that worker explicitly. Only server-owned
-scope reaches its arguments, and public output is bounded and allowlisted.
+The application requires Python 3.14 or newer. Refresh runs in process when the
+optional standard-library `compression.zstd` backend is available. A supported build
+without that backend probes a local Python 3.14 or newer worker with Zstandard.
+The worker must have the backend and cannot delegate again.
+An explicit `AGENTIC_CONTEXT_WECHAT_PYTHON` disables fallback. A bare command name
+must be found on `PATH`. To select an executable in the current directory explicitly,
+include the directory component, as in `./python`. The probe and worker both use the
+supplied launcher path, including a virtual environment's symbolic link.
+Automatic discovery tries `python3` and `python3.14` on `PATH` before the macOS
+installation paths. Only server-owned scope reaches its arguments, and public output
+is bounded and allowlisted.
 
 Application shutdown, parent EOF and cancellation stop the owned worker before
 publication. Status errors remain generic and do not include private stderr or keys.

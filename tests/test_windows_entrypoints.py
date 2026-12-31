@@ -1,4 +1,4 @@
-"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.0-codex.0."""
+"""Native Windows launcher and fail-closed gate tests. Code version: v1.4.5-codex.0."""
 
 import os
 from pathlib import Path
@@ -77,7 +77,7 @@ def test_windows_gate_rejects_success_without_fresh_coverage(tmp_path, stale_rep
             encoding="utf-8",
         )
     fake_python = tmp_path / "fake-python.cmd"
-    fake_python.write_text('@echo off\nif "%~1"=="-c" echo 3.13\nexit /b 0\n', encoding="utf-8")
+    fake_python.write_text('@echo off\nif "%~1"=="-c" echo 3.14\nexit /b 0\n', encoding="utf-8")
     if stale_report:
         report = tmp_path / "test-results/coverage.json"
         report.parent.mkdir()
@@ -124,7 +124,7 @@ def test_windows_gate_discovers_javascript_tests_and_rejects_empty_suites(tmp_pa
                 encoding="utf-8",
             )
     interpreter = tmp_path / "fake-python.cmd"
-    interpreter.write_text('@echo off\nif "%~1"=="-c" echo 3.13\nexit /b 0\n', encoding="utf-8")
+    interpreter.write_text('@echo off\nif "%~1"=="-c" echo 3.14\nexit /b 0\n', encoding="utf-8")
     environment = _windows_environment()
     environment["AGENTIC_CONTEXT_PYTHON"] = str(interpreter)
     result = subprocess.run(
@@ -193,7 +193,7 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
         "playwright": 'if "%~2"=="playwright" exit /b 23',
     }[stage]
     interpreter.write_text(
-        '@echo off\nif "%~1"=="-c" (\n echo 3.13\n exit /b 0\n)\n'
+        '@echo off\nif "%~1"=="-c" (\n echo 3.14\n exit /b 0\n)\n'
         + condition + "\nexit /b 0\n", encoding="utf-8",
     )
     environment = _windows_environment()
@@ -217,11 +217,107 @@ def test_windows_setup_stops_at_the_first_failed_install(tmp_path, stage):
     assert "Environment is ready." not in result.stdout
 
 
-@pytest.mark.parametrize("version,accepted", [
-    ("3.12", False), ("3.13", True), ("3.14", True), ("3.15", True), ("4.0", True),
-    ("invalid", False),
+@pytest.mark.parametrize("selector", ["AGENTIC_CONTEXT_PYTHON", "CACHELIKES_PYTHON", "command"])
+def test_windows_launches_the_checked_relative_interpreter(tmp_path, selector):
+    """The checkout's same-named command must never replace the caller's interpreter."""
+    project = tmp_path / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("run_app.ps1", "resolve_python.ps1"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    relative = Path("venv bin/probe.cmd")
+    launcher = tmp_path / relative
+    shadow = project / relative
+    launcher.parent.mkdir()
+    shadow.parent.mkdir()
+    launcher.write_text(
+        '@echo off\nif "%~1"=="-c" echo 3.14\n'
+        'if "%~nx1"=="main.py" exit /b 23\nexit /b 0\n',
+        encoding="ascii",
+    )
+    shadow.write_text("@echo off\nexit /b 99\n", encoding="ascii")
+    environment = _windows_environment()
+    environment["PATH"] = str(relative.parent)
+    environment["PATHEXT"] = ".CMD"
+    if selector == "command":
+        environment["AGENTIC_CONTEXT_PYTHON"] = relative.name
+    else:
+        environment[selector] = f".\\{relative}"
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / "run_app.ps1")],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("wrapper,argument,checks,command", [
+    ("setup_python", "-3", [], "-m pip"),
+    ("run_app", "-3", ["runtime"], "main.py"),
+    ("test", "-3.14", ["test"], "-m pytest"),
+    ("check", "-3.14", ["quality", "quality"], "-m pip"),
 ])
-def test_windows_resolver_minimum_version(tmp_path, version, accepted):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_windows_automatic_launcher_arguments_and_fallback(
+    tmp_path, wrapper, argument, checks, command, fallback,
+):
+    """Trace version, dependency, and final calls using only synthetic PATH commands."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("resolve_python.ps1", f"{wrapper}.ps1"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    # The quality wrapper repeats the resolver's dependency check before pip check.
+    # Stop at the first non-probe call, before any installation or application work.
+    for name in ("py", "python"):
+        prefix = 'set "caller=py %~1"\nshift /1\n' if name == "py" else 'set "caller=python"\n'
+        version = "3.13" if name == "py" and fallback else "3.14"
+        (tmp_path / f"{name}.cmd").write_text(
+            "@echo off\nsetlocal\n" + prefix
+            + 'if "%~1"=="-c" goto version\n'
+            'if "%~1"=="-m" goto module\n'
+            'if "%~nx1"=="main.py" goto app\n'
+            'if "%~4"=="--check-imports" goto imports\n'
+            '>>"%~dp0calls.txt" echo %caller% dependencies %~2\n'
+            'exit /b 0\n'
+            ':imports\n>>"%~dp0calls.txt" echo %caller% dependencies %~2 --check-imports\nexit /b 0\n'
+            ':version\n>>"%~dp0calls.txt" echo %caller% -c\n'
+            f'echo {version}\nexit /b 0\n'
+            ':module\n>>"%~dp0calls.txt" echo %caller% -m %~2\nexit /b 23\n'
+            ':app\n>>"%~dp0calls.txt" echo %caller% main.py\nexit /b 23\n',
+            encoding="ascii",
+        )
+    environment = _windows_environment()
+    environment["PATH"] = str(tmp_path)
+    environment["PATHEXT"] = ".CMD"
+    environment.pop("AGENTIC_CONTEXT_TEST_SHARD", None)
+    environment.pop("AGENTIC_CONTEXT_TEST_SHARD_COUNT", None)
+    environment.pop("AGENTIC_CONTEXT_COVERAGE_MINIMUM", None)
+    environment.pop("CACHELIKES_COVERAGE_MINIMUM", None)
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / f"{wrapper}.ps1")],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+    selected = "python" if fallback else f"py {argument}"
+    expected = [f"py {argument} -c"]
+    if fallback:
+        expected.append("python -c")
+    if checks:
+        expected.append(f"{selected} dependencies {checks[0]} --check-imports")
+        expected.extend(f"{selected} dependencies {mode}" for mode in checks[1:])
+    expected.append(f"{selected} {command}")
+    assert (tmp_path / "calls.txt").read_text(encoding="ascii").splitlines() == expected
+
+
+@pytest.mark.parametrize("mode", ["version", "runtime", "test", "quality"])
+@pytest.mark.parametrize("version", [
+    "3.12", "3.13", "3.14", "3.15", "4.0", "invalid", "3.014", "3.14.0", "4.0.0",
+])
+def test_windows_resolver_enforces_python_version_by_mode(tmp_path, mode, version):
+    accepted = version == "3.14" or (
+        mode in {"version", "runtime"} and version in {"3.15", "4.0"}
+    )
     interpreter = tmp_path / "version-probe.cmd"
     interpreter.write_text(f"@echo off\necho {version}\nexit /b 0\n", encoding="utf-8")
     environment = _windows_environment()
@@ -232,6 +328,8 @@ def test_windows_resolver_minimum_version(tmp_path, version, accepted):
             "-NoProfile",
             "-File",
             str(PROJECT_ROOT / "scripts/resolve_python.ps1"),
+            "-Mode",
+            mode,
         ],
         env=environment,
         capture_output=True,
@@ -241,6 +339,68 @@ def test_windows_resolver_minimum_version(tmp_path, version, accepted):
         errors="replace",
     )
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("caller,project,accepted", [
+    ("13.0.1", "12.0.1", False),
+    ("12.0.1", "13.0.1", True),
+])
+def test_windows_resolver_checks_project_metadata_and_restores_location(tmp_path, caller, project, accepted):
+    """A relative PYTHONPATH must resolve from the launch directory before Python starts."""
+    checkout = tmp_path / "project with spaces"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("resolve_python.ps1", "check_python_requirements.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    (checkout / "requirements.txt").write_text("Pillow>=13,<14\n", encoding="utf-8")
+    for root, version in ((tmp_path, caller), (checkout, project)):
+        info = root / "deps" / f"Pillow-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: Pillow\nVersion: {version}\n", encoding="utf-8",
+        )
+        (root / "deps/PIL.py").write_text(f"__version__ = '{version}'\n", encoding="utf-8")
+    for module in ("flask", "playwright", "yt_dlp", "pyarrow", "markdown_it", "tiktoken"):
+        (checkout / "deps" / f"{module}.py").touch()
+    environment = _windows_environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = sys.executable
+    environment["PYTHONPATH"] = "deps"
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-Command",
+         "$before = (Get-Location).Path; "
+         "try { . './project with spaces/scripts/resolve_python.ps1' -Mode runtime } "
+         "finally { if ((Get-Location).Path -ne $before) { exit 93 } }"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == (0 if accepted else 1), output
+    if not accepted:
+        assert "Pillow 12.0.1 does not satisfy" in output
+
+
+def test_windows_resolver_rejects_broken_project_import(tmp_path):
+    """A working module in the caller's directory must not hide a broken one at launch."""
+    project = tmp_path / "checkout"
+    scripts = project / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("resolve_python.ps1", "check_python_requirements.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
+    (project / "requirements.txt").write_text("# Synthetic metadata\n", encoding="utf-8")
+    (tmp_path / "PIL.py").write_text("# Caller module\n", encoding="utf-8")
+    for module in ("flask", "playwright", "yt_dlp", "pyarrow", "markdown_it", "tiktoken"):
+        (project / f"{module}.py").write_text("# Synthetic module\n", encoding="utf-8")
+    (project / "PIL.py").write_text("raise OSError('synthetic import failure')\n", encoding="utf-8")
+    environment = _windows_environment()
+    environment["AGENTIC_CONTEXT_PYTHON"] = sys.executable
+    environment.pop("PYTHONSAFEPATH", None)
+    result = subprocess.run(
+        [_powershell(), "-NoProfile", "-File", str(scripts / "resolve_python.ps1"), "-Mode", "runtime"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        encoding="utf-8", errors="replace",
+    )
+    assert result.returncode != 0
+    assert "Cannot import PIL" in result.stdout + result.stderr
 
 
 def test_windows_resolver_reports_incompatible_runtime_dependencies(tmp_path):

@@ -1,6 +1,6 @@
 """Measure verified conversation-list loads without rendering private message text.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ def _observe(owner, name):
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", type=Path, default=PROJECT_ROOT / "local_store")
     parser.add_argument("--runs", type=int, default=3)

@@ -1,6 +1,6 @@
 """Prove complete test partitions and fail-closed branch-coverage aggregation.
 
-Code version: v1.4.1-codex.0
+Code version: v1.4.2-codex.0
 """
 
 from __future__ import annotations
@@ -33,6 +33,19 @@ def workflow_jobs():
     return dict(re.findall(
         r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow,
     ))
+
+
+def test_quality_jobs_use_only_python_314(workflow_jobs):
+    """Keep shard execution, native checks, and aggregation on the same minor version."""
+    jobs = {
+        name: body for name, body in workflow_jobs.items()
+        if "uses: actions/setup-python@" in body
+    }
+    assert {"check-shards", "check-windows-shards", "check-python314",
+            "check-macos", "check", "check-windows"} <= jobs.keys()
+    for name, body in jobs.items():
+        versions = re.findall(r"(?m)^ +python-version: +['\"]?([^'\"\s]+)", body)
+        assert versions == ["3.14"], name
 
 
 @pytest.mark.parametrize("job,launcher", [

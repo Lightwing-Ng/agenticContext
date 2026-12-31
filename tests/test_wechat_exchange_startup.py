@@ -1,6 +1,6 @@
 """Recover pending exchange publications before application readers are composed.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from contextlib import closing
@@ -13,7 +13,7 @@ from app.core import wechat_exchange_import as exchange
 from app.core.wechat_archive import _file_identity
 from app.core.wechat_exchange_recovery import PUBLICATION_JOURNAL_NAME
 from app.web.app import create_app
-import test_wechat_exchange_crash_recovery as publication
+from tests import test_wechat_exchange_crash_recovery as publication
 
 
 def test_application_restart_recovers_a_killed_import_before_browsing(tmp_path):

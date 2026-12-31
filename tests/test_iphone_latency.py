@@ -3,7 +3,7 @@
 Ported from iPhone Use 0.3.10 tests/test_latency.py
 (MIT, Copyright (c) 2026 ZHONG XIN); see app/core/iphone/LICENSE-iphone-use.txt.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 """
 # ruff: noqa: E701, E702
 import base64
@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 

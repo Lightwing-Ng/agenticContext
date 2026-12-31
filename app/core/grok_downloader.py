@@ -1,6 +1,6 @@
 """Grok media sync helpers."""
 
-# Code version: v1.20.2-codex.0
+# Code version: v1.20.3-codex.0
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
 from .cache_timing import wait_for_cache_scan
-from .browser_sessions import browser_descriptors, launch_chromium_context
+from .browser_sessions import browser_descriptors, launch_chromium_context, playwright_setup_message
 from .config import MEDIA_STORE_ROOT, CrawlConfig, default_edge_user_data_dir, is_windows_host
 from .local_media_browser import BrowserDeletionCatalog
 from .media_sqlite import media_store_for
@@ -3382,10 +3382,7 @@ def sync_grok_media(
         )
 
     if descriptor.engine == "chromium" and sync_playwright is None:
-        raise RuntimeError(
-            "Playwright is not installed. Run `python3 -m pip install -r requirements.txt` "
-            "and `python3 -m playwright install chromium`."
-        )
+        raise RuntimeError(playwright_setup_message())
 
     context = None
     details_pages: list[object] = []

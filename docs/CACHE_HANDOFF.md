@@ -1,6 +1,6 @@
 # Cache handoff and operating runbook
 
-Documentation version: `v1.35.3-codex.0`
+Documentation version: `v1.35.6-codex.0`
 
 This is the authoritative handoff document for the second Dock item, `Cache`.
 Read it before changing Cache routes, source switching, Text/Media behavior, local
@@ -44,12 +44,20 @@ When the default yt-dlp client cannot retrieve a public video, macOS can use a
 separate yt-dlp and Node.js provider installation. The default location is
 `~/Library/Caches/agenticContext/youtube-runtime`. Set
 `AGENTIC_CONTEXT_YOUTUBE_RUNTIME` to use a different directory with the same
-layout. The following commands prepare the tested runtime from a new directory
-with Python 3.13 or newer, Node.js 22 or newer, and FFmpeg available.
+layout. The provider's own Python executable must report version 3.14 or newer.
+An explicit override distinguishes an incomplete installation, an unverifiable
+interpreter, and an unsupported version. Automatic discovery falls back to the
+standard downloader if the Python probe fails. Dependency diagnostics refer to
+the application's Python environment without exposing its local path. Set
+`AGENTIC_CONTEXT_PYTHON` to that interpreter's absolute path before following a
+setup instruction from the project root.
+
+The following commands prepare the runtime from a new directory
+with Python 3.14 or newer, Node.js 22 or newer, and FFmpeg available.
 
 ```bash
 youtube_runtime="$HOME/Library/Caches/agenticContext/youtube-runtime"
-python3 -m venv "$youtube_runtime/venv"
+python3.14 -m venv "$youtube_runtime/venv"
 "$youtube_runtime/venv/bin/python" -m pip install \
   'yt-dlp[default]==2026.11.23' 'bgutil-ytdlp-pot-provider==2.0.2'
 git clone --depth 1 --branch 2.0.2 \
@@ -904,8 +912,8 @@ cooldown, and the exact failure remains visible in the task event log.
 ## 9. Safe operator workflow
 
 Use the local Terminal (macOS) or PowerShell (Windows) as the runtime control surface. The project
-requires Python 3.13 or newer, without an upper-version cap. Use the setup, run, and
-test wrappers to resolve the host interpreter; `AGENTIC_CONTEXT_PYTHON` selects an explicit executable.
+requires Python 3.14 or newer at runtime. Test and quality wrappers require Python 3.14.
+Use `AGENTIC_CONTEXT_PYTHON` to select an explicit executable for the chosen wrapper.
 
 ### Before starting a sync
 

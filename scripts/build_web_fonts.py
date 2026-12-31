@@ -1,11 +1,12 @@
 """Extract browser-safe standalone faces from the approved local TTC.
 
-Code version: v1.1.0
+Code version: v1.1.1-codex.0
 """
 
 from hashlib import sha256
 from pathlib import Path
 import struct
+import sys
 
 
 FONT_ROOT = Path(__file__).resolve().parents[1] / "app/web/static/fonts"
@@ -65,6 +66,8 @@ def extract_face(source: bytes, offset: int) -> bytes:
 
 
 def main() -> None:
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     source = (FONT_ROOT / "UniversNextforHSBC.ttc").read_bytes()
     if sha256(source).hexdigest() != SOURCE_SHA256:
         raise ValueError("The approved font source checksum changed.")

@@ -139,8 +139,8 @@ correctly refused another direct continuation. Acceptance restarted through the
 normal existing-conversation path, without changing persisted safety metadata. One
 attempt stopped before upload because the effort slider was unavailable. Direct
 inspection confirmed the current combined model/effort menu; one bounded retry
-verified Latest and Extra High before submission. The service uses supported Python
-3.13 through the repository launch wrapper. Current user preferences and the other
+verified Latest and Extra High before submission. The service ran on Python
+3.13 through the repository launch wrapper during this check. Current user preferences and the other
 active worker were preserved.
 
 The retry `run-75c98751ddce42178accb6e145840d44` sent successfully, but its repeated

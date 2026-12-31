@@ -1,12 +1,12 @@
 """Verify Claude discovery against a document that hydrates after navigation."""
 
-# Code version: v1.0.0-codex.0
+# Code version: v1.0.1-codex.0
 
 import pytest
 from playwright.sync_api import Browser
 
 from app.core.claude_history import CLAUDE_CHATS_URL, discover_claude_conversations
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 
 
 disposable_browser = test_sidebar_e2e.disposable_browser

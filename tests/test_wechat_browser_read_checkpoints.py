@@ -1,12 +1,12 @@
 """Exercise saved-view validation during an independent WeChat account refresh.
 
-Code version: v1.0.0-codex.0
+Code version: v1.0.1-codex.0
 """
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
-import unittest
+from tests.unittest_runtime import unittest
 
 from app.core.chat_history_browser import ChatHistoryPage
 from app.core.wechat_archive import wechat_archive_path

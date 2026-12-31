@@ -1,6 +1,6 @@
 """Shared pytest fixtures for isolated agenticContext tests.
 
-Code version: v1.3.0-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -12,8 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from flask import Flask
-from flask.testing import FlaskClient
+
+if sys.version_info[:2] != (3, 14):
+    raise pytest.UsageError("The agenticContext test suite requires Python 3.14.")
+
+from flask import Flask  # noqa: E402
+from flask.testing import FlaskClient  # noqa: E402
 
 
 _TEST_HOME = TemporaryDirectory(prefix="cachelikes-pytest-home-")
@@ -46,6 +50,8 @@ os.environ.update({
     "XDG_CACHE_HOME": str(_home / ".cache"),
     "XDG_DATA_HOME": str(_home / ".local/share"),
 })
+# Never inherit a workstation's alternate decoder or probe another Python version.
+os.environ["AGENTIC_CONTEXT_WECHAT_PYTHON"] = sys.executable
 os.environ["AGENTIC_CONTEXT_RUNTIME_ROOT"] = _TEST_RUNTIME_ROOT.name
 os.environ["AGENTIC_CONTEXT_SETTINGS_PATH"] = str(
     Path(_TEST_RUNTIME_ROOT.name) / "settings" / "settings.json"

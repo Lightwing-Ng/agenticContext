@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
 
-# Code version: v1.5.3-codex.0
-
-_python_required_modules() {
-	local mode="${1:-version}"
-	case "$mode" in
-		runtime|test|quality)
-			printf '%s\n' flask playwright yt_dlp pyarrow PIL markdown_it tiktoken
-			;;
-	esac
-	case "$mode" in
-		test)
-			printf '%s\n' pytest bs4
-			;;
-		quality)
-			printf '%s\n' ruff pytest pytest_cov bs4
-			;;
-	esac
-}
+# Code version: v1.6.0-codex.0
 
 _python_platform_candidates() {
 	case "$(uname -s 2>/dev/null || true)" in
@@ -36,38 +19,55 @@ _python_platform_candidates() {
 _python_requirements_compatible() {
 	local candidate="$1"
 	local mode="$2"
-	local scripts_dir
-	scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-	local checker="$scripts_dir/check_python_requirements.py"
-	local requirements="$scripts_dir/../requirements.txt"
+	local checker="$3/scripts/check_python_requirements.py"
+	local requirements="$3/requirements.txt"
 	"$candidate" -c \
 		'import runpy, sys; checker = sys.argv[1]; sys.argv = sys.argv[1:]; runpy.run_path(checker, run_name="__main__")' \
-		"$checker" "$mode" "$requirements"
+		"$checker" "$mode" "$requirements" --check-imports
 }
 
-resolve_python_bin() {
+resolve_python_bin() (
 	local mode="${1:-version}"
+	local project_root caller_dir
+	caller_dir="$(pwd -P)" || return 1
+	project_root="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || return 1
 	local candidate
+	local version_check='import sys; raise SystemExit(sys.version_info[:2] < (3, 14))'
 	local explicit_candidate="${AGENTIC_CONTEXT_PYTHON:-${CACHELIKES_PYTHON:-}}"
-	local candidates=(
-		"$(command -v python3 2>/dev/null || true)"
-		"$(command -v python 2>/dev/null || true)"
-	)
+	local candidates=()
+
+	if [[ "$mode" == test || "$mode" == quality ]]; then
+		version_check='import sys; raise SystemExit(sys.version_info[:2] != (3, 14))'
+	fi
 
 	if [[ -n "$explicit_candidate" ]]; then
+		if [[ "$explicit_candidate" != */* ]]; then
+			explicit_candidate="$(type -P -- "$explicit_candidate")" || return 1
+		fi
 		candidates=("$explicit_candidate")
 	else
+		candidates=(
+			"$(type -P python3 || true)"
+			"$(type -P python || true)"
+			"$(type -P python3.14 || true)"
+		)
 		while IFS= read -r candidate; do
 			candidates+=("$candidate")
 		done < <(_python_platform_candidates)
-		local project_root
-		project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 		candidates+=("$project_root/.venv/bin/python")
 	fi
 
+	# Resolve names in the caller's PATH, then probe imports where the wrapper
+	# will launch. The subshell keeps the caller's working directory intact.
+	if [[ "$mode" != version ]]; then
+		cd -- "$project_root" || return 1
+	fi
 	local checked_candidates=("")
 	for candidate in "${candidates[@]}"; do
-		if [[ -z "$candidate" || ! -x "$candidate" ]]; then
+		if [[ "$candidate" != /* ]]; then
+			candidate="$caller_dir/$candidate"
+		fi
+		if [[ ! -f "$candidate" || ! -x "$candidate" ]]; then
 			continue
 		fi
 		local checked_candidate
@@ -77,33 +77,27 @@ resolve_python_bin() {
 			fi
 		done
 		checked_candidates+=("$candidate")
-		if ! "$candidate" -c \
-			'import sys; raise SystemExit(sys.version_info[:2] < (3, 13))' \
-			>/dev/null 2>&1; then
-			continue
-		fi
-
-		local missing_modules=()
-		local module
-		while IFS= read -r module; do
-			if [[ -n "$module" ]] && ! "$candidate" -c "import $module" >/dev/null 2>&1; then
-				missing_modules+=("$module")
-			fi
-		done < <(_python_required_modules "$mode")
-
-		if (( ${#missing_modules[@]} > 0 )); then
-			printf 'Skipping Python with missing %s dependencies: %s (%s)\n' \
-				"$mode" "$candidate" "${missing_modules[*]}" >&2
+		if ! "$candidate" -c "$version_check" >/dev/null 2>&1; then
 			continue
 		fi
 
 		case "$mode" in
+			iphone_mcp)
+				if ! "$candidate" -c "import PIL" >/dev/null 2>&1; then
+					printf 'Skipping Python with missing iphone_mcp dependencies: %s (PIL)\n' "$candidate" >&2
+					continue
+				fi
+				;;
 			runtime|test|quality)
-				local requirements_error
-				if ! requirements_error="$(_python_requirements_compatible "$candidate" "$mode" 2>&1)"; then
+				# The checker runs each import once with a timeout and verifies its location.
+				local requirements_error category=incompatible
+				if ! requirements_error="$(_python_requirements_compatible "$candidate" "$mode" "$project_root" 2>&1)"; then
+					case "$requirements_error" in
+						*" is not installed"*|*"Cannot import "*) category=missing ;;
+					esac
 					requirements_error="${requirements_error//$'\n'/; }"
-					printf 'Skipping Python with incompatible %s dependencies: %s (%s)\n' \
-						"$mode" "$candidate" "${requirements_error:-requirements check failed}" >&2
+					printf 'Skipping Python with %s %s dependencies: %s (%s)\n' \
+						"$category" "$mode" "$candidate" "${requirements_error:-requirements check failed}" >&2
 					continue
 				fi
 				;;
@@ -114,4 +108,4 @@ resolve_python_bin() {
 	done
 
 	return 1
-}
+)

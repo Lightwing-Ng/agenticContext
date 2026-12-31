@@ -1,6 +1,6 @@
 """Prepare and verify one lossless SQLite compaction outside the runtime directory.
 
-Code version: v1.2.4-codex.0
+Code version: v1.2.6-codex.0
 
 This tool never publishes, removes, or backs up a live database. The caller must
 preserve an independently verified external rollback before an atomic pathname
@@ -23,8 +23,11 @@ import subprocess
 import sys
 
 
-VERSION = "v1.2.4-codex.0"
-_SUPPORTED_VERSIONS = {"v1.0.0-codex.0", "v1.1.0-codex.0", "v1.1.1-codex.0", "v1.2.0-codex.0", "v1.2.1-codex.0", "v1.2.2-codex.0", "v1.2.3-codex.0", VERSION}
+VERSION = "v1.2.6-codex.0"
+_SUPPORTED_VERSIONS = {
+    "v1.0.0-codex.0", "v1.1.0-codex.0", "v1.1.1-codex.0", "v1.2.0-codex.0",
+    "v1.2.1-codex.0", "v1.2.2-codex.0", "v1.2.3-codex.0", "v1.2.4-codex.0", VERSION,
+}
 _MODULUS = 1 << 256
 _DATALESS = 0x40000000
 _PIN = "history_file_identity"
@@ -553,6 +556,8 @@ def rebind_sidecar(receipt, history_receipt):
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     stage = actions.add_parser("prepare")

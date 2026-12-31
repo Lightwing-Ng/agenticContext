@@ -4,7 +4,7 @@ No shell command input is accepted. Long jobs survive the MCP process; stop only
 signals a process group whose live leader carries this job's ownership token.
 """
 # Vendored from iPhone Use 0.3.10 (MIT, Copyright (c) 2026 ZHONG XIN); see LICENSE-iphone-use.txt.
-# Code version: v1.0.0-claude.0
+# Code version: v1.0.1-codex.0
 from __future__ import annotations
 
 import argparse
@@ -895,6 +895,8 @@ def _worker(state_dir, job_id, owner_token, base_url):
 
 
 def main():
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     parser = argparse.ArgumentParser(description="Manage pinned WDA without arbitrary shell commands.")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--base-url", default="http://127.0.0.1:18100")

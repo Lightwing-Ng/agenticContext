@@ -1,6 +1,6 @@
 """Exercise authenticated commit-by-commit live reads on synthetic WeChat tables.
 
-Code version: v1.2.1-codex.0
+Code version: v1.2.2-codex.0
 """
 
 from contextlib import closing
@@ -18,7 +18,7 @@ from app.core.wechat_live_source import LiveShard
 from app.core.wechat_live_store import LiveStore
 from app.core.wechat_mac_refresh_projection import _table
 from app.core.wechat_mac_refresh_source import KeyReference, SourceSnapshotChanged
-from test_wechat_mac_refresh_cipher import KEY, encrypt_page, make_wal
+from tests.test_wechat_mac_refresh_cipher import KEY, encrypt_page, make_wal
 
 
 def _reserved_image(con):
@@ -150,7 +150,7 @@ def test_wal_corruption_never_advances_the_cursor(native):
 
 def test_green_readiness_requires_verified_native_schema(native):
     ref, wal, _ = native
-    from test_wechat_mac_refresh_cipher import plain_page
+    from tests.test_wechat_mac_refresh_cipher import plain_page
     ref.database_path.write_bytes(encrypt_page(plain_page(1, count=1), 1))
     with pytest.raises(ValueError, match="Missing native identity"):
         LiveShard(ref).read_changes(publish=lambda *_: pytest.fail("incorrect ready baseline"))
@@ -158,7 +158,7 @@ def test_green_readiness_requires_verified_native_schema(native):
 
 def test_final_schema_failure_preserves_last_readable_checkpoint(native):
     ref, wal, _ = native
-    from test_wechat_mac_refresh_cipher import plain_page
+    from tests.test_wechat_mac_refresh_cipher import plain_page
     reader = LiveShard(ref)
     reader.read_changes(publish=lambda *_: None)
     cp = reader.checkpoint

@@ -3,7 +3,7 @@
 Ported from iPhone Use 0.3.10 tests/test_controller.py, tests/test_observation_budget.py
 (MIT, Copyright (c) 2026 ZHONG XIN); see app/core/iphone/LICENSE-iphone-use.txt.
 
-Code version: v1.0.0-claude.0
+Code version: v1.0.1-codex.0
 """
 import copy
 import json
@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import patch
 
 import pytest

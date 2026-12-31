@@ -1,6 +1,6 @@
 """Browser session probing helpers for supported cache sources."""
 
-# Code version: v1.28.3-codex.0
+# Code version: v1.28.5-codex.0
 
 from __future__ import annotations
 
@@ -1119,14 +1119,20 @@ def _probe_safari_grok_session(descriptor: BrowserDescriptor) -> dict[str, Any]:
     }
 
 
+def playwright_setup_message() -> str:
+    """Point every downloader at the environment used to launch the application."""
+    setup = r".\scripts\setup_python.ps1" if is_windows_host() else "./scripts/setup_python.sh"
+    return (
+        "Playwright is unavailable for the current interpreter. Set AGENTIC_CONTEXT_PYTHON "
+        "to the absolute path of the Python 3.14 or newer interpreter used to start the app. "
+        f"From the project root, run `{setup}`."
+    )
+
+
 def sync_playwright_or_error():
     """Return sync_playwright when the dependency is available."""
     if sync_playwright is None:
-        setup_command = ".\\scripts\\setup_python.ps1" if is_windows_host() else "./scripts/setup_python.sh"
-        raise RuntimeError(
-            "Playwright is not installed for the current interpreter. "
-            f"Run `{setup_command}` with a supported Python 3.13 or newer interpreter."
-        )
+        raise RuntimeError(playwright_setup_message())
     return sync_playwright()
 
 
@@ -1802,7 +1808,7 @@ def clone_browser_profile(descriptor: BrowserDescriptor) -> tuple[Path, tempfile
             raise RuntimeError(
                 f"macOS denied access to the {descriptor.label} profile at {denied_path}. "
                 "Open System Settings > Privacy & Security > Full Disk Access and enable "
-                "the Python 3.13 or newer runtime used by agenticContext, then restart the cache service."
+                "the Python 3.14 or newer runtime used by agenticContext, then restart the cache service."
             ) from exc
         if is_windows_host():
             raise RuntimeError(

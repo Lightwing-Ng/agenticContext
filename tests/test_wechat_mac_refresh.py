@@ -1,6 +1,6 @@
 """Explicit refresh preserves canonical scope, idempotency, totals and cancellation.
 
-Code version: v1.8.2-codex.0
+Code version: v1.8.3-codex.0
 """
 
 from contextlib import closing
@@ -39,11 +39,9 @@ from tests.test_wechat_text import _system_link_template, _system_profile_link
 
 @pytest.fixture(autouse=True)
 def inprocess_runtime(monkeypatch):
-    # These fixtures exercise the core pipeline on every host; controlled older
-    # runtime delegation is covered separately with transport fakes.
-    monkeypatch.setattr(
-        refresh, "sys", SimpleNamespace(version_info=(3, 14), platform="darwin")
-    )
+    # Keep synthetic services in process even if this Python build lacks Zstd.
+    monkeypatch.setattr(refresh, "zstd_available", lambda: True)
+    monkeypatch.setattr(refresh, "sys", SimpleNamespace(platform="darwin"))
 
 
 mac_archive = fixtures.mac_archive
@@ -56,7 +54,9 @@ ROOM = "123456789@chatroom"
 
 
 @pytest.fixture
-def refresh_archive(mac_archive):
+def refresh_archive(mac_archive, monkeypatch):
+    # This fixture is also reused outside this module's autouse fixture.
+    monkeypatch.setattr(refresh, "zstd_available", lambda: True)
     root, history, session, _packet = mac_archive
     records = []
     with sqlite3.connect(history) as connection:
@@ -1350,7 +1350,7 @@ def test_cancellation_is_checked_inside_canonical_publish_and_owned_candidate_is
     assert not list(history.parent.glob(".mac-refresh-*"))
 
 
-def test_older_runtime_delegates_without_loading_keys_in_the_parent(
+def test_missing_zstd_delegates_without_loading_keys_in_the_parent(
     refresh_archive, monkeypatch
 ):
     from app.core import wechat_mac_refresh_worker
@@ -1360,7 +1360,7 @@ def test_older_runtime_delegates_without_loading_keys_in_the_parent(
     service = refresh.WechatMacRefreshService(
         root, key_registry=registry, platform="darwin"
     )
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 13)))
+    monkeypatch.setattr(refresh, "zstd_available", lambda: False)
     received = []
 
     def delegate(store, requested, cancelled, *, on_progress):
@@ -1517,7 +1517,7 @@ def test_completed_progress_reports_actual_placeholder_restorations(
     assert (state["added"], state["upgraded"], state["candidates"]) == (0, 1, 1)
 
 
-def test_older_host_receives_live_progress_while_worker_is_still_running(
+def test_host_without_zstd_receives_progress_while_worker_is_still_running(
     refresh_archive, monkeypatch
 ):
     from app.core import wechat_mac_refresh_worker
@@ -1527,7 +1527,7 @@ def test_older_host_receives_live_progress_while_worker_is_still_running(
     service = refresh.WechatMacRefreshService(
         root, key_registry=registry, platform="darwin"
     )
-    monkeypatch.setattr(refresh, "sys", SimpleNamespace(version_info=(3, 13)))
+    monkeypatch.setattr(refresh, "zstd_available", lambda: False)
     reached, release = Event(), Event()
 
     def delegate(*_args, on_progress):

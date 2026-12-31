@@ -1,6 +1,6 @@
 """Focused tests for the persistent Agent source cache."""
 
-# Code version: v2.1.8-codex.1
+# Code version: v2.1.9-codex.0
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import Mock
 
 from app.core.agent_source_cache import (

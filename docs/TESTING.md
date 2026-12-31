@@ -1,6 +1,6 @@
 # Testing guide
 
-Documentation version: `v1.54.0-codex.0`
+Documentation version: `v1.54.7-codex.0`
 
 ## Media SQLite persistence checks
 
@@ -324,7 +324,10 @@ waiting modal, while an active source journal or registry identity race stays
 `202/indexing`. Run these with `tests/test_wechat_contact_unavailable.py` and
 `tests/test_wechat_contact_analysis_routes.py`.
 
-Install the project dependencies with the supported Python 3.13 or newer workflow:
+Use Python 3.14 for every test and quality check, including direct pytest and unittest runs. Prepare
+the selected interpreter with the project setup wrapper before running the suite.
+The setup wrapper accepts newer runtimes. If the host default differs from Python 3.14,
+select a Python 3.14 environment explicitly as shown below.
 
 ```bash
 ./scripts/setup_python.sh
@@ -340,7 +343,7 @@ Use an isolated project environment when the host interpreter has dependencies o
 application:
 
 ```bash
-python3 -m venv .venv
+python3.14 -m venv .venv
 export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 ./scripts/setup_python.sh
 ```
@@ -348,7 +351,7 @@ export AGENTIC_CONTEXT_PYTHON="$PWD/.venv/bin/python"
 On Windows:
 
 ```powershell
-py -3 -m venv .venv
+py -3.14 -m venv .venv
 $env:AGENTIC_CONTEXT_PYTHON = (Resolve-Path .venv\Scripts\python.exe)
 .\scripts\setup_python.ps1
 ```
@@ -920,9 +923,18 @@ node --test tests/test_agent_optimization.mjs
   tests/test_agent_optimization_browser.py
 ```
 
-`AGENTIC_CONTEXT_PYTHON` may override the interpreter only when it resolves to Python 3.13 or newer.
-The resolver prefers a supported host `python3`, `python`, or Windows `py -3` launcher, then
-falls back to unversioned platform-specific Python installations.
+The runtime accepts Python 3.14 or newer. Tests and quality checks require Python 3.14.x.
+The POSIX test resolver tries `python3`, `python`, and `python3.14` on `PATH` before platform
+and project fallbacks. On Windows it tries `py -3.14`, then `python`. An explicit
+`AGENTIC_CONTEXT_PYTHON` must pass the same checks and disables fallback.
+
+Direct invocations of the documentation checker, coverage checker, dependency audit, and
+shard runner also require Python 3.14. The requirements checker applies the version rule
+for the requested mode. Test modules that use unittest import it through
+`tests.unittest_runtime` so direct discovery checks the interpreter before running cases.
+Keep imports of shared test helpers qualified with `tests.`. The local package marker
+keeps unrelated installed packages named `tests` from taking precedence during discovery.
+Use pytest through the test wrapper for the suite's isolated home and runtime fixtures.
 
 ## Quality gate
 
@@ -969,7 +981,8 @@ or lower the threshold to mask a gap.
 Both launchers run `python -m scripts.audit_dependencies local` against installed packages.
 The wrapper uses `pip-audit --local --strict` and saves the original JSON in
 `test-results/pip-audit-local.json`. The hosted jobs retain this report as an artifact.
-For a separate review of the installation plan, run `python -m scripts.audit_dependencies requirements`.
+For a separate review of the installation plan, run `python3.14 -m scripts.audit_dependencies requirements`
+or `py -3.14 -m scripts.audit_dependencies requirements` on Windows.
 
 Until 7 Jan 2027 at 00:00 UTC, the only permitted finding is
 [CVE-2026-137940](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
@@ -999,8 +1012,8 @@ real-account completeness.
 
 ## CI portability contract
 
-GitHub Actions is the canonical clean-room gate. Linux and Windows retain complete Python 3.13
-minimum-version suites, partitioned into eight deterministic shards per platform. Linux
+GitHub Actions uses Python 3.14 for all quality jobs, including coverage aggregation.
+Linux and Windows each run the complete suite in eight deterministic shards. Linux
 `check` requires `check-shards`, `check-python314`, and `check-macos`. It does not depend on
 the Windows shards. The separate `check-windows` job requires `check-windows-shards`.
 Each aggregate requires its platform's successful shards, the exact test inventory, matching
@@ -1017,8 +1030,8 @@ required pytest case results before publishing its success receipt. The shard
 artifact includes `task-progress.xml` for review. Missing or skipped cases fail
 the gate.
 
-A separate Python 3.14 profile imports `compression.zstd` before running codec and storage tests,
-so missing dictionary support cannot silently skip that profile. The macOS profile exercises
+The codec and storage job imports `compression.zstd` before running its tests,
+so missing dictionary support fails the job. The macOS profile exercises
 native APFS compression, atomic inode swaps, AppleScript/AppKit, process locks, and isolated
 device-runtime boundaries. Its WebKit smoke checks real local rendering, theme changes, keyboard
 menus, and touch drawer hit testing at desktop, tablet, and phone sizes. Chromium remains the
@@ -1351,17 +1364,47 @@ On Windows:
  Native Windows cases are skipped on other hosts and must pass on Windows CI;
 POSIX launcher cases are skipped on Windows. A skip is not platform execution evidence.
 
-Run `python3 scripts/check_docs.py` on macOS/Linux or `py -3 scripts/check_docs.py` on Windows
-with the prepared interpreter for the documentation-only check.
+Run `python3.14 scripts/check_docs.py` on macOS/Linux or `py -3.14 scripts/check_docs.py` on Windows
+for the documentation-only check. When using a virtual environment, invoke its Python 3.14
+executable directly. These commands do not consult the launcher override.
 It parses Markdown links, reference links, images, and ordinary heading anchors, including repeated
 headings. Fenced examples are not links. Remote URLs and references outside the checkout are not
 validated; shared references are printed separately because sibling files are absent in clean CI.
 The check does not claim to validate prose semantics, HTML anchors, or remote availability.
 
-The resolver checks the Python minimum version and the modules required by its runtime, test, or
-quality mode. Run the setup wrapper with the same interpreter used for tests. If the host default
-lacks dependencies, the POSIX resolver tries unversioned platform installations; set
-`AGENTIC_CONTEXT_PYTHON` only when a specific prepared Python 3.13 or newer executable is required.
+The POSIX and Windows resolvers check the Python version, selected distribution
+constraints and required module imports for `runtime`, `test` and `quality`. They
+resolve the executable from the caller's directory and probe imports from the
+project root. Both resolvers pass `--check-imports` to
+`check_python_requirements.py`. For each candidate, the checker probes each
+required import once in a fresh process with a 30-second timeout. A successful
+pass performs 7 probes for runtime, 9 for tests, or 12 for quality. The checker
+compares the loaded location with the verified module location and preserves
+search flags including `-P` and `-S`. While loading its standard library
+dependencies and parsing arguments, it excludes caller-relative `PYTHONPATH`
+entries but keeps the interpreter's standard library paths. Direct calls from
+outside the project restart in the requirements directory before restoring
+the launch search paths for dependency checks.
+
+Even without `--check-imports`, the checker verifies the interpreter, selected
+distribution constraints, and ownership of each visible top-level module.
+An installed `RECORD` must identify the module or package initializer and match
+any supplied size and digest. This allows recorded files in a separate source
+directory. The checker follows package directory and initializer links
+independently. Aliases of the same physical metadata directory count once.
+Distinct installations with the same distribution name and other distributions
+claiming the same physical module in their manifests are conflicts along this
+path. Only a genuinely absent manifest permits fallback
+to an unambiguous conventional module or package directly under the installation
+root. A directory or dangling link named `RECORD` fails the check. A namespace
+package needs a recorded `__main__.py` and one physical directory, even when
+several search paths refer to it. These checks do not verify every file in a package.
+
+Setup uses the version-only mode so it can prepare an empty environment.
+The macOS iPhone MCP launcher checks the runtime minimum and imports `PIL`
+from the same working directory as the server.
+Run the setup wrapper with the same Python 3.14 interpreter used for tests. Set
+`AGENTIC_CONTEXT_PYTHON` to select a specific prepared executable.
 A resolver pass does not establish compatibility of every future dependency release.
 
 Pinned native packet clocks are covered by `tests/test_wechat_forwarded_clocks.py`,

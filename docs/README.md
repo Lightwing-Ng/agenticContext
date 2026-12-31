@@ -50,7 +50,8 @@ checks, and authenticated live checks.
 
 Update the document that owns the changed behavior, then link to it instead of repeating the full
 contract. Keep runnable examples independent of a workstation-specific Python minor-version path.
-Python 3.13 is the minimum; the CI baseline and historical execution records may name that version.
+The runtime requires Python 3.14 or newer. Tests and quality checks use only Python 3.14.
+Preserve the observed interpreter versions in dated evidence.
 Both quality gates check repository-local Markdown navigation through `scripts/check_docs.py`.
 Shared cross-repository references are reported separately and must be read locally when the
 applicable collaboration rule requires them.

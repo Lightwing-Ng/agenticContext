@@ -1,6 +1,6 @@
 """Focused tests for authenticated Gemini rendered-image caching.
 
-Code version: v1.3.1-codex.0
+Code version: v1.3.2-codex.0
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 from PIL import Image
 from playwright.sync_api import Browser
 
-import test_sidebar_e2e
+from tests import test_sidebar_e2e
 
 from app.core.gemini_media import (
     GeminiMediaAccessError,

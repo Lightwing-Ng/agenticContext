@@ -3,7 +3,7 @@
 Ported from iPhone Use 0.3.10 tests/test_setup.py, tests/test_state_directory.py
 (MIT, Copyright (c) 2026 ZHONG XIN); see app/core/iphone/LICENSE-iphone-use.txt.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 """
 import os
 import io
@@ -15,7 +15,7 @@ import socket
 import sys
 import tempfile
 import time
-import unittest
+from tests.unittest_runtime import unittest
 from unittest.mock import patch, MagicMock
 
 import pytest

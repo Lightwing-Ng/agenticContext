@@ -1,6 +1,6 @@
 """Exercise the inline YouTube Cache controls and source switching.
 
-Code version: v1.5.2-codex.0
+Code version: v1.5.3-codex.0
 """
 
 from __future__ import annotations
@@ -8,8 +8,8 @@ from __future__ import annotations
 import pytest
 from playwright.sync_api import Browser, expect
 
-from test_sidebar_e2e import disposable_browser as disposable_browser
-from test_sidebar_e2e import macos_sidebar_server_url as macos_sidebar_server_url
+from tests.test_sidebar_e2e import disposable_browser as disposable_browser
+from tests.test_sidebar_e2e import macos_sidebar_server_url as macos_sidebar_server_url
 
 
 @pytest.mark.integration

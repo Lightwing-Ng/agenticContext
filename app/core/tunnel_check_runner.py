@@ -1,6 +1,6 @@
 """Detached runner for one durable Secure MCP Tunnel verification job.
 
-Code version: v1.0.1-codex.0
+Code version: v1.0.2-codex.0
 
 ``TunnelCheckStore`` launches this file directly with ``python -I`` so the runner
 imports nothing from the application and cannot change the checked project's
@@ -226,6 +226,8 @@ def run(job_dir: Path) -> int:
 
 
 if __name__ == "__main__":
+    if sys.version_info[:2] < (3, 14):
+        raise SystemExit("agenticContext requires Python 3.14 or newer.")
     if len(sys.argv) != 2:
         raise SystemExit("usage: tunnel_check_runner.py <job-directory>")
     raise SystemExit(run(Path(sys.argv[1])))
