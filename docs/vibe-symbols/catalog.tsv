@@ -1,0 +1,114 @@
+id	label	symbol	page	kind	source	apple_specific_alternative	sha256
+G01	Toggle sidebar	sidebar.left	29	file	app/web/static/images/sidebar.left.svg	-	d6eb32843707eac244800ed456ca15b4e037e49623d7298df0a26cb2c54dfb03
+G02	Use dark mode	moon.fill	43	file	app/web/static/images/moon.fill.svg	-	65180ff474acd44c3bc9dec078c58c9cad14626ef5194f2a1d9eb120ec5528ef
+G03	Use light mode	sun.max.fill	43	file	app/web/static/images/sun.max.fill.svg	-	d3633d1c08a75f1a4745fa9c346bf89899d460f7edaff26dedb94f1ad5b63e12
+G04	Settings	gear	29	file	app/web/static/images/gear.svg	-	f9ad5276480eaf51b760551f997e2ff9d3ccf1066b12ab134ccfab8a287f7bda
+G05	Search	magnifyingglass	29	file	app/web/static/images/magnifyingglass.svg	-	b5f74b3ba72bdf5fb6eb1276c9c129de2c0bfca82bccbe02e50f83a373537ba9
+G06	Add	plus	29	file	app/web/static/images/plus.svg	-	9f15c1eb52b97da546d63a0f803146f6fd8152ea802c989dc3712879c8ad5fea
+G07	Remove	minus	29	file	app/web/static/images/minus.svg	-	9ef5043b3a22471f793b7331108a0854e367ecb88988b67d7378777334f8c84f
+G08	Close	xmark	29	file	app/web/static/images/xmark.svg	-	104e3a291dcca47fc80f11bfaac03462af2c75dccb06f26e83325a8352a7e779
+G10	Copy	document.on.document.fill	29	file	app/web/static/images/document.on.document.fill.svg	-	a6692be08ff5184963405d8a7102458b62bbc400f013640eae8ac29fd4fbb1f5
+G12	Delete	trash	29	file	app/web/static/images/trash.svg	-	ad7e9c69502d937eb196e170becedd14ecccc4f6e6bfe431cfeb662a019dddac
+G13	Share	square.and.arrow.up	29	file	app/web/static/images/square.and.arrow.up.svg	-	cd9731a6fca8efc997580d72407ee84cfb699041b05c46ed0bc619083dcd882d
+G16	Disclosure	chevron.down	43	css-uri	app/web/static/style.css#L218 app/web/static/style.css#L225	-	01bf96a290527317fca91f00a37a122b91ac5311afeec100e1e59d8e76324668
+V01	Previous	arrow.left	30	file	app/web/static/images/arrow.left.svg	-	e166647912e491a3ee5b22aebd744a166bf8543d9ac77f016913d2fbb25785ea
+V02	Next	arrow.right	30	file	app/web/static/images/arrow.right.svg	-	d23afa29b3d86f1bf292d784adeace800913a576f00a2eea8387c6a2758312e0
+V03	Move up	arrow.up	30	file	app/web/static/images/arrow.up.svg	-	dacf7fb816e7a18ad93bbdb9358d6768cca59c82405f3039a5a5ecf2365ca892
+V04	Move down	arrow.down	30	file	app/web/static/images/arrow.down.svg	-	a4c7a1ed8c506bdeabde80bc253d3ce73af8130ae56b2d239296be853cd3d5f4
+V05	Ascending	arrowtriangle.up.fill	30	file	app/web/static/images/arrowtriangle.up.fill.svg	-	8e675118cca55b13305b494bb62f4658fbe23d060589572e2e6ea302dd88c5dc
+V06	Descending	arrowtriangle.down.fill	30	file	app/web/static/images/arrowtriangle.down.fill.svg	-	74ab4873e7f89f715d3c17c9176009ef1c5b75a548c9ff7d0c49fd1239ddf684
+V09	List view	rectangle.grid.1x3.fill	30	file	app/web/static/images/rectangle.grid.1x3.fill.svg	-	aa2819c89f4b775b112e8caa9df36354123c6478116ac2fb10f9d1b570d25813
+V10	Grid view	rectangle.grid.3x2.fill	43	file	app/web/static/images/rectangle.grid.3x2.fill.svg	-	9274f1f341ef83a2907eef7998a058a8a43c1eff141c70553c6c4120e8770164
+V11	All media	rectangle.grid.3x3.fill	30	file	app/web/static/images/rectangle.grid.3x3.fill.svg	-	1703a000731b66d02dca9683eca5d29394b9e5a783ed1f87133d90e842302d30
+V12	Workspaces	square.grid.2x2.fill	30	file	app/web/static/images/square.grid.2x2.fill.svg	-	62be133293b259044097901325c28d359a6b6ecd857781d833d52f69aff98e93
+V13	Expand	rectangle.expand.vertical	43	file	app/web/static/images/rectangle.expand.vertical.svg	-	7bf50698b2cb9a98807a478356446a6e95cbf2d8f06dea4193b0e00bc1022761
+V14	Collapse	rectangle.compress.vertical	43	file	app/web/static/images/rectangle.compress.vertical.svg	-	3f1c08ec7f78b665c56ddf418e936afe0b18dc4198bc93e160596067e012d8a9
+V15	Windows	rectangle.on.rectangle	30	file	app/web/static/images/rectangle.on.rectangle.svg	-	8f504c489f5ef39b4b3f443e371d9e198363763fe872f5849fb94c0d0538f4c5
+V16	Compare	square.and.line.vertical.and.square	30	file	app/web/static/images/square.and.line.vertical.and.square.svg	-	bcb439e98519b4b2c229f9c2492c1f07441c942132600e23035cf37e12e3e33b
+T01	Adjust	slider.horizontal.2.square	31	file	app/web/static/images/slider.horizontal.2.square.svg	-	4349713f0bb7be3011325a1f1300ff17c7d8d956ff43927748916c057cd16ab1
+T02	Adjust panels	slider.horizontal.2.square.on.square	31	file	app/web/static/images/slider.horizontal.2.square.on.square.svg	-	41c74d8377a517709ba79fc471373d851962d2b4e916e5a10795bd0947f6a361
+T05	Measure	lines.measurement.horizontal.aligned.bottom	31	file	app/web/static/images/lines.measurement.horizontal.aligned.bottom.svg	-	e6eb677d4ba5bb6410b8ffd2816afa9abe15c15dc3d88dae1d8ec7ce2d8eb968
+T06	Vertical scale	lines.measurement.vertical	31	file	app/web/static/images/lines.measurement.vertical.svg	-	e6d686fea81a1acab56ff1fd17523454af53483d139496a0aa5f5ec5ed8d289d
+T07	Text size	textformat.size	31	file	app/web/static/images/textformat.size.svg	-	647b05cecba6f35c0f63ee24eff9dfdd99bf2a5af731ec312c204fc0dc8bfd95
+T09	Preferences	gearshape	31	file	app/web/static/images/gearshape.svg	-	18a3200b74210ae4ec1032db0c7560e1f5dfd2d7f0c1e0216554f99daa7018f6
+T10	Effects	sparkles.2	31	file	app/web/static/images/sparkles.2.svg	-	0694adaba02fd2c628560a760a69068fcc7327b86cc8188ac0e2810bfae9005c
+T11	Customize	wand.and.sparkles.inverse	31	file	app/web/static/images/wand.and.sparkles.inverse.svg	-	6f6b8a24d91fe5302558c9c8fe5ef99c94c69929d96d6c5c17eb83230dc85fe0
+T12	Materials	cube.fill	31	file	app/web/static/images/cube.fill.svg	-	12873ac9a4c06217e2334cf7bea994915e9c20be61666cb1fcdc471fecaf7195
+T13	Table layout	list.dash.header.rectangle	43	file	app/web/static/images/list.dash.header.rectangle.svg	-	6a4750ed5bfca2b368545e365be115bbda3e35c506595607d64fde0b4f781ddd
+T14	Strategies	square.stack.3d.down.forward.fill	31	file	app/web/static/images/square.stack.3d.down.forward.fill.svg	-	aa77a66a164829290d767792c4f87ff811c6d5f2a5352928c664924ee84ff5fe
+T15	Selected cell	square.grid.3x3.topleft.filled	31	file	app/web/static/images/square.grid.3x3.topleft.filled.svg	-	0f3a6c4884867ffde964c1d98c19da779da7e9b644b5484844c412bb3eb677cd
+S01	Unselected	circle	32	file	app/web/static/images/circle.svg	-	0ab168fcacceea1b4413e140a0178535387ce5e76af722ed68021e3674076a87
+S02	Pending	circle.dotted	32	file	app/web/static/images/circle.dotted.svg	-	0bef57c42be7951ab36fa0047e9258ed2b350a090cdebbd6838eb80639201e64
+S03	Add item	circle.badge.plus	32	file	app/web/static/images/circle.badge.plus.svg	-	94372f7aca697b783caf4b15afe1d47c765ffea98935b15a953e224aaa7d2582
+S04	Checked item	circle.badge.checkmark	32	file	app/web/static/images/circle.badge.checkmark.svg	-	3b14e20673ed44d7479f638ec48cbcbe63fc3ff3ba496684a84ae4abb0ecbf68
+S05	Confirm	checkmark	32	file	app/web/static/images/checkmark.svg	-	795d79acf414e4e410969b82ca949e167860e152b0b42d8ec683bec2a8f656a1
+S06	Confirmed	checkmark.circle	32	file	app/web/static/images/checkmark.circle.svg	-	10b02f484b69d02bd00bd72c0360f4dde8e0c4c4abfd926b7f4d5e05b1c80808
+S07	Complete	checkmark.circle.fill	32	file	app/web/static/images/checkmark.circle.fill.svg	-	1f2c87b8fc85827a1110ff4425dd282c848c886bf423a9047266f413e27bf531
+S08	Paste complete	checkmark.circle.fill.green	43	file	app/web/static/images/checkmark.circle.fill.green.svg	-	826fb362fcd0482455a89fecd1c81cf515d40e2f2a74a2f0d46880b174112b8e
+S09	Add option	plus.circle	32	file	app/web/static/images/plus.circle.svg	-	306a6dfb6537d90979b200bf8b8aabe6a4b743340d29f06c29d0f436d958f091
+S10	Add action	plus.circle.fill	32	file	app/web/static/images/plus.circle.fill.svg	-	14b65c8bfebe1f82cc394d90873fb569469805623601109286336a796680373f
+S12	Dismiss	xmark.circle.fill	32	file	app/web/static/images/xmark.circle.fill.svg	-	619f1bcbd56395515f769c53a30dc2466014531c6d1579f77829bfa92f4e402a
+S13	Information	info.circle.fill	32	file	app/web/static/images/info.circle.fill.svg	-	430f2d9b993d76adde53d9bfe62782a0e2a641224e07692c851330809b2bf2e4
+S14	Advisory	info.triangle.fill	32	file	app/web/static/images/info.triangle.fill.svg	-	f0e7d0bad40b458ea65508b0c03a07c1661ce537a920cccf38dd6d2884bb169b
+S16	Loading	loading.spinner	43	file	app/web/static/images/loading.spinner.svg	-	149a5c7576d9c9f5578d6e2d704a6be4d326a54be2c3cde3fcb8599d68db870b
+S16c	Loading	loading.spinner	43	inline	app/web/templates/_waiting_modal.html#L23	-	32fa8517d9107a02843ccc838315ea225f65a98b11097d9d1b63dfacb1a9737b
+P03	Secure	lock.badge.checkmark.fill	33	file	app/web/static/images/lock.badge.checkmark.fill.svg	-	50619bb0c1c621cb510a639ac681af4b01f555c94a1309e4af7be4166529a5ee
+P04	Access key	key.circle.fill	33	file	app/web/static/images/key.circle.fill.svg	-	ecd7fc900517bba787cedf20cb6457f2481f4876c20b16424a8a6d0add4b5094
+P07	Verified	checkmark.seal.fill	33	file	app/web/static/images/checkmark.seal.fill.svg	-	024579bcc81ebedeae3576eac03085837cd31e5c6c3fc7b01969df7203c033e4
+P08	Review document	checkmark.seal.text.page	33	file	app/web/static/images/checkmark.seal.text.page.svg	-	f818c6c7e5c2a3274885b03a62c20788cbc73dec7806dabd4a1fdb8c256636b5
+P09	Verified document	checkmark.seal.text.page.fill	33	file	app/web/static/images/checkmark.seal.text.page.fill.svg	-	cb6013b8c84e6d0a5e861c2c7ba232017a8243e7c769e6f977387695f32aea45
+P11	Search text	text.line.magnify	33	file	app/web/static/images/text.line.magnify.svg	-	f8f6834f79ec4a01fb96a7485c9cc3eb1480d61110eb5eef02719a1d7ffface3
+P14	Remove bookmark	bookmark.slash.fill	33	file	app/web/static/images/bookmark.slash.fill.svg	-	38a4dd9c3b497d23c75f9beabaa32a77b660df21e37c8efdb38bb877bae873bd
+P15	Clear caches	arrow.up.trash.fill	33	file	app/web/static/images/arrow.up.trash.fill.svg	-	368f2540626158f540ea393b73f012a4121e285903852d3c0075f770c5501c55
+F01	Folder	folder.fill	34	file	app/web/static/images/folder.fill.svg	-	5d4d62ed5de32ade30e76fa4eff4a5f727b4bb69f09bc1590bb16314082ce560
+F03	Open in Finder	finder	43	file	app/web/static/images/finder.svg	F01	c2188d819c09155b646bc7de38af7f730e6263e21c161fbaf5efc39d426a5c13
+F04	Stored locally	externaldrive.fill.badge.checkmark	34	file	app/web/static/images/externaldrive.fill.badge.checkmark.svg	-	b81749117d97a7bf0879863ca192a563a5089fe13d21288ee5627aebd5aa577c
+F05	Upload file	arrow.up.document.fill	34	file	app/web/static/images/arrow.up.document.fill.svg	-	cb918071dc45a9f48308d91bfed6a8ca92aa236b44a7c74b606d80e884913737
+F06	Receive	tray.and.arrow.down.fill	34	file	app/web/static/images/tray.and.arrow.down.fill.svg	-	9df501ba1ae3a323f9dabdaaa26569a65f3dfb305cda0647e9cffa4bcd5ca1bc
+F07	Download	square.and.arrow.down	34	file	app/web/static/images/square.and.arrow.down.svg	-	3731b489f1a7bc20de5f408ad7acc51245a040a323fa139706809fab703f6e46
+F08	Save a copy	square.and.arrow.down.on.square	34	file	app/web/static/images/square.and.arrow.down.on.square.svg	-	036022f53bf5872d34a1468d03ef8db88965eaf15c881519b0cf0d1efb13ff30
+F09	Queued download	square.and.arrow.down.badge.clock	34	file	app/web/static/images/square.and.arrow.down.badge.clock.svg	-	0c0dc7be55ac107c4817f5d7f9554738915825022a037a92b334dfe09543eaeb
+F11	Download panel	menubar.arrow.down.rectangle	34	file	app/web/static/images/menubar.arrow.down.rectangle.svg	-	84d13201188425a4d372658fce1e5c413505b0d7ddd6c8bdedc000e17ce97180
+F12	Upload panel	menubar.arrow.up.rectangle	34	file	app/web/static/images/menubar.arrow.up.rectangle.svg	-	fb9340943477e64f2be4145f87f12fc1ae6faecff503e1828727fe08f03755c5
+F13	iCloud download	icloud.and.arrow.down	34	file	app/web/static/images/icloud.and.arrow.down.svg	X032	a64d2fd855ea40754856e8118d06770a75a8c9b88417e99a981bdc1b83bb0bbf
+F14	iCloud link	link.icloud.fill	34	file	app/web/static/images/link.icloud.fill.svg	F16	75be245c947c56d6879621b89cbfd7b8eab5632c2e5e52a4d68a9881b4b387e0
+F15	Linked item	link.circle.fill	34	file	app/web/static/images/link.circle.fill.svg	-	538528c966feddd6350726ff5c606be900a1b2e7d5fd2a7e0bf129823d3e6796
+F16	Open link	link	34	file	app/web/static/images/link.svg	-	045f889938453f653def23bbd0bbfa790af708bbee43f0fa37a712e5b57b9102
+M01	Image	photo.fill	35	file	app/web/static/images/photo.fill.svg	-	37554a88b84e741aa6d70aa5721ba8b797a08e447df630dc751b96778a769ef0
+M02	Image stack	photo.stack	35	file	app/web/static/images/photo.stack.svg	-	414d4bcd078c77cffe4d69dd01e00fd3686c372dfd95d28ae9c6cfb94addb42b
+M03	Save image	photo.badge.arrow.down	35	file	app/web/static/images/photo.badge.arrow.down.svg	-	007674f3e60a67ed05db925628b1d5d6d22561e70dd22be9ea87601a9ec8533b
+M04	Image downloads	photo.badge.arrow.down.fill	43	file	app/web/static/images/photo.badge.arrow.down.fill.svg	-	5e57d573088cbf203094e1d34f63eb2c676bbd8e605bdbf4774d0ba162002298
+M05	Camera	camera.fill	35	file	app/web/static/images/camera.fill.svg	-	48786177384bbf0b3bc4c3e4712af75d2f170c8e2bbb671a54ea13065bb37870
+M07	Video	film.fill	35	file	app/web/static/images/film.fill.svg	-	d6da09669fb98b99983aad539d182b8881b386bbc3c91c59e5965d800f4bc2b4
+M08	Video library	film.circle	43	file	app/web/static/images/film.circle.svg	-	a5438829127de42182f28895a3407be9db14eae827983c5bb738aa03240a7c2c
+M09	Play	play.fill	35	file	app/web/static/images/play.fill.svg	-	73435162ea68560adc44baed5f9081bbd06b5bb50fe59feeaa2a688969f42135
+M10	Pause	pause.fill	35	file	app/web/static/images/pause.fill.svg	-	cd01f6d6f2ceca6bced3e34b3496f06fad6d10fac74880867db913cdeeaeff7f
+M11	Stop	stop.fill	35	file	app/web/static/images/stop.fill.svg	-	2e87d26ca678e50ee6a5ec56b81ba96cb3891b32ed44a6275785ef95f82873f2
+M12	Messages audio	message.badge.waveform	35	file	app/web/static/images/message.badge.waveform.svg	X030	48148f8612cad54feaad944df0d589cbc5907217cdfcf63fcd4eb2522dc310ab
+M13	Voice activity	waveform.and.person.filled	43	file	app/web/static/images/waveform.and.person.filled.svg	-	9f7f54279c3897555dd5f1ff92003858452a424b00cd3e6fd83378fb022fbb07
+M14	iPhone	iphone	35	file	app/web/static/images/iphone.svg	text-only	17ea9ff7270a80ca3039fe9739908a6973880ac5eb666e2db1a3f8fe6f1b5fca
+M16	Safari	safari	43	file	app/web/static/images/safari.svg	X022	26a761726ca58c3f4d574d800946522437840d2648eb272919a435019739277b
+C01	Time	clock	43	file	app/web/static/images/clock.svg	-	ff273104629d8a0e2433077e85b22b47bedd1090c98da79d849b400aaa7713d5
+C02	Timed event	clock.fill	36	file	app/web/static/images/clock.fill.svg	-	d631c1804cec919f7d2e0fa31e5bf9d8a68e0c6251e6ecf15524421f18937c61
+C05	History	clock.arrow.trianglehead.counterclockwise.rotate.90	36	file	app/web/static/images/clock.arrow.trianglehead.counterclockwise.rotate.90.svg	-	d7743cb8f266486b31b9a2b5f54620c31fe9b70aa276f97957344ef3497b63d8
+C06	Schedule	calendar.day.timeline.right	36	file	app/web/static/images/calendar.day.timeline.right.svg	-	2ddfffb653c34cf309cacd2f6f8f89f56cfe8f61ffcaae4c7ead4a12c513cde5
+C08	Confirmed date	calendar.badge.checkmark	36	file	app/web/static/images/calendar.badge.checkmark.svg	-	9ee0596cb8bc574d388ae147afe1af19cbea3aaa678b90d15d0434d558b159eb
+C09	In progress	hourglass.bottomhalf.filled	36	file	app/web/static/images/hourglass.bottomhalf.filled.svg	-	442131b631cc4ff73dda2820931eb32a95aef56b0101071b06db3345935b5bcc
+C12	Conversation	text.bubble.fill	36	file	app/web/static/images/text.bubble.fill.svg	-	3bacb1adb5768a4c8cb471ab3a575ddf389f8f6fed868ca54bf797b99b57a895
+C13	Recent messages	text.bubble.badge.clock.fill	36	file	app/web/static/images/text.bubble.badge.clock.fill.svg	-	1dec87a9b10f2db325cb10c3633ffcfad3e8ac639ea2957f54b04473f16e78ea
+C14	Email	envelope.fill	36	file	app/web/static/images/envelope.fill.svg	-	81369807ff8fdefa4f4bcc3a607f60710975a7bb501f739bedfaabd11b6802b6
+C15	Messages	arrow.down.message.fill	43	file	app/web/static/images/arrow.down.message.fill.svg	X032	ae2add66b88220bd607e7d51da06807197be6cee2127000bdeb29503cb497621
+C16	Terminal	chatgpt-project-terminal	36	file	app/web/static/images/chatgpt-project-terminal.svg	-	ba41892634fb6238a19c63e41b8481beef7a037e377d23a1e5da89e7e3009a07
+R07	Rankings	chart.bar.xaxis.ascending	37	file	app/web/static/images/chart.bar.xaxis.ascending.svg	-	87e7130c0623cd466e4aab4105662985faf2828e3d8641f9a5cc70ea1c9adb51
+R08	Report	chart.bar.horizontal.page	37	file	app/web/static/images/chart.bar.horizontal.page.svg	-	0a5b933525f95ecdb1d10f2eb0e0e3097082cb45efc747586451397862f5de7d
+R15	Investment	dollarsign.gauge.chart.lefthalf.righthalf	37	file	app/web/static/images/dollarsign.gauge.chart.lefthalf.righthalf.svg	-	ee905b74249816d47bc6085429d543dd622002102b9734ff4631618fb7001b0c
+E01	Dollar amount	dollarsign.circle.fill	38	file	app/web/static/images/dollarsign.circle.fill.svg	-	620fa038c60c0a743fa737feb6bad9d716fc9caec6a76ba85ef4742a6ecc8bc2
+E02	CNY amount (yen glyph)	yensign.circle.fill	38	file	app/web/static/images/yensign.circle.fill.svg	-	668a9b9e9829d4e0b2e49bedb74676d9b2aeebd51e81b7f8d7c12739ef69309b
+E03	Dollar transfer	dollarsign.arrow.trianglehead.counterclockwise.rotate.90	43	file	app/web/static/images/dollarsign.arrow.trianglehead.counterclockwise.rotate.90.svg	-	988dd69e66ba85bd5c88e0ccd81d88b3e3884d03fb1241e76a1cf707157c02fd
+E04	CNY transfer (yen glyph)	yensign.arrow.trianglehead.counterclockwise.rotate.90	38	file	app/web/static/images/yensign.arrow.trianglehead.counterclockwise.rotate.90.svg	-	256b02efc0b989b0a37f7911d06e14643bca4637ef7eeaca431c2072a34f2871
+E07	Refresh	arrow.trianglehead.clockwise	38	file	app/web/static/images/arrow.trianglehead.clockwise.svg	-	cd81ee93487191d5b4e081db8f8aa5af881debb8df5ea4f3fa953173aa3724fc
+E08	Synchronize	arrow.trianglehead.2.clockwise	38	file	app/web/static/images/arrow.trianglehead.2.clockwise.svg	-	72f9fc5776973a2d04a994b0114f8f00c3f275125c31f2f420db5d3179da3c19
+E09	Agent	arrow.uturn.up.circle	43	file	app/web/static/images/arrow.uturn.up.circle.svg	-	d8df024be422ce3d4ed5ffa1b988161063597dd8616ca5f25dd71302b264387c
+E10	Network	network	38	file	app/web/static/images/network.svg	-	054777af2ef884d7f9650604a73bda559454ef12f097db63d413c57ac04e7484
+E13	Reward	gift.fill	38	file	app/web/static/images/gift.fill.svg	-	02896c4a9b9749ca0a93fcaa3fca2e18758bd35dcfa073306833839221c0acd1
+L09	Home	house.fill	43	file	app/web/static/images/house.fill.svg	-	a5961a6ba8248bea577dc4d7980572ff3c94c126d4527a28783886f3df93b5bc

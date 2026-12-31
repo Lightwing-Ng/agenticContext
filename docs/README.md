@@ -27,6 +27,7 @@ the checkout and environment observed at that time; they do not establish curren
 | ChatGPT Agent Cloudflare on macOS Edge | [ChatGPT Agent Cloudflare lessons](CHATGPT_AGENT_CLOUDFLARE.md) |
 | Site tools and automated verification | [Agent Optimization](AGENT_OPTIMIZATION.md) |
 | UI authority and sibling synchronization | [Style reference](STYLE_REFERENCE.md) and [UI workflow](SHARED_UI_WORKFLOW.md) |
+| Find a control, symbol or design alternative | [Vibe symbol guide](vibe-symbols/README.md) |
 | Numbered-copy review and protected data | [Static-file housekeeping](STATIC_FILE_HOUSEKEEPING.md) |
 | Operating limitations and prior repairs | [Known issues](KNOWN_ISSUES.md) |
 | Bundled third-party material | [Third-party notices](THIRD_PARTY_NOTICES.md) |

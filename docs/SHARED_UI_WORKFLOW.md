@@ -1,6 +1,6 @@
 # Shared UI workflow
 
-Documentation version: `v1.4.11-codex.0`
+Documentation version: `v1.4.12-codex.0`
 
 ## Live frosted surfaces
 
@@ -173,3 +173,9 @@ On Windows:
 
 Before handoff, report the exact commands, pass/fail counts, live verification, and
 any unrelated failures. Update the central ledger only after the evidence exists.
+
+## Symbol reference
+
+Use the [Vibe symbol guide](vibe-symbols/README.md) to look up control
+states, design candidates and source locations. Reserve IDs are proposals.
+The running interface continues to use its existing assets.
